@@ -36,6 +36,10 @@ describe("collectStateDirsForCleanup", () => {
       ];
       const unrelated = ["ca-bundle-short.pem", "turbo-env-user.cjs", "notes"];
       for (const name of [...owned, ...unrelated]) writeFixture(path.join(tmp, name), "data");
+      writeFixture(
+        path.join(tmp, "proxy.state.json"),
+        JSON.stringify({ format: "portless-fork", version: 1 })
+      );
       const lock = path.join(tmp, "proxy.state.lock");
       fs.mkdirSync(lock, { mode: 0o700 });
       writeFixture(path.join(lock, "owner"), "99999999");
@@ -53,6 +57,28 @@ describe("collectStateDirsForCleanup", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it.each(["invalid JSON", JSON.stringify({ format: "portless-fork", version: 2 })])(
+    "preserves state when it cannot identify the proxy owner from %s",
+    (value) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-unknown-"));
+      process.env.PORTLESS_STATE_DIR = tmp;
+      try {
+        const file = path.join(fs.realpathSync(tmp), "proxy.state.json");
+        writeFixture(file, value);
+        writeFixture(path.join(tmp, "routes.json"), "[]");
+        expect(collectStateDirsForCleanupWithFailures()).toMatchObject({
+          files: [],
+          failures: [file],
+        });
+        expect(removePortlessStateFiles(tmp)).toEqual([file]);
+        expect(fs.readFileSync(file, "utf8")).toBe(value);
+        expect(fs.existsSync(path.join(tmp, "routes.json"))).toBe(true);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  );
 
   it("includes PORTLESS_STATE_DIR when the directory exists", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-collect-"));

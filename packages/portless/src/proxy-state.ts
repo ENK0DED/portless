@@ -184,7 +184,7 @@ function legacy(handle: TrustedStateDir): ProxySettings {
 }
 
 /** Read one complete snapshot. A newer format must never be overwritten by this binary. */
-function readFrom(handle: TrustedStateDir): ProxySettings {
+export function readProxyStateFrom(handle: TrustedStateDir): ProxySettings {
   const raw = handle.readFile(STATE_FILE, 256 * 1024);
   if (!raw) return legacy(handle);
   const data = JSON.parse(raw.toString("utf8"));
@@ -246,7 +246,7 @@ export class ProxyState {
     const opened = openTrustedStateDir(this.dir);
     if (opened.status !== "ok") return defaults();
     try {
-      return readFrom(opened.handle);
+      return readProxyStateFrom(opened.handle);
     } catch {
       return defaults();
     } finally {
@@ -259,7 +259,7 @@ export class ProxyState {
   ): boolean {
     return withEnsuredStateDir(this.dir, (handle) =>
       handle.withLock("proxy.state.lock", () => {
-        const next = transform(readFrom(handle));
+        const next = transform(readProxyStateFrom(handle));
         if (!next) return false;
         write(handle, next);
         if (cleanup) {

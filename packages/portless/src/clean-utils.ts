@@ -1,12 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { openTrustedStateDir, type TrustedStateDir } from "./state-dir.js";
+import { readProxyStateFrom, STATE_FILE } from "./proxy-state.js";
 import { LEGACY_SYSTEM_STATE_DIR, USER_STATE_DIR } from "./cli-utils.js";
 
 /** Filenames portless creates under a state directory (allowlisted for clean). */
 const PORTLESS_STATE_FILES = [
   "routes.json",
-  "proxy.state.json",
+  STATE_FILE,
   "mdns.error",
   "tunnel-aliases.json",
   "proxy.pid",
@@ -202,6 +203,12 @@ function visitState(
   }
   try {
     if (!checkLocks(handle, STATE_LOCKS)) return failures;
+    // A best-effort read could mistake a newer or corrupt snapshot for a stopped proxy.
+    try {
+      readProxyStateFrom(handle);
+    } catch {
+      return [path.join(handle.canonical, STATE_FILE)];
+    }
     visitFiles(
       handle,
       (name) =>
