@@ -516,7 +516,7 @@ portless compose -p shop logs web
 portless compose -p shop down
 ```
 
-Put Compose options such as `-f`, `-p`, `--profile` and `--env-file` before the subcommand. Use `portless compose up` each time you create containers. It maps published HTTP ports to stable loopback ports in the 14000 to 14999 range without editing your Compose file. Plain `docker compose up` can undo these mappings. A routed service supports one replica. In the foreground routes last until Compose exits. With `-d` or `--wait` they survive container restarts. Use `portless compose down` to remove them. Other subcommands pass through to Docker Compose. Set `PORTLESS=0` to bypass routing.
+Put Compose options such as `-f`, `-p`, `--profile` and `--env-file` before the subcommand. Use `portless compose up` each time you create containers. It maps published HTTP ports to stable loopback ports in the 14000 to 14999 range without editing your Compose file. Portless passes the resolved configuration to Compose over standard input, so `up` cannot accept interactive input. Plain `docker compose up` can undo these mappings. A routed service supports one replica. In the foreground routes last until Compose exits. With `-d` or `--wait` they survive container restarts. Use `portless compose down` to remove them. Other subcommands pass through to Docker Compose. Set `PORTLESS=0` to bypass routing.
 
 The first routed port gets `<service>.<project>.<suffix>`. With several ports, each also gets `<container-port>.<service>.<project>.<suffix>`. Common database and cache ports, UDP and host networking stay unchanged. Set service labels to customize routing. Use `portless.name: site` to rename the service in URLs, `portless.ports: "3000,8080"` to select published container ports or `portless.enable: "0"` to opt out. Use `portless --name compose <cmd>` for an app named `compose`.
 
@@ -659,7 +659,7 @@ Use `wait_for_app` with `name` and optionally `path`, `cwd`, `worktreePrefix` or
 
 **Reading skills.** Every profile exposes `skill://portless/SKILL.md` and `skill://oauth/SKILL.md` through `resources/list` and `resources/read`. The server bundles both at build time. Clients using MCP `2025-11-25` or `2026-07-28` can discover the skills extension and use `skills/list`, `skills/get` and `resources/directory/read` for manifests, file sizes and SHA-256 digests.
 
-**Watching apps.** On MCP `2026-07-28`, use `server/discover` and `events/list` for the schemas of `route_changed` and `app_readiness_changed`. Call `events/poll` without a cursor to establish the current state, then pass the returned cursor to see changes. Alternatively, start `events/stream` and send `notifications/cancelled` with its request ID to stop it. Readiness takes an app `name` and checks TCP by default. Supply an HTTP `path` and optionally `expectedStatus` to check a response.
+**Watching apps.** On MCP `2026-07-28`, use `server/discover` and `events/list` for the schemas of `route_changed` and `app_readiness_changed`. Call `events/poll` without a cursor to establish the current state, then pass the returned cursor to see changes. Alternatively, start `events/stream` and send `notifications/cancelled` with its request ID to stop it. Readiness takes an app `name` and checks TCP by default. Supply a safe, read-only `path` to send GET requests through the local proxy. HTTP 2xx and 3xx count as ready unless you set `expectedStatus`.
 
 ## Programmatic API
 
