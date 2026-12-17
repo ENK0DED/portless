@@ -493,8 +493,19 @@ function createHandle(
     fs.constants.O_WRONLY |
     (process.platform === "win32" ? 0 : noFollow);
 
+  // Platforms without a descriptor-backed pathname must recheck the directory
+  // identity before using a pathname. Fail if the original directory moved.
+  const pathIdentity =
+    basePath !== canonical ? null : dirFd === null ? fs.lstatSync(basePath) : fs.fstatSync(dirFd);
+
   function assertOpen(): void {
     if (closed) throw new Error(`State directory handle is closed: ${canonical}`);
+    if (pathIdentity) {
+      const current = fs.lstatSync(basePath);
+      if (!current.isDirectory() || !isSameInode(current, pathIdentity)) {
+        throw new Error(`State directory was replaced: ${canonical}`);
+      }
+    }
   }
 
   function entryPath(name: string): string {
@@ -505,6 +516,14 @@ function createHandle(
 
   function validateFileFd(fd: number, name: string, maxBytes?: number): void {
     const stat = fs.fstatSync(fd);
+    if (process.platform === "win32") {
+      // Windows cannot request O_NOFOLLOW. Check the opened file against
+      // the directory entry again before handing the descriptor to callers.
+      const current = fs.lstatSync(entryPath(name));
+      if (current.isSymbolicLink() || !isSameInode(current, stat)) {
+        throw new Error(`State file was replaced: ${path.join(canonical, name)}`);
+      }
+    }
     if (!stat.isFile()) {
       throw new Error(
         `Refusing non-regular file in state directory: ${path.join(canonical, name)}`

@@ -238,6 +238,33 @@ describe("openTrustedStateDir file checks", () => {
 });
 
 describe("TrustedStateDir entry names", () => {
+  it("never redirects an open handle to a replacement directory", () => {
+    const parent = makeDir();
+    const dir = path.join(parent, "state");
+    const moved = path.join(parent, "old");
+    fs.mkdirSync(dir, { mode: 0o700 });
+    const handle = openHandle(dir);
+    try {
+      handle.writeAtomicFile("proxy.port", "1234");
+      const descriptorPath = handle.basePath !== handle.canonical;
+      fs.renameSync(dir, moved);
+      fs.mkdirSync(dir, { mode: 0o700 });
+      fs.writeFileSync(path.join(dir, "proxy.port"), "9999", { mode: 0o600 });
+      if (descriptorPath) {
+        expect(handle.readFile("proxy.port")?.toString()).toBe("1234");
+        handle.writeAtomicFile("proxy.port", "5678");
+        expect(fs.readFileSync(path.join(moved, "proxy.port"), "utf8")).toBe("5678");
+      } else {
+        expect(() => handle.readFile("proxy.port")).toThrow("replaced");
+        expect(() => handle.writeAtomicFile("proxy.port", "5678")).toThrow("replaced");
+      }
+      expect(fs.readFileSync(path.join(dir, "proxy.port"), "utf8")).toBe("9999");
+    } finally {
+      handle.close();
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
   it("rejects path traversal and use after close", () => {
     const dir = makeDir();
     const handle = openHandle(dir);
