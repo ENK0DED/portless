@@ -663,8 +663,8 @@ export class RouteStore {
    * `portless prune` to discover stale entries whose owning CLI is gone
    * but whose dev server may still be holding a port.
    */
-  loadRoutesRaw(): RouteMapping[] {
-    return this.loadAndMigrateRoutes();
+  loadRoutesRaw(strict = false): RouteMapping[] {
+    return this.loadAndMigrateRoutes(strict);
   }
 
   /**
