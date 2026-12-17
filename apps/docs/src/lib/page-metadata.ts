@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { versionedOgImage } from "./og-version";
 import { PAGE_TITLES } from "./page-titles";
 import { canonicalUrlFor, siteDescription, siteUrl } from "./site";
 
@@ -10,7 +11,7 @@ export function pageMetadata(slug: string): Metadata {
   const fullTitle = slug
     ? `${displayTitle} | portless`
     : "portless | Named .localhost URLs for Development";
-  const ogImageUrl = slug ? `/og/${slug}` : "/og";
+  const ogImageUrl = versionedOgImage(slug ? `/og/${slug}` : "/og", title);
 
   return {
     title: slug ? displayTitle : { absolute: fullTitle },
