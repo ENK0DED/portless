@@ -1667,7 +1667,6 @@ export async function reportHostsSync(
   const checkedHostnames = lanMode
     ? uniqueHostnames.filter((hostname) => !hostname.endsWith(".local"))
     : uniqueHostnames;
-  if (checkedHostnames.length === 0) return;
 
   const unresolved = async () => {
     const checked = await Promise.all(checkedHostnames.map((hostname) => resolves(hostname)));
@@ -1678,13 +1677,19 @@ export async function reportHostsSync(
     if (missing.length > 0) onWarn(hostsUnresolvedMessage(missing));
   };
 
-  // Nothing will write the block, so there is nothing to wait for.
+  // A local opt-out must not trigger writes on a daemon running with sync
+  // enabled. Give its debounced route watcher one cycle before returning.
+  const waitForWatcher = () => sleep(Math.min(200, Math.max(0, ceilingMs)));
   if (!shouldAutoSyncHosts(process.env.PORTLESS_SYNC_HOSTS)) {
+    await waitForWatcher();
     await warnUnresolved();
     return;
   }
 
+  // The daemon reloads routes before replying, even for mDNS-only names.
   const found = await trigger(port, tls);
+  if (found === "mute") await waitForWatcher();
+  if (checkedHostnames.length === 0) return;
   if (found !== "mute") {
     await warnUnresolved();
     return;
@@ -1766,6 +1771,43 @@ export function parsePidFromNetstat(output: string, port: number): number | null
 }
 
 /**
+ * PIDs holding a listening TCP socket on `port`, read from /proc. Like lsof
+ * without root, it sees only processes whose file descriptors are readable.
+ */
+function findPidsOnPortFromProc(port: number): number[] {
+  const sockets = new Set<string>();
+  for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    if (!fs.existsSync(table)) continue;
+    for (const line of fs.readFileSync(table, "utf-8").split("\n").slice(1)) {
+      const fields = line.trim().split(/\s+/);
+      if (fields[3] === "0A" && fields[9] && parseInt(fields[1].split(":")[1], 16) === port) {
+        sockets.add(`socket:[${fields[9]}]`);
+      }
+    }
+  }
+  if (sockets.size === 0) return [];
+  return fs
+    .readdirSync("/proc")
+    .filter((entry) => /^\d+$/.test(entry))
+    .filter((pid) => {
+      let fds: string[];
+      try {
+        fds = fs.readdirSync(`/proc/${pid}/fd`);
+      } catch {
+        return false;
+      }
+      return fds.some((fd) => {
+        try {
+          return sockets.has(fs.readlinkSync(`/proc/${pid}/fd/${fd}`));
+        } catch {
+          return false;
+        }
+      });
+    })
+    .map(Number);
+}
+
+/**
  * Find all PIDs listening on the given TCP port.
  * Uses lsof on macOS/Linux and netstat on Windows.
  */
@@ -1781,7 +1823,8 @@ export function findPidsOnPort(port: number): number[] {
       return pid === null ? [] : [pid];
     }
 
-    const output = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN`, {
+    const output = execFileSync("lsof", ["-ti", `tcp:${port}`, "-sTCP:LISTEN"], {
+      stdio: ["ignore", "pipe", "ignore"],
       encoding: "utf-8",
       timeout: PID_LOOKUP_TIMEOUT_MS,
     });
@@ -1790,7 +1833,14 @@ export function findPidsOnPort(port: number): number[] {
       .split("\n")
       .map((s) => parseInt(s, 10))
       .filter((n) => !isNaN(n) && n > 0);
-  } catch {
+  } catch (error) {
+    if (process.platform === "linux" && (error as NodeJS.ErrnoException).code === "ENOENT") {
+      try {
+        return findPidsOnPortFromProc(port);
+      } catch {
+        // Procfs can be absent or restricted in containers.
+      }
+    }
     return [];
   }
 }

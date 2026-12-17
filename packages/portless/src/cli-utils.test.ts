@@ -525,6 +525,16 @@ describe("findSelfDaemonizedListener", () => {
     expect(await findSelfDaemonizedListener(port, undefined, 1000, false)).toBe(process.pid);
   });
 
+  it.skipIf(process.platform !== "linux")("uses procfs when lsof is missing", async () => {
+    const port = await listenOn();
+    vi.stubEnv("PATH", "");
+    try {
+      expect(await findSelfDaemonizedListener(port, undefined, 1000, false)).toBe(process.pid);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("skips listeners that held the port before the command ran", async () => {
     const port = await listenOn();
     expect(await findSelfDaemonizedListener(port, undefined, 200, true, [process.pid])).toBeNull();
@@ -2969,7 +2979,7 @@ describe("reportHostsSync", () => {
     expect(warnings).toHaveLength(1);
   });
 
-  it("neither asks nor waits when PORTLESS_SYNC_HOSTS disables syncing here", async () => {
+  it("allows one watcher cycle without asking for writes when PORTLESS_SYNC_HOSTS=0", async () => {
     process.env.PORTLESS_SYNC_HOSTS = "0";
     let triggered = false;
     let slept = false;
@@ -2991,7 +3001,7 @@ describe("reportHostsSync", () => {
       }
     );
     expect(triggered).toBe(false);
-    expect(slept).toBe(false);
+    expect(slept).toBe(true);
     expect(warnings).toEqual(["missing.test will not resolve. Run: portless hosts sync"]);
   });
 
@@ -3005,13 +3015,13 @@ describe("reportHostsSync", () => {
     expect(warnings).toHaveLength(1);
   });
 
-  it("skips .local names in active LAN mode", async () => {
+  it("asks the proxy to reload .local routes without checking mDNS", async () => {
     let triggered = false;
     await reportHostsSync(["app.local"], 1, false, true, onWarn, async () => {
       triggered = true;
       return "acted";
     });
-    expect(triggered).toBe(false);
+    expect(triggered).toBe(true);
     expect(warnings).toEqual([]);
   });
 });
