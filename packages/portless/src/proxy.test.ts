@@ -3378,6 +3378,17 @@ describe("createProxyServer with TLS (HTTP/2)", () => {
     expect(response.body.replaceAll("<wbr>", "")).toContain(new X509Certificate(ca).fingerprint256);
   });
 
+  async function withFixtureTrust(run: () => Promise<void>): Promise<void> {
+    const defaults = tls.getCACertificates();
+    try {
+      // Only trust the temporary fixture in this Node worker.
+      tls.setDefaultCACertificates([fs.readFileSync(path.join(certDir, "ca.pem"), "utf8")]);
+      await run();
+    } finally {
+      tls.setDefaultCACertificates(defaults);
+    }
+  }
+
   it("verifies HTTPS loopback aliases without changing the app Host header", async () => {
     const backend = trackServer(
       https.createServer({ cert: tlsCert, key: tlsKey }, (req, res) => {
@@ -3394,19 +3405,81 @@ describe("createProxyServer with TLS (HTTP/2)", () => {
       })
     );
     await listen(server);
-    const defaults = tls.getCACertificates();
     expect((await request(server, { host: "app.localhost" })).status).toBe(502);
-    try {
-      // Only trust the temporary fixture in this Node worker.
-      tls.setDefaultCACertificates([fs.readFileSync(path.join(certDir, "ca.pem"), "utf8")]);
+    if (typeof tls.setDefaultCACertificates !== "function") return;
+    await withFixtureTrust(async () => {
       expect(await request(server, { host: "app.localhost" })).toMatchObject({
         status: 200,
         body: "app.localhost",
       });
-    } finally {
-      tls.setDefaultCACertificates(defaults);
-    }
+    });
   });
+
+  it.skipIf(typeof tls.setDefaultCACertificates !== "function")(
+    "forwards WebSocket Upgrade and Extended CONNECT to a verified HTTPS alias",
+    async () => {
+      const hosts: (string | undefined)[] = [];
+      const backend = trackServer(https.createServer({ cert: tlsCert, key: tlsKey }));
+      backend.on("upgrade", (req, socket) => {
+        hosts.push(req.headers.host);
+        const key = req.headers["sec-websocket-key"] as string;
+        socket.write(
+          "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+            `Sec-WebSocket-Accept: ${computeWebSocketAccept(key)}\r\n\r\n`
+        );
+        socket.on("data", (chunk: Buffer) => socket.end(chunk));
+      });
+      await listen(backend);
+      const port = (backend.address() as net.AddressInfo).port;
+      const server = trackServer(
+        createProxyServer({
+          getRoutes: () => [{ hostname: "app.localhost", protocol: "https", port }],
+          proxyPort: TEST_PROXY_PORT,
+          tls: { cert: tlsCert, key: tlsKey },
+        })
+      );
+      await listen(server);
+      await withFixtureTrust(async () => {
+        const response = await new Promise<string>((resolve, reject) => {
+          const req = https.request({
+            hostname: "127.0.0.1",
+            servername: "localhost",
+            port: (server.address() as net.AddressInfo).port,
+            headers: {
+              host: "app.localhost",
+              connection: "Upgrade",
+              upgrade: "websocket",
+              "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+            },
+          });
+          req.on("error", reject);
+          req.on("response", (res) => {
+            res.resume();
+            reject(new Error(`Unexpected HTTP ${res.statusCode}`));
+          });
+          req.on("upgrade", (_res, socket) => {
+            socket.on("error", reject);
+            socket.once("data", (chunk: Buffer) => {
+              resolve(chunk.toString("utf8"));
+              socket.destroy();
+            });
+            socket.write("ping");
+          });
+          req.end();
+        });
+        expect(response).toBe("ping");
+        const result = await openH2WebSocket(
+          server,
+          { ":path": "/hmr", ":authority": "app.localhost" },
+          (stream) => stream.write("pong")
+        );
+        expect(result.status).toBe(200);
+        expect(result.data.toString("utf8")).toBe("pong");
+        expect(hosts).toEqual(["app.localhost", "app.localhost"]);
+      });
+    }
+  );
 
   it("replays a bodyless h2 GET but never an h2 GET that carried DATA", async () => {
     const handled = new WeakMap<net.Socket, number>();
