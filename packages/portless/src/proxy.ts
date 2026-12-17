@@ -1,3 +1,4 @@
+import { LEASE_ACK, LEASE_HEADER, LEASE_AUTH_HEADER, LEASE_PATH, leaseProof } from "./idle-exit.js";
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
   HOSTS_SYNC_AUTH_HEADER,
@@ -753,6 +754,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     getRoutes,
     getOrphanedRoutes,
     onHostsSyncRequest,
+    onLeaseRequest,
     hostsSyncToken,
     getTunnelAliases = () => [],
     proxyPort,
@@ -1248,6 +1250,15 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
         res.setHeader(HOSTS_SYNC_AUTH_PROOF_HEADER, proof);
         res.setHeader("Cache-Control", "no-store");
       }
+    }
+
+    if (
+      req.method === "POST" &&
+      req.url === LEASE_PATH &&
+      isLoopbackAuthority(rawHost.toLowerCase())
+    ) {
+      handleLeaseRequest(req, res, onLeaseRequest, hostsSyncToken);
+      return;
     }
 
     if (
@@ -1981,4 +1992,55 @@ function handleHostsSyncRequest(
   }
   res.writeHead(204);
   res.end();
+}
+
+function handleLeaseRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  onLeaseRequest: ProxyServerOptions["onLeaseRequest"],
+  hostsSyncToken: string | undefined
+): void {
+  if (
+    !isLoopbackPeer(req.socket.remoteAddress) ||
+    getSingleRawHeader(req, LEASE_HEADER) !== "1" ||
+    req.headers.origin !== undefined ||
+    req.headers["sec-fetch-site"] !== undefined
+  ) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("Forbidden");
+    return;
+  }
+  const proof = getSingleRawHeader(req, LEASE_AUTH_HEADER);
+  if (
+    !proof ||
+    !isValidHostsSyncToken(proof) ||
+    !hostsSyncToken ||
+    !isValidHostsSyncToken(hostsSyncToken) ||
+    !crypto.timingSafeEqual(Buffer.from(proof), Buffer.from(leaseProof(hostsSyncToken)))
+  ) {
+    res.writeHead(401, { "Content-Type": "text/plain" });
+    res.end("Unauthorized");
+    return;
+  }
+  if (!onLeaseRequest) {
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Not Found");
+    return;
+  }
+  const result = onLeaseRequest({
+    on: (event, listener) => res.on(event, listener),
+    end: () => res.end(),
+  });
+  if (result === "full") {
+    res.writeHead(429, { "Content-Type": "text/plain" });
+    res.end("Too many leases");
+    return;
+  }
+  if (result === "closing") {
+    res.writeHead(503, { "Content-Type": "text/plain" });
+    res.end("Proxy is stopping");
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+  res.write(LEASE_ACK);
 }
