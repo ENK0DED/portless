@@ -68,6 +68,12 @@ The name is inferred from `package.json` if not set in config. The script defaul
       <td>Inclusive range the strategy picks from. Must start at 1024 or higher.</td>
     </tr>
     <tr>
+      <td>`path`</td>
+      <td>string</td>
+      <td>`"/"`</td>
+      <td>Route path prefix. Apps can share a hostname when their paths are distinct.</td>
+    </tr>
+    <tr>
       <td>`proxy`</td>
       <td>boolean</td>
       <td>auto</td>
@@ -90,7 +96,8 @@ The name is inferred from `package.json` if not set in config. The script defaul
       <td>`"last-segment"`</td>
       <td>
         How a branch name becomes the worktree prefix. `"full"` sanitizes the whole branch
-        (`team-a/login` becomes `team-a-login`). In linked worktrees, `"directory"` uses the checkout folder instead. Both options work with `worktreeFlat`.
+        (`team-a/login` becomes `team-a-login`). In linked worktrees, `"directory"` uses the
+        checkout folder instead. Both options work with `worktreeFlat`.
       </td>
     </tr>
     <tr>
@@ -108,7 +115,7 @@ The name is inferred from `package.json` if not set in config. The script defaul
   </tbody>
 </table>
 
-Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `proxy`, `worktreeFlat`, `worktreeBranch`). The top-level `appPortStrategy` and `appPortRange` are defaults for every app that does not fix `appPort`.
+Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `path`, `proxy`, `worktreeFlat`, `worktreeBranch`). The top-level `appPortStrategy` and `appPortRange` are defaults for every app that does not fix `appPort`.
 
 ### package.json "portless" key
 
@@ -121,7 +128,7 @@ Instead of a separate config file, you can add a `"portless"` key to your `packa
 }
 ```
 
-An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `proxy`, `worktreeFlat`, `worktreeBranch`):
+An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `path`, `proxy`, `worktreeFlat`, `worktreeBranch`):
 
 ```json
 {
@@ -438,7 +445,10 @@ Auto-elevated proxy starts pass the resolved `PORTLESS_STATE_DIR` and proxy flag
     </tr>
     <tr>
       <td>`proxy.state.json`</td>
-      <td>Versioned, atomically updated proxy settings and process identity. Portless still reads legacy installations and writes compatibility markers for older clients.</td>
+      <td>
+        Versioned, atomically updated proxy settings and process identity. Portless still reads
+        legacy installations and writes compatibility markers for older clients.
+      </td>
     </tr>
     <tr>
       <td>`mdns.error`</td>

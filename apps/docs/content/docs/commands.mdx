@@ -356,7 +356,7 @@ portless list --json
 # ]
 ```
 
-Path-scoped routes report their prefix in `path_prefix`, and h2c routes report `"upstream_protocol": "h2c"`.
+Path-scoped routes report their prefix in `path_prefix`. The `upstream_protocol` field is `http1`, `h2c` or `https`. For tunnels and NetBird, `providers` lists provider names and URLs alongside the existing provider fields.
 
 ## Doctor
 
@@ -626,7 +626,7 @@ portless mcp [--tools <profiles>]
 
 Starts a stdio MCP server using line-delimited JSON-RPC. The default `core` profile includes route listing, URL lookup, static alias management, read-only background app tools (`bg_list`, `bg_status`, `bg_logs`), proxy status, and profile discovery. Use comma-separated profiles: `background` adds `bg_start`, `bg_stop`, and `bg_restart`, `proxy` adds proxy start, stop, and status tools, `diagnostics` adds doctor, prune, and version tools, and `all` enables every tool. `wait_for_app` in the core profile waits for a registered loopback TCP listener. Supply `name`, an optional route `path` and `timeoutMs` (default 30000). It sends no HTTP requests. `get` accepts `active` and `port`, and `doctor` accepts `json`. Proxy start takes `suffix` (repeatable), `unprivileged`, `skipTrust`, `idleExit` in seconds and `routesCleanupInterval`. `get`, `wait_for_app` and `bg_start` take `worktreePrefix` (use this prefix instead of the detected branch name, in a linked worktree or not) and `noWorktree` (skip the prefix); the two cannot be combined. `prune` stops the verified process group of an orphaned dev server, and `bg_stop` with `force` kills the recorded group. Sharing modes, `tunnel map`, and `bg clean` are not exposed. `default` aliases `core`; `full` aliases `all`.
 
-Tools accept shared `cwd`, `extraArgs`, and `timeoutMs` arguments, except `tools_profiles`. Bad arguments (unknown or wrong type) and calls to a tool that is not enabled return a tool result with `isError: true` that explains the fix, so the model can correct its call; unknown arguments list the tool's own arguments. The server does not run dev servers; use `portless run <cmd>` in a shell.
+CLI tools accept `cwd`, `extraArgs` and `timeoutMs`. The `wait_for_app` tool accepts `cwd` and a timeout up to 120000 ms. It rejects `extraArgs` and supports cancellation. Use `alias_add.https` for verified TLS to a backend and `alias_remove.path` to remove one path. The `tools_profiles` tool takes no arguments. Bad arguments (unknown or wrong type) and calls to a tool that is not enabled return a tool result with `isError: true` that explains the fix, so the model can correct its call; unknown arguments list the tool's own arguments. The server does not run dev servers; use `portless run <cmd>` in a shell.
 
 ```json
 { "mcpServers": { "portless": { "command": "portless", "args": ["mcp"] } } }
