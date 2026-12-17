@@ -4,6 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { BgStore, type BgProcessEntry } from "./bg-store.js";
 
+function writeRegistry(file: string, value: string): void {
+  fs.writeFileSync(file, value, { mode: 0o600 });
+}
+
 function sampleEntry(overrides: Partial<BgProcessEntry> = {}): BgProcessEntry {
   return {
     version: 1,
@@ -46,6 +50,14 @@ describe("BgStore", () => {
 
   it("returns an empty registry when no bg registry exists", () => {
     expect(store.loadEntries()).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a redirected background state directory", () => {
+    const target = path.join(tmpDir, "other");
+    fs.mkdirSync(target, { mode: 0o700 });
+    fs.symlinkSync(target, store.getPaths().rootDir);
+    expect(() => store.upsertEntry(sampleEntry())).toThrow(/symlink/);
+    expect(fs.readdirSync(target)).toEqual([]);
   });
 
   it("persists entries with private file permissions", () => {
@@ -103,7 +115,7 @@ describe("BgStore", () => {
     store.ensureDirs();
     const bad = sampleEntry();
     (bad.intent.sharing as Record<string, unknown>).tailscaleHttp = "yes";
-    fs.writeFileSync(store.getPaths().registryPath, JSON.stringify([bad]));
+    writeRegistry(store.getPaths().registryPath, JSON.stringify([bad]));
     expect(store.loadEntries()).toEqual([]);
   });
 
@@ -127,7 +139,7 @@ describe("BgStore", () => {
     (badPrefix.intent as unknown as Record<string, unknown>).worktreePrefix = 7;
     const badFlag = sampleEntry({ id: "other" });
     (badFlag.intent as unknown as Record<string, unknown>).noWorktree = "yes";
-    fs.writeFileSync(store.getPaths().registryPath, JSON.stringify([badPrefix, badFlag]));
+    writeRegistry(store.getPaths().registryPath, JSON.stringify([badPrefix, badFlag]));
     expect(store.loadEntries()).toEqual([]);
   });
 
@@ -148,7 +160,7 @@ describe("BgStore", () => {
     (badRange.intent as unknown as Record<string, unknown>).appPortRange = [5000, 4000];
     const shortRange = sampleEntry({ id: "short" });
     (shortRange.intent as unknown as Record<string, unknown>).appPortRange = [5000];
-    fs.writeFileSync(
+    writeRegistry(
       store.getPaths().registryPath,
       JSON.stringify([badStrategy, badRange, shortRange])
     );
@@ -157,7 +169,7 @@ describe("BgStore", () => {
 
   it("loads only valid entries from a mixed registry", () => {
     store.ensureDirs();
-    fs.writeFileSync(
+    writeRegistry(
       store.getPaths().registryPath,
       JSON.stringify([
         sampleEntry(),
@@ -205,7 +217,7 @@ describe("BgStore", () => {
     it("aborts a mutation on corrupt JSON without changing the file", () => {
       store.ensureDirs();
       const raw = "{ not json";
-      fs.writeFileSync(store.getPaths().registryPath, raw);
+      writeRegistry(store.getPaths().registryPath, raw);
 
       expect(() => store.upsertEntry(sampleEntry())).toThrow(
         `Refusing to modify a corrupt background registry: ${store.getPaths().registryPath}`
@@ -216,7 +228,7 @@ describe("BgStore", () => {
     it("aborts a mutation on a non-array JSON document without changing the file", () => {
       store.ensureDirs();
       const raw = '{"a":1}';
-      fs.writeFileSync(store.getPaths().registryPath, raw);
+      writeRegistry(store.getPaths().registryPath, raw);
 
       expect(() => store.updateEntry("bg_01", { state: "ready" })).toThrow(
         `Refusing to modify a corrupt background registry: ${store.getPaths().registryPath}`
@@ -232,7 +244,7 @@ describe("BgStore", () => {
 
     it("keeps read paths fail-open for corrupt JSON", () => {
       store.ensureDirs();
-      fs.writeFileSync(store.getPaths().registryPath, "{ not json");
+      writeRegistry(store.getPaths().registryPath, "{ not json");
 
       expect(() => store.loadEntries()).not.toThrow();
       expect(store.loadEntries()).toEqual([]);
