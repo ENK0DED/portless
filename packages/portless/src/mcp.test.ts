@@ -1,7 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import * as net from "node:net";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -50,7 +51,7 @@ function sampleArgs(tool: ToolDef, requiredOnly: boolean): Record<string, unknow
   return args;
 }
 
-const CHILD_TOOLS = TOOLS.filter((t) => t.name !== "tools_profiles");
+const CHILD_TOOLS = TOOLS.filter((t) => !["tools_profiles", "wait_for_app"].includes(t.name));
 
 describe("tool registry", () => {
   it("has unique names, each in a non-all profile, and buildArgv covers them", () => {
@@ -79,6 +80,26 @@ describe("tool registry", () => {
 
 describe("buildArgv", () => {
   it.each([
+    [
+      "wait_for_app",
+      { name: "backend", path: "/v1", noWorktree: true },
+      ["get", "backend", "--no-worktree", "--path", "/v1", "--port"],
+    ],
+    ["get", { name: "backend", active: true }, ["get", "backend", "--active"]],
+    ["get", { name: "backend", port: true }, ["get", "backend", "--port"]],
+    [
+      "alias_add",
+      { name: "backend", https: true, port: 8443 },
+      ["alias", "backend", "8443", "--https"],
+    ],
+    [
+      "alias_remove",
+      { name: "web.test", path: "/api" },
+      ["alias", "--remove", "web.test", "--path", "/api"],
+    ],
+    ["proxy_start", { idleExit: 0 }, ["proxy", "start", "--idle-exit", "0"]],
+    ["proxy_start", { idleExit: 60 }, ["proxy", "start", "--idle-exit", "60"]],
+    ["doctor", { json: true }, ["doctor", "--json"]],
     ["get", { name: "backend", noWorktree: true }, ["get", "backend", "--no-worktree"]],
     ["get", { name: "backend", noWorktree: false }, ["get", "backend"]],
     ["alias_add", { name: "db", port: 5432, force: true }, ["alias", "db", "5432", "--force"]],
@@ -328,7 +349,7 @@ describe("tools/call validation", () => {
       arguments: { bogus: 1 },
     });
     expect(none.result.isError).toBe(true);
-    expect(none.result.content[0].text).toContain("Tool arguments: none");
+    expect(none.result.content[0].text).toContain("Tool arguments: json");
   });
 
   it("returns -32602 for an unknown tool and -32700 for a non-JSON line", async () => {
@@ -361,6 +382,145 @@ describe("tools/call validation", () => {
       arguments: { timeoutMs: 2147483648 },
     });
     expect(res.result.isError).toBe(true);
+  });
+});
+
+describe("concurrent MCP calls", () => {
+  const send = (
+    server: ReturnType<typeof createServer>,
+    id: number | string,
+    name: string,
+    args: Record<string, unknown> = {}
+  ) =>
+    server.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      })
+    );
+  const cancel = (server: ReturnType<typeof createServer>, requestId: number | string) =>
+    server.handleLine(
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } })
+    );
+  const success = { exitCode: 0, stdout: "4800\n", stderr: "" };
+
+  it("rechecks the registered port until the listener accepts connections", async () => {
+    const probe = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const run = vi
+      .fn()
+      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "missing route" })
+      .mockResolvedValueOnce(success)
+      .mockResolvedValue({ ...success, stdout: "4801\n" });
+    const server = createServer(["core"], run, probe);
+    const waiting = send(server, 1, "wait_for_app", { name: "web", path: "/api", timeoutMs: 2500 });
+    expect(await server.handleLine('{"id":2,"method":"ping"}')).toMatchObject({
+      id: 2,
+      result: {},
+    });
+    expect(await waiting).toMatchObject({
+      result: { structuredContent: { ready: true, port: 4801 }, isError: false },
+    });
+    expect(run.mock.calls[0][0]).toEqual(["get", "web", "--path", "/api", "--port"]);
+    expect(probe.mock.calls.map(([port]) => port)).toEqual([4800, 4801]);
+  });
+
+  it("never probes a URL, arbitrary port or unregistered target", async () => {
+    const probe = vi.fn();
+    const run = vi.fn().mockResolvedValue({ ...success, stdout: "https://example.test" });
+    const server = createServer(["core"], run, probe);
+    for (const args of [
+      { timeoutMs: 0 },
+      { timeoutMs: 120001 },
+      { extraArgs: ["--port"] },
+      { port: 4000 },
+      { name: "--help" },
+      {},
+    ]) {
+      expect(await send(server, 1, "wait_for_app", { name: "web", ...args })).toMatchObject({
+        result: { isError: true },
+      });
+    }
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("reports the last readiness state on timeout", async () => {
+    const server = createServer(
+      ["core"],
+      async () => success,
+      async () => false
+    );
+    expect(await send(server, 1, "wait_for_app", { name: "web", timeoutMs: 35 })).toMatchObject({
+      result: {
+        isError: true,
+        content: [{ text: expect.stringMatching(/Timed out.*loopback port 4800/) }],
+      },
+    });
+  });
+
+  it("handles cancellation and duplicate IDs without cancelling unrelated reads", async () => {
+    const run = vi.fn().mockImplementation(
+      (_argv, _cwd, _timeout, signal: AbortSignal) =>
+        new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve(success), { once: true });
+        })
+    );
+    const server = createServer(["core"], run);
+    const one = send(server, 1, "wait_for_app", { name: "web" });
+    const two = send(server, "1", "list");
+    expect(await send(server, 1, "list")).toMatchObject({ error: { code: -32600 } });
+    expect(await cancel(server, 1)).toBeNull();
+    expect(await one).toBeNull();
+    expect(run.mock.calls[1][3].aborted).toBe(false);
+    expect(await cancel(server, "1")).toBeNull();
+    expect(await two).toBeNull();
+    expect(await cancel(server, 99)).toBeNull();
+  });
+
+  it("serializes mutations, skips cancelled queued writes and lets reads overlap", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started: string[] = [];
+    const server = createServer(["core"], async (argv) => {
+      started.push(argv.at(-1)!);
+      if (argv.at(-1) === "one") await gate;
+      return success;
+    });
+    const first = send(server, 1, "alias_remove", { name: "one" });
+    const second = send(server, 2, "alias_remove", { name: "two" });
+    const third = send(server, 3, "alias_remove", { name: "three" });
+    await cancel(server, 2);
+    expect(await send(server, 4, "list")).toMatchObject({ result: { isError: false } });
+    expect(started).toEqual(["one", "list"]);
+    release();
+    expect(await second).toBeNull();
+    await Promise.all([first, third]);
+    expect(started).toEqual(["one", "list", "three"]);
+  });
+
+  it("preserves batch order and omits the cancelled response", async () => {
+    const server = createServer(
+      ["core"],
+      async () => success,
+      async () => false
+    );
+    const batch = server.handleLine(
+      JSON.stringify([
+        {
+          id: 1,
+          method: "tools/call",
+          params: { name: "wait_for_app", arguments: { name: "api" } },
+        },
+        { id: 2, method: "ping" },
+        { id: 3, method: "ping" },
+      ])
+    );
+    await cancel(server, 1);
+    expect(await batch).toMatchObject([{ id: 2 }, { id: 3 }]);
   });
 });
 
@@ -640,6 +800,8 @@ describe("portless mcp end to end", () => {
         .split("\n")
         .filter((l) => l.trim())
         .map((l) => JSON.parse(l));
+      expect(responses.at(-1).id).toBe(4);
+      responses.sort((a, b) => a.id - b.id);
       expect(responses.map((r) => r.id)).toEqual([1, 2, 3, 4]);
       expect(responses[1].result.content[0].text).toBe(expected);
       expect(responses[2].error).toBeUndefined();
@@ -650,6 +812,100 @@ describe("portless mcp end to end", () => {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
   }, 40_000);
+
+  it("resolves a path-scoped active registration over stdio and probes only its loopback listener", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-mcp-ready-"));
+    const listener = net.createServer((socket) => socket.end());
+    try {
+      await new Promise<void>((resolve, reject) => {
+        listener.once("error", reject);
+        listener.listen(0, "127.0.0.1", resolve);
+      });
+      const { port } = listener.address() as net.AddressInfo;
+      fs.writeFileSync(
+        path.join(stateDir, "routes.json"),
+        JSON.stringify([
+          { hostname: "web.localhost", pathPrefix: "/api", pid: 0, port },
+          { hostname: "web.localhost", pathPrefix: "/", pid: 0, port: 1 },
+        ]),
+        { mode: 0o600 }
+      );
+      const child = spawn(process.execPath, [CLI_PATH, "mcp"], {
+        env: {
+          ...process.env,
+          PORTLESS_STATE_DIR: stateDir,
+          PORTLESS_SUFFIX: "localhost",
+          PORTLESS_PORT: "45177",
+          PORTLESS_SYNC_HOSTS: "0",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+        timeout: 8000,
+      });
+      let stdout = "",
+        stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.stdin.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "wait_for_app",
+            arguments: { name: "web", path: "/api", noWorktree: true, timeoutMs: 5000 },
+          },
+        }) + "\n"
+      );
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+      expect(code, stderr).toBe(0);
+      expect(JSON.parse(stdout), stdout).toMatchObject({
+        id: 1,
+        result: { isError: false, structuredContent: { ready: true, port } },
+      });
+    } finally {
+      listener.close();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }, 10000);
+
+  it("accepts ping and cancellation over stdio while a wait is pending", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-mcp-cancel-"));
+    try {
+      const messages = [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "wait_for_app", arguments: { name: "missing", timeoutMs: 60000 } },
+        },
+        { jsonrpc: "2.0", id: 2, method: "ping" },
+        { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } },
+      ];
+      const child = spawnSync(process.execPath, [CLI_PATH, "mcp"], {
+        env: {
+          ...process.env,
+          PORTLESS_STATE_DIR: stateDir,
+          PORTLESS_PORT: "45177",
+          PORTLESS_SYNC_HOSTS: "0",
+        },
+        input: messages.map((m) => JSON.stringify(m)).join("\n") + "\n",
+        timeout: 5000,
+        encoding: "utf8",
+      });
+      expect(child.error).toBeUndefined();
+      expect(child.status, child.stderr).toBe(0);
+      expect(JSON.parse(child.stdout)).toMatchObject({ id: 2, result: {} });
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }, 10000);
 
   it("answers the reported 2025-03-26 batch script over stdio", async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-mcp-batch-"));
@@ -703,6 +959,9 @@ describe("portless mcp end to end", () => {
       .filter((line) => line.trim())
       .map((line) => JSON.parse(line));
     expect(responses).toHaveLength(3);
+    const firstId = (response: { id: number } | { id: number }[]) =>
+      Array.isArray(response) ? response[0].id : response.id;
+    responses.sort((a, b) => firstId(a) - firstId(b));
     expect(Array.isArray(responses[0])).toBe(false);
     expect(responses[0].id).toBe(1);
     expect(responses[0].result.protocolVersion).toBe("2025-03-26");

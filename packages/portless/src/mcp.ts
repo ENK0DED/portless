@@ -7,7 +7,8 @@
  * (blocks), bg logs --follow (blocks), trust, clean, hosts sync, hosts clean,
  * and service (may prompt for sudo or need a TTY), tunnel and the sharing flags
  * (public exposure is not typed into any tool), plus mcp and --help (the server
- * itself and human help).
+ * itself and human help). Single-app proxy opt-out (proxy: false), isolated
+ * Turbo loaders, quiet output and detached stdin apply to shell launches.
  */
 
 /** Commands in `portless --help` that deliberately have no MCP tool. */
@@ -58,6 +59,10 @@ export const OMITTED_FLAGS: Record<string, Record<string, string>> = {
 declare const __VERSION__: string;
 
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import * as net from "node:net";
+import { LOOPBACK_DIAL_OPTIONS } from "./proxy.js";
+import { MAX_IDLE_EXIT_SECONDS } from "./proxy-state.js";
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import colors from "./colors.js";
@@ -216,12 +221,14 @@ export const TOOLS: ToolDef[] = [
   tool(
     "get",
     "Get app URL",
-    "Print the URL for an app name, using the same hostname and worktree logic as portless run. The app does not need to be running.",
+    "Print the URL for an app name, using the same hostname and worktree logic as portless run. By default the app does not need to be running. Use active to require registration or port for the registered backend port.",
     {
       name: NAME_PROPERTY,
       ...WORKTREE_PROPERTIES,
       path: PATH_PROPERTY,
       json: JSON_PROPERTY,
+      active: { type: "boolean", description: "Require an active registered route." },
+      port: { type: "boolean", description: "Print only the registered backend port." },
     },
     ["name"],
     {
@@ -232,6 +239,27 @@ export const TOOLS: ToolDef[] = [
     }
   ),
   tool(
+    "wait_for_app",
+    "Wait for a registered app",
+    "Wait until the named route is registered and its loopback TCP port accepts connections. Does not send HTTP requests, start apps or change routes.",
+    {
+      name: NAME_PROPERTY,
+      ...WORKTREE_PROPERTIES,
+      path: PATH_PROPERTY,
+      cwd: SHARED_PROPERTIES.cwd,
+      timeoutMs: {
+        type: "integer",
+        minimum: 1,
+        maximum: DEFAULT_TIMEOUT_MS,
+        default: 30000,
+        description: "Total time limit in milliseconds.",
+      },
+    },
+    ["name"],
+    READ_ONLY,
+    true
+  ),
+  tool(
     "alias_add",
     "Add alias",
     "Register a static route for a service portless does not run, such as a database.",
@@ -239,6 +267,10 @@ export const TOOLS: ToolDef[] = [
       name: NAME_PROPERTY,
       port: PORT_PROPERTY,
       path: PATH_PROPERTY,
+      https: {
+        type: "boolean",
+        description: "Verify HTTPS when connecting to the loopback backend. Incompatible with h2c.",
+      },
       h2c: {
         type: "boolean",
         description: "Forward to an HTTP/2 cleartext (h2c or gRPC) upstream.",
@@ -260,8 +292,8 @@ export const TOOLS: ToolDef[] = [
   tool(
     "alias_remove",
     "Remove alias",
-    "Remove a static route registered with alias add.",
-    { name: NAME_PROPERTY },
+    "Remove a static alias by exact name and path, including an unambiguous alias on a former suffix. Never removes a process-owned route.",
+    { name: NAME_PROPERTY, path: PATH_PROPERTY },
     ["name"],
     {
       readOnlyHint: false,
@@ -302,6 +334,13 @@ export const TOOLS: ToolDef[] = [
         type: "boolean",
         description: "Generate or reuse certificates without adding the CA to the trust store.",
       },
+      idleExit: {
+        type: "integer",
+        minimum: 0,
+        maximum: MAX_IDLE_EXIT_SECONDS,
+        description:
+          "Seconds to wait after the last app exits. Zero disables idle exit. Installed services stay running.",
+      },
       routesCleanupInterval: {
         type: "integer",
         minimum: 0,
@@ -341,7 +380,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "proxy_status",
     "Proxy status",
-    "Report whether the shared portless proxy is running and its pid, port, HTTPS, suffixes (tlds), LAN mode and IP, unprivileged mode, wildcard mode, and state directory, read from the proxy and its state files. Read-only: never starts, stops, or elevates the proxy, and exits 0 whether or not it is running. Pass json for one line of JSON with every field always present; everything except running and stateDir is null while the proxy is stopped.",
+    "Report whether the shared portless proxy is running and its pid, port, HTTPS, suffixes (tlds), LAN mode and IP, unprivileged mode, wildcard mode, idle exit delay and state directory, read from the proxy and its state files. Read-only: never starts, stops, or elevates the proxy, and exits 0 whether or not it is running. Pass json for one line of JSON with every field always present; everything except running and stateDir is null while the proxy is stopped.",
     { json: { type: "boolean", description: "Print JSON instead of text." } },
     [],
     {
@@ -354,8 +393,8 @@ export const TOOLS: ToolDef[] = [
   tool(
     "doctor",
     "Run doctor",
-    "Check local portless health, including the proxy, certificates, and routes. Linux trust checks account for pending system refreshes and accept NSS aliases with a matching SHA-256 fingerprint and TLS CA trust. Run portless trust to retry a failed refresh.",
-    {},
+    "Check local portless health, including the proxy, certificates, and routes. Linux trust checks account for pending system refreshes and accept NSS aliases with a matching SHA-256 fingerprint and TLS CA trust. Run portless trust to retry a failed refresh. Reports trust store capabilities and LAN publisher failures.",
+    { json: JSON_PROPERTY },
     [],
     {
       readOnlyHint: true,
@@ -501,6 +540,7 @@ export const PROFILES: Record<string, { description: string; tools: string[] | "
     tools: [
       "list",
       "get",
+      "wait_for_app",
       "alias_add",
       "alias_remove",
       "bg_list",
@@ -702,13 +742,22 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       argv.push("list");
       if (readBoolean(args, "json") === true) argv.push("--json");
       break;
+    case "wait_for_app":
     case "get": {
       const name = readRequiredName(args, "name");
       argv.push("get", name);
       pushWorktree(argv, args);
       const path = readOptionalWord(args, "path");
       if (path !== undefined) argv.push("--path", path);
-      if (readBoolean(args, "json") === true) argv.push("--json");
+      if (toolName === "wait_for_app") {
+        readInteger(args, "timeoutMs", 1, DEFAULT_TIMEOUT_MS);
+        if (extraArgs.length > 0) fail("wait_for_app does not accept extraArgs");
+        argv.push("--port");
+      } else {
+        if (readBoolean(args, "json") === true) argv.push("--json");
+        if (readBoolean(args, "active")) argv.push("--active");
+        if (readBoolean(args, "port")) argv.push("--port");
+      }
       break;
     }
     case "alias_add": {
@@ -717,6 +766,7 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       argv.push("alias", name, String(port));
       const path = readOptionalWord(args, "path");
       if (path !== undefined) argv.push("--path", path);
+      if (readBoolean(args, "https") === true) argv.push("--https");
       if (readBoolean(args, "h2c") === true) argv.push("--h2c");
       if (readBoolean(args, "force") === true) argv.push("--force");
       break;
@@ -724,6 +774,8 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
     case "alias_remove": {
       const name = readRequiredName(args, "name");
       argv.push("alias", "--remove", name);
+      const path = readOptionalWord(args, "path");
+      if (path !== undefined) argv.push("--path", path);
       break;
     }
     case "tools_profiles":
@@ -745,6 +797,8 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       if (readBoolean(args, "skipTrust") === true) argv.push("--skip-trust");
       const interval = readInteger(args, "routesCleanupInterval", 0, 2147483647);
       if (interval !== undefined) argv.push("--routes-cleanup-interval", String(interval));
+      const idle = readInteger(args, "idleExit", 0, MAX_IDLE_EXIT_SECONDS);
+      if (idle !== undefined) argv.push("--idle-exit", String(idle));
       break;
     }
     case "proxy_stop": {
@@ -759,6 +813,7 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       break;
     case "doctor":
       argv.push("doctor");
+      if (readBoolean(args, "json") === true) argv.push("--json");
       break;
     case "prune":
       argv.push("prune");
@@ -853,9 +908,11 @@ export function toToolResult(run: { exitCode: number | null; stdout: string; std
 function runChild(
   argv: string[],
   cwd: string,
-  timeoutMs: number
+  timeoutMs: number,
+  signal: AbortSignal
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string } | { spawnError: string }> {
   return new Promise((resolve) => {
+    signal.throwIfAborted();
     const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
     delete env.FORCE_COLOR;
     delete env.PORTLESS;
@@ -873,6 +930,11 @@ function runChild(
     let settled = false;
     let timedOut = false;
 
+    const abort = () => {
+      killTree(child, "SIGKILL");
+      finish(null);
+    };
+    signal.addEventListener("abort", abort, { once: true });
     const timer = setTimeout(() => {
       timedOut = true;
       killTree(child, "SIGKILL");
@@ -883,6 +945,7 @@ function runChild(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
       const stdout = stripVTControlCharacters(Buffer.concat(out).toString("utf8"));
       let stderr = stripVTControlCharacters(Buffer.concat(err).toString("utf8"));
       if (timedOut) {
@@ -898,6 +961,7 @@ function runChild(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
       resolve({ spawnError: error.message });
     });
     child.on("close", finish);
@@ -923,12 +987,80 @@ function resultResponse(id: unknown, result: Record<string, unknown>): Record<st
   return { jsonrpc: "2.0", id, result };
 }
 
+function probeLoopback(port: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ ...LOOPBACK_DIAL_OPTIONS, port, signal });
+    const finish = (listening: boolean) => {
+      socket.destroy();
+      resolve(listening);
+    };
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+    socket.setTimeout(1000, () => finish(false));
+  });
+}
+
+type Runner = typeof runChild;
+type Probe = typeof probeLoopback;
+
+async function waitForApp(
+  argv: string[],
+  cwd: string,
+  timeout: number,
+  signal: AbortSignal,
+  run: Runner,
+  probe: Probe
+) {
+  const end = performance.now() + timeout;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
+  let last = "waiting for registration";
+  while (!deadline.aborted && performance.now() < end) {
+    const result = await run(argv, cwd, Math.max(1, Math.ceil(end - performance.now())), deadline);
+    if (deadline.aborted) break;
+    if ("spawnError" in result) return toolErrorResult(result.spawnError);
+    const output = result.stdout.trim();
+    if (result.exitCode === 0) {
+      const port = Number(output);
+      if (!/^\d+$/.test(output) || port < 1 || port > 65535)
+        return toolErrorResult("Expected a single registered port from portless get --port.");
+      last = `waiting for the listener on loopback port ${port}`;
+      if ((await probe(port, deadline)) && !deadline.aborted) {
+        return {
+          content: [{ type: "text", text: `App is listening on loopback port ${port}.` }],
+          structuredContent: { ready: true, port },
+          isError: false,
+        };
+      }
+    } else {
+      last = result.stderr.trim() || "waiting for registration";
+    }
+    if (!deadline.aborted)
+      await delay(250, undefined, { signal: deadline }).catch((error) => {
+        if (!deadline.aborted) throw error;
+      });
+  }
+  return toolErrorResult(`Timed out after ${timeout}ms while ${last}`);
+}
+
 /** A server for the given canonical profile names. */
-export function createServer(profiles: string[]): {
+export function createServer(
+  profiles: string[],
+  run: Runner = runChild,
+  probe: Probe = probeLoopback
+): {
   handleLine(line: string): Promise<Record<string, unknown> | Record<string, unknown>[] | null>;
   readonly shutdown: boolean;
+  abort(): void;
 } {
   let shutdown = false;
+  const active = new Map<unknown, { controller: AbortController; tool: string }>();
+  let mutations = Promise.resolve();
+  let reads = 0;
+  const abort = (onlyWaits = false) => {
+    for (const request of active.values()) {
+      if (!onlyWaits || request.tool === "wait_for_app") request.controller.abort();
+    }
+  };
   const enabled = new Set<string>();
   for (const profileName of profiles) {
     const profile = PROFILES[profileName];
@@ -949,7 +1081,14 @@ export function createServer(profiles: string[]): {
     if (typeof method !== "string") {
       return hasId ? errorResponse(id, -32600, "Invalid request: missing method") : null;
     }
-    if (!hasId) return null;
+    if (!hasId) {
+      if (method === "notifications/cancelled" && isObject(message.params)) {
+        const requestId = message.params.requestId;
+        if (typeof requestId === "string" || typeof requestId === "number")
+          active.get(requestId)?.controller.abort();
+      }
+      return null;
+    }
 
     const params = message.params;
 
@@ -968,6 +1107,8 @@ export function createServer(profiles: string[]): {
             : PROTOCOL_VERSIONS[0];
         const lookup: string[] = [];
         if (enabled.has("get")) lookup.push("the get tool to find an app's URL");
+        if (enabled.has("wait_for_app"))
+          lookup.push("wait_for_app to wait for a registered listener");
         if (enabled.has("list")) lookup.push("the list tool to see active routes");
         const instructions = [
           `Portless MCP server. Active profiles: ${profiles.join(", ")}.`,
@@ -1074,14 +1215,45 @@ export function createServer(profiles: string[]): {
           const cwd = typeof args.cwd === "string" ? args.cwd : process.cwd();
           const timeoutMs =
             typeof args.timeoutMs === "number" ? args.timeoutMs : DEFAULT_TIMEOUT_MS;
-          const run = await runChild(argv, cwd, timeoutMs);
-          if ("spawnError" in run) {
+          if (active.has(id)) return errorResponse(id, -32600, "Duplicate active request ID");
+          const readOnly = def.annotations.readOnlyHint;
+          if (active.size >= 40 || (readOnly && reads >= 8)) {
             return resultResponse(
               id,
-              toolErrorResult(`Failed to run portless in ${cwd}: ${run.spawnError}`)
+              toolErrorResult("Too many pending calls. Retry after an active call completes.")
             );
           }
-          return resultResponse(id, toToolResult(run));
+          const controller = new AbortController();
+          const signal = controller.signal;
+          active.set(id, { controller, tool: toolName });
+          if (readOnly) reads++;
+          const execute = async () => {
+            if (signal.aborted) return null;
+            if (toolName === "wait_for_app") {
+              const timeout = typeof args.timeoutMs === "number" ? args.timeoutMs : 30000;
+              return waitForApp(argv, cwd, timeout, signal, run, probe);
+            }
+            const result = await run(argv, cwd, timeoutMs, signal);
+            if ("spawnError" in result)
+              return toolErrorResult(`Failed to run portless in ${cwd}: ${result.spawnError}`);
+            return toToolResult(result);
+          };
+          try {
+            const pending = readOnly ? execute() : mutations.then(execute);
+            if (!readOnly)
+              mutations = pending.then(
+                () => undefined,
+                () => undefined
+              );
+            const result = await pending;
+            return !result || signal.aborted ? null : resultResponse(id, result);
+          } catch (error) {
+            if (signal.aborted) return null;
+            throw error;
+          } finally {
+            active.delete(id);
+            if (readOnly) reads--;
+          }
         } catch (error) {
           if (error instanceof McpError && error.code === -32602) {
             return resultResponse(id, toolErrorResult(error.message));
@@ -1094,6 +1266,7 @@ export function createServer(profiles: string[]): {
       }
       case "shutdown": {
         shutdown = true;
+        abort(true);
         return resultResponse(id, {});
       }
       default:
@@ -1132,6 +1305,7 @@ export function createServer(profiles: string[]): {
       }
       return handleRequest(message);
     },
+    abort: () => abort(),
     get shutdown() {
       return shutdown;
     },
@@ -1154,8 +1328,12 @@ export function printMcpHelp(): void {
       "",
       "Common tools:",
       "  list            List active routes (orphaned dev servers are marked).",
-      "  get             Print an app URL.",
-      "  alias_add       Register a static route.",
+      "  get             Print an app URL, require active routes or return a port.",
+      "  wait_for_app    Wait for a registered loopback TCP listener (30s default).",
+      "  doctor          Inspect local health, optionally as JSON (diagnostics profile).",
+      "  proxy_start     Set idleExit in seconds (0 disables, proxy profile).",
+      "  alias_add       Register a static HTTP, verified HTTPS or h2c route.",
+      "  alias_remove    Remove a static alias by name and optional path.",
       "  bg_list         List background apps (also bg_status and bg_logs).",
       "  bg_start        Start a background app (background profile; also bg_stop, bg_restart).",
       "  tools_profiles  Show active and available profiles.",
@@ -1167,12 +1345,14 @@ export function printMcpHelp(): void {
       "which is read-only for background apps. Add background to start, stop, and",
       "restart them. Public sharing (tunnels, Tailscale, ngrok, NetBird) is not typed",
       "into any tool; start shared apps from a shell.",
-      "Aliases: default = core, full = all. Use the extraArgs argument on any tool",
-      "to append CLI flags that are not typed into the tool schema; sharing flags are rejected.",
+      "Aliases: default = core, full = all. Child commands support extraArgs.",
+      "Read-only calls can overlap. Mutations run in order. Send notifications/cancelled",
+      "with requestId to cancel a pending call. Batch responses retain request order.",
       "",
       "Environment:",
       "  PORTLESS_STATE_DIR  Directory for portless state.",
       "  PORTLESS_PORT       Default proxy port.",
+      "  PORTLESS_IDLE_EXIT  Idle delay in seconds (0 disables).",
       "  PORTLESS_SUFFIX     Default suffix or comma separated suffix list.",
       "  PORTLESS_TLD        Compatibility alias for PORTLESS_SUFFIX.",
       "  PORTLESS_APP_PORT_STRATEGY, PORTLESS_APP_PORT_RANGE",
@@ -1228,20 +1408,32 @@ export async function runMcp(args: string[]): Promise<void> {
 
   const server = createServer(profiles);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const onStreamError = (): void => rl.close();
+  const pending = new Set<Promise<void>>();
+  const onStreamError = () => {
+    server.abort();
+    rl.close();
+  };
   process.stdout.on("error", onStreamError);
-
-  for await (const line of rl) {
-    const response = await server.handleLine(line);
-    if (response !== null) {
-      try {
-        process.stdout.write(`${JSON.stringify(response)}\n`);
-      } catch {
+  const write = (response: unknown) => {
+    if (response !== null) process.stdout.write(`${JSON.stringify(response)}\n`);
+  };
+  try {
+    for await (const line of rl) {
+      const result = server.handleLine(line);
+      if (server.shutdown) {
+        await Promise.all(pending);
+        write(await result);
         break;
       }
+      const task = result
+        .then(write)
+        .catch(onStreamError)
+        .finally(() => pending.delete(task));
+      pending.add(task);
     }
-    if (server.shutdown) break;
+    await Promise.all(pending);
+  } finally {
+    rl.close();
+    process.stdout.off("error", onStreamError);
   }
-  rl.close();
-  process.stdout.off("error", onStreamError);
 }
