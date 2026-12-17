@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { cleanupAll, getPublished, mdnsFqdn, publish, startLanIpMonitor } from "./mdns.js";
+import {
+  cleanupAll,
+  getPublished,
+  mdnsFqdn,
+  publish,
+  startLanIpMonitor,
+  unpublish,
+} from "./mdns.js";
 
 const spawnMock = vi.hoisted(() => vi.fn());
 
@@ -141,6 +148,31 @@ describe("publish", () => {
 
     expect(getPublished()).not.toContain("myapp.test");
     expect(getPublished()).not.toContain("myapp.test.local");
+  });
+
+  it.skipIf(process.platform === "win32").each(["exit", "error"])(
+    "keeps a replacement publisher after the previous child's late %s",
+    (event) => {
+      const onError = vi.fn();
+      publish("app.local", 3000, "192.168.1.10", onError);
+      const old = spawnMock.mock.results[0].value;
+      unpublish("app.local");
+      publish("app.local", 3000, "192.168.1.11", onError);
+      const replacement = spawnMock.mock.results[1].value;
+      old.emit(event, new Error("old publisher stopped"));
+      expect(getPublished()).toEqual(["app.local"]);
+      expect(onError).not.toHaveBeenCalled();
+      cleanupAll();
+      expect(replacement.kill).toHaveBeenCalledWith("SIGTERM");
+    }
+  );
+
+  it.skipIf(process.platform === "win32")("reports failures of the active publisher", () => {
+    const onError = vi.fn();
+    publish("app.local", 3000, "192.168.1.10", onError);
+    spawnMock.mock.results[0].value.emit("error", new Error("failed"));
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("failed"));
+    expect(getPublished()).toEqual([]);
   });
 
   // Positive publish requires a platform mDNS publisher (dns-sd/avahi);

@@ -172,7 +172,9 @@ export function publish(
     detached: false,
   });
 
+  // An old publisher can finish after a port or LAN IP change replaced it.
   child.on("error", (err) => {
+    if (activePublishers.get(hostname) !== child) return;
     activePublishers.delete(hostname);
     const msg =
       (err as NodeJS.ErrnoException).code === "ENOENT"
@@ -182,7 +184,7 @@ export function publish(
   });
 
   child.on("exit", () => {
-    activePublishers.delete(hostname);
+    if (activePublishers.get(hostname) === child) activePublishers.delete(hostname);
   });
 
   activePublishers.set(hostname, child);
