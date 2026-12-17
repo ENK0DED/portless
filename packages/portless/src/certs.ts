@@ -612,7 +612,7 @@ export function ensureCerts(stateDir: string): {
 
 export type IsCATrustedOptions = {
   /**
-   * Answer from the trust marker left by an earlier successful trust when it
+   * On macOS, answer from the trust marker left by an earlier successful trust when it
    * matches (default true). Pass false to always ask the OS: the marker still
    * matches after the user removes the CA from a store.
    */
@@ -641,15 +641,10 @@ export function isCATrusted(
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   if (!fileExists(caCertPath)) return false;
 
-  // Fast path: if we previously trusted this exact CA, skip the OS check.
-  // On Linux (including WSL) the Windows user store and the NSS database can
-  // change independently, so a marker never answers there.
-  const marker = useMarker && process.platform !== "linux" ? readTrustMarker(stateDir) : null;
-  if (marker) {
-    const fp = caFingerprint(stateDir);
-    const expected = fp && isWSL() ? `wsl:${fp}` : fp;
-    if (expected && marker === expected) return true;
-  }
+  // The macOS keychain check can prompt or stall. On Linux and Windows
+  // a marker is never authoritative for the active stores.
+  const marker = useMarker && process.platform === "darwin" ? readTrustMarker(stateDir) : null;
+  if (marker && marker === caFingerprint(stateDir)) return true;
 
   if (process.platform === "darwin") {
     return isCATrustedMacOS(caCertPath);
@@ -657,7 +652,8 @@ export function isCATrusted(
     // A copy in the source directory can outlive a failed refresh, even
     // when WSL successfully installed the CA on the Windows side.
     const trustedLinux =
-      !fs.existsSync(path.join(stateDir, CA_TRUST_REFRESH_PENDING)) && linuxSourceMatches(stateDir);
+      !fs.existsSync(path.join(stateDir, CA_TRUST_REFRESH_PENDING)) &&
+      linuxBundleTrusts(stateDir, getLinuxCATrustConfig());
     if (!isWSL()) return trustedLinux && isCATrustedNSS(caCertPath);
     let trustedWindows = false;
     try {
@@ -727,6 +723,7 @@ function loginKeychainPath(): string {
  */
 export interface LinuxCATrustConfig {
   certDir?: string;
+  bundlePaths?: readonly string[];
   updateCommand?: string;
   manualSetupMessage?: string;
 }
@@ -741,20 +738,31 @@ const LINUX_CA_TRUST_CONFIGS: Record<string, LinuxCATrustConfig> = {
   debian: {
     certDir: "/usr/local/share/ca-certificates",
     updateCommand: "update-ca-certificates",
+    bundlePaths: ["/etc/ssl/certs/ca-certificates.crt"],
   },
   arch: {
     certDir: "/etc/ca-certificates/trust-source/anchors",
     updateCommand: "update-ca-trust",
+    bundlePaths: [
+      "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+      "/etc/ssl/certs/ca-certificates.crt",
+    ],
   },
   fedora: {
     certDir: "/etc/pki/ca-trust/source/anchors",
     updateCommand: "update-ca-trust",
+    bundlePaths: [
+      "/etc/pki/tls/certs/ca-bundle.crt",
+      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ],
   },
   suse: {
     certDir: "/etc/pki/trust/anchors",
     updateCommand: "update-ca-certificates",
+    bundlePaths: ["/var/lib/ca-certificates/ca-bundle.pem", "/etc/ssl/certs/ca-certificates.crt"],
   },
   nixos: {
+    bundlePaths: ["/etc/ssl/certs/ca-certificates.crt"],
     manualSetupMessage:
       'NixOS does not support automatic CA trust updates via update-ca-certificates. Add the generated CA file to your NixOS config (for example: `security.pki.certificateFiles = ["{CERT_PATH}"];`) and run `sudo nixos-rebuild switch`.',
   },
@@ -766,14 +774,16 @@ const LINUX_CA_TRUST_CONFIGS: Record<string, LinuxCATrustConfig> = {
  */
 function detectLinuxDistro(): string | undefined {
   try {
-    const osRelease = fs.readFileSync("/etc/os-release", "utf-8").toLowerCase();
-    // ID_LIKE often lists parent distros (e.g., "ID_LIKE=arch" or "ID_LIKE=debian")
-    if (osRelease.includes("nixos")) return "nixos";
-    if (osRelease.includes("arch")) return "arch";
-    if (osRelease.includes("fedora") || osRelease.includes("rhel") || osRelease.includes("centos"))
-      return "fedora";
-    if (osRelease.includes("suse")) return "suse";
-    if (osRelease.includes("debian") || osRelease.includes("ubuntu")) return "debian";
+    const release = fs.readFileSync("/etc/os-release", "utf-8").toLowerCase();
+    // Only IDs indicate distro families. Other fields may mention aarch64.
+    const ids = [...release.matchAll(/^(?:id|id_like)=(.*)$/gm)].flatMap((match) =>
+      match[1].replace(/["']/g, "").split(/\s+/)
+    );
+    if (ids.includes("nixos")) return "nixos";
+    if (ids.includes("arch")) return "arch";
+    if (ids.some((id) => ["fedora", "rhel", "centos"].includes(id))) return "fedora";
+    if (ids.some((id) => id.includes("suse"))) return "suse";
+    if (ids.includes("debian") || ids.includes("ubuntu")) return "debian";
   } catch {
     // /etc/os-release missing
   }
@@ -811,11 +821,73 @@ function linuxCATrustErrorMessage(caCertPath: string, config?: LinuxCATrustConfi
   );
 }
 
-function installLinuxCA(stateDir: string, certDir: string, updateCommand: string): void {
+function linuxBundlePath(config: LinuxCATrustConfig | undefined): string | undefined {
+  const paths = config?.bundlePaths ?? [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-bundle.crt",
+  ];
+  return paths.find(fileExists);
+}
+
+/** Match the exact DER trust anchor in the active PEM bundle. The copied
+ * source can exist even if the updater succeeded without rebuilding it. */
+function linuxBundleTrusts(stateDir: string, config: LinuxCATrustConfig | undefined): boolean {
+  const bundle = linuxBundlePath(config);
+  if (!bundle) return false;
+  try {
+    const ca = new crypto.X509Certificate(fs.readFileSync(path.join(stateDir, CA_CERT_FILE)));
+    const expected = ca.raw.toString("base64");
+    const pem = fs.readFileSync(bundle, "utf8");
+    for (const match of pem.matchAll(
+      /-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----/g
+    )) {
+      if (match[1].replace(/\s/g, "") === expected) return true;
+    }
+  } catch {
+    // Missing or unreadable local CA or bundle cannot establish trust.
+  }
+  return false;
+}
+
+export function getCATrustCapabilities(): {
+  systemStore: string;
+  automatic: boolean;
+  bundlePath?: string;
+  nssDatabase?: string;
+  windowsStore: boolean;
+} {
+  if (process.platform === "linux") {
+    const config = getLinuxCATrustConfig();
+    return {
+      systemStore: config?.updateCommand ?? "manual Linux trust",
+      automatic: !!config?.updateCommand,
+      bundlePath: linuxBundlePath(config),
+      nssDatabase: linuxNSSDatabase(),
+      windowsStore: isWSL(),
+    };
+  }
+  const mac = process.platform === "darwin";
+  const windowsStore = process.platform === "win32";
+  return {
+    systemStore: mac ? "macOS Keychain" : windowsStore ? "Windows CurrentUser Root" : "unsupported",
+    automatic: mac || windowsStore,
+    windowsStore,
+  };
+}
+
+function installLinuxCA(stateDir: string, config: LinuxCATrustConfig): void {
+  const { certDir, updateCommand } = config;
+  if (!certDir || !updateCommand) throw new Error("Missing Linux trust configuration");
   if (!fs.existsSync(certDir)) fs.mkdirSync(certDir, { recursive: true });
   markTrustRefreshPending(stateDir);
   fs.copyFileSync(path.join(stateDir, CA_CERT_FILE), path.join(certDir, "portless-ca.crt"));
   execFileSync(updateCommand, [], { stdio: "pipe", timeout: 30_000 });
+  if (!linuxBundleTrusts(stateDir, config)) {
+    throw new Error(
+      `The active CA bundle does not contain the portless CA after ${updateCommand}. Check the system trust configuration and retry portless trust.`
+    );
+  }
   fs.unlinkSync(path.join(stateDir, CA_TRUST_REFRESH_PENDING));
 }
 
@@ -1340,7 +1412,7 @@ export function trustCA(stateDir: string): TrustCAResult {
           errors.push("Could not add CA to the WSL Linux trust store. " + linuxMessage);
         }
       } else {
-        installLinuxCA(stateDir, config.certDir, config.updateCommand);
+        installLinuxCA(stateDir, config);
         trustedLinux = true;
       }
     } catch (err: unknown) {
@@ -1356,6 +1428,7 @@ export function trustCA(stateDir: string): TrustCAResult {
     }
 
     if (trustedWindows || trustedLinux) {
+      warnings.push(...errors);
       // Browsers inside WSL (WSLg) read the Linux user's NSS database, which
       // has no relation to which of the two stores above succeeded.
       try {
@@ -1406,20 +1479,22 @@ export function trustCA(stateDir: string): TrustCAResult {
       if (!config?.certDir || !config.updateCommand) {
         return { trusted: false, error: linuxCATrustErrorMessage(caCertPath, config) };
       }
-      installLinuxCA(stateDir, config.certDir, config.updateCommand);
+      installLinuxCA(stateDir, config);
       let warning: string | undefined;
       try {
         updateCATrustNSS(caCertPath);
       } catch (err: unknown) {
         warning = nssWarning(err);
       }
-      if (isWSL()) {
-        trustWindowsCA(caCertPath, wslWindowsCAStoreOptions());
-      }
       writeTrustMarker(stateDir);
       return warning ? { trusted: true, warning } : { trusted: true };
     } else if (process.platform === "win32") {
       trustWindowsCA(caCertPath);
+      if (!isWindowsCATrusted(caCertPath))
+        return {
+          trusted: false,
+          error: "The Windows CurrentUser Root store did not report the portless CA as trusted.",
+        };
       writeTrustMarker(stateDir);
       return { trusted: true };
     }
@@ -1566,7 +1641,11 @@ export function untrustCALinux(
     }
   }
 
-  if (errors.length > 0 || linuxSourceMatches(stateDir, activeConfig)) {
+  if (
+    errors.length > 0 ||
+    linuxSourceMatches(stateDir, activeConfig) ||
+    linuxBundleTrusts(stateDir, activeConfig)
+  ) {
     return {
       removed: false,
       error:

@@ -6,6 +6,7 @@ import * as crypto from "node:crypto";
 import * as childProcess from "node:child_process";
 import {
   ensureCerts,
+  getCATrustCapabilities,
   isCATrusted,
   nssCertutilMissingWarning,
   trustCA,
@@ -43,6 +44,8 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
   let stateDir: string;
   let ca: string;
   let systemCA: string | undefined;
+  let bundleOverride: string | undefined;
+  const bundlePath = "/etc/ssl/certs/ca-certificates.crt";
   let databases: Map<string, Map<string, { pem: string; trust: string }>>;
   let certutilError: Error | undefined;
   let nssUsers: (string | undefined)[];
@@ -65,6 +68,7 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
     ensureCerts(stateDir);
     ca = fs.readFileSync(path.join(stateDir, "ca.pem"), "utf-8");
     systemCA = ca;
+    bundleOverride = undefined;
     databases = new Map();
     nssUsers = [];
     updateCommands = [];
@@ -81,7 +85,9 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
     const unlink = fs.unlinkSync;
     const exists = fs.existsSync;
     vi.spyOn(fs, "readFileSync").mockImplementation((file, options) => {
-      if (file === "/etc/os-release") return "ID=ubuntu\n";
+      if (file === bundlePath) return bundleOverride ?? systemCA ?? "";
+      if (file === "/etc/os-release")
+        return 'ID=linuxmint\nID_LIKE="ubuntu debian"\nARCHITECTURE=aarch64\n';
       if (file === systemPath && systemCA !== undefined) return systemCA;
       return readFile(file, options);
     });
@@ -91,6 +97,7 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
       return exists(file);
     });
     vi.spyOn(fs, "accessSync").mockImplementation((file, mode) => {
+      if (file === bundlePath) return;
       if (file === systemPath) {
         if (systemCA === undefined) throw new Error("not installed");
         return;
@@ -149,6 +156,57 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it("reports the detected trust mechanisms and active database", () => {
+    store.wsl = true;
+    createDB();
+    expect(getCATrustCapabilities()).toEqual({
+      automatic: true,
+      systemStore: "update-ca-certificates",
+      bundlePath,
+      nssDatabase: path.join(home, ".local/share/pki/nssdb"),
+      windowsStore: true,
+    });
+  });
+
+  it("checks Windows directly despite a matching marker", () => {
+    const platform = process.platform;
+    fs.writeFileSync(
+      path.join(stateDir, "ca.trusted"),
+      crypto.createHash("sha256").update(ca).digest("hex")
+    );
+    try {
+      Object.defineProperty(process, "platform", { value: "win32" });
+      expect(isCATrusted(stateDir)).toBe(false);
+      store.windows = true;
+      expect(isCATrusted(stateDir)).toBe(true);
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  });
+
+  it("requires the actual CA in the compiled bundle after a successful update", () => {
+    bundleOverride = fs.readFileSync(path.join(stateDir, "server.pem"), "utf8");
+    expect(isCATrusted(stateDir)).toBe(false);
+    expect(trustCA(stateDir)).toMatchObject({
+      trusted: false,
+      error: expect.stringContaining("active CA bundle"),
+    });
+    bundleOverride += ca.replaceAll("\n", "\r\n");
+    expect(isCATrusted(stateDir)).toBe(false);
+    expect(trustCA(stateDir)).toEqual({ trusted: true });
+    expect(isCATrusted(stateDir)).toBe(true);
+    expect(updateCommands).toHaveLength(2);
+  });
+
+  it("retains the retry marker if cleanup leaves the CA in the bundle", () => {
+    bundleOverride = ca;
+    expect(untrustCA(stateDir).removed).toBe(false);
+    expect(fs.existsSync(path.join(stateDir, "ca.trust-refresh-pending"))).toBe(true);
+    bundleOverride = "";
+    expect(untrustCA(stateDir)).toEqual({ removed: true });
+    expect(updateCommands).toHaveLength(2);
   });
 
   it("does not treat system trust or an old marker as browser trust", () => {
