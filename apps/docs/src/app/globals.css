@@ -2,6 +2,74 @@
 
 @source "../../node_modules/streamdown/dist/**/*.js";
 
+/* Map Geistdocs' neutral and interactive colors to the same Clover palette
+   as the local pages. Keep its explicit theme switch independent of the OS. */
+:root {
+  --ds-background-100: #fcfefb;
+  --ds-background-200: #f2f7f1;
+  --ds-gray-200: #e9f1e8;
+  --ds-gray-300: #dce7dc;
+  --ds-gray-400: #b7cbba;
+  --ds-gray-800: #5a6c5e;
+  --ds-gray-900: #405c49;
+  --ds-gray-1000: #163521;
+  --ds-blue-100: #e3f3df;
+  --ds-blue-700: #258137;
+  --ds-blue-900: #226f32;
+  --ds-green-900: #146038;
+  --ds-red-900: #ac2330;
+  --color-fd-diff-add: #e0f3e7;
+  --color-fd-diff-remove: #ffe9e8;
+}
+
+:root.dark,
+:root.dark-theme {
+  --ds-background-100: #0b130e;
+  --ds-background-200: #111f16;
+  --ds-gray-200: #1a2e20;
+  --ds-gray-300: #263b2c;
+  --ds-gray-400: #44604b;
+  --ds-gray-800: #99b5a0;
+  --ds-gray-900: #bdd3c1;
+  --ds-gray-1000: #e2fee0;
+  --ds-blue-100: #223917;
+  --ds-blue-700: #96ed4d;
+  --ds-blue-900: #96ed4d;
+  --ds-green-900: #8be6ac;
+  --ds-red-900: #ff9394;
+  --color-fd-diff-add: #123626;
+  --color-fd-diff-remove: #411d21;
+}
+
+:root {
+  --ds-gray-100: var(--ds-background-200);
+  --ds-gray-500: var(--ds-gray-400);
+  --ds-gray-700: var(--ds-gray-800);
+  --ds-gray-950: var(--ds-gray-1000);
+  --ds-blue-200: var(--ds-blue-100);
+  --ds-blue-300: var(--ds-blue-100);
+  --ds-blue-400: var(--ds-gray-400);
+  --ds-blue-500: var(--ds-blue-700);
+  --ds-blue-600: var(--ds-blue-700);
+  --ds-blue-800: var(--ds-blue-900);
+  --ds-blue-1000: var(--ds-gray-1000);
+  --shiki-token-function: var(--ds-blue-900);
+  --color-fd-diff-add-symbol: var(--ds-green-900);
+  --color-fd-diff-remove-symbol: var(--ds-red-900);
+}
+
+:root,
+#nd-sidebar {
+  --color-fd-ring: var(--ds-blue-700);
+}
+
+#nd-page a:not(:has(h2, h3)),
+#nd-sidebar a[data-active="true"],
+.docs-chat-content a,
+header nav a[aria-current="page"] {
+  color: var(--ds-blue-900);
+}
+
 @layer base {
   :root {
     --font-sans: var(--font-geist-sans);
@@ -137,5 +205,5 @@
 }
 
 #nd-toc a[data-active="true"] {
-  @apply text-gray-1000;
+  @apply text-blue-900;
 }

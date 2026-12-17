@@ -148,6 +148,17 @@ for (const page of pages) {
       "twitter:description": page.description,
     }))
       assert.deepEqual(meta(html, key), [expected], `${page.path}: ${key}`);
+    for (const element of ["header", "footer"]) {
+      const area = html.match(new RegExp(`<${element}\\b[^>]*>([\\s\\S]*?)</${element}>`, "i"));
+      assert.ok(area, element);
+      const sources = tags(area[1], "img")
+        .filter((img) => img.alt === "portless")
+        .map((img) => img.src);
+      assert.deepEqual(sources, ["/portless.svg", "/portless-dark.svg"]);
+    }
+    assert.ok(
+      tags(html, "link").some((tag) => tag.rel === "icon" && tag.href.startsWith("/icon.svg"))
+    );
     const ogImage = new URL(meta(html, "og:image")[0], origin);
     assert.equal(
       `${ogImage.origin}${ogImage.pathname}`,
@@ -453,6 +464,11 @@ test("OG, favicon and bundled fonts bypass Markdown and locale routing", async (
       [...new Uint8Array(await response.arrayBuffer()).slice(0, 8)],
       [137, 80, 78, 71, 13, 10, 26, 10]
     );
+  }
+  for (const path of ["/icon.svg", "/portless.svg", "/portless-dark.svg"]) {
+    const svg = await get(path, { headers });
+    responseType(svg, "image/svg+xml");
+    assert.match(await svg.text(), /aria-label="portless"/);
   }
   const favicon = await get("/favicon.ico", { headers });
   assert.equal(favicon.status, 200);

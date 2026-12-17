@@ -1,3 +1,4 @@
+import { cloverLight, cloverDark, icon, wordmark } from "./brand.js";
 import { GEIST_SANS_400, GEIST_SANS_500, GEIST_MONO_400, GEIST_PIXEL } from "./fonts.js";
 import { escapeHtml } from "./utils.js";
 
@@ -46,6 +47,9 @@ export const LAYERS_SVG =
 // See DESIGN.md for the rationale behind each token.
 // ---------------------------------------------------------------------------
 
+const WORDMARK = wordmark();
+const TAB_ICON = "data:image/svg+xml," + encodeURIComponent(icon);
+
 const PAGE_STYLES = `
   @font-face {
     font-family: 'Geist';
@@ -73,27 +77,27 @@ const PAGE_STYLES = `
   }
   *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
   :root {
-    --bg: #fff;
-    --fg: #171717;
-    --border: #eaeaea;
-    --border-strong: #d4d4d4;
-    --surface: #fafafa;
-    --surface-2: #f4f4f4;
-    --text-2: #666;
-    --text-3: #767676;
-    --accent: #0070f3;
-    --accent-fg: #fff;
-    --accent-weak: rgba(0,112,243,0.10);
-    --ok: #1a7f37;
-    --ok-weak: rgba(26,127,55,0.11);
-    --warn: #9a6700;
-    --warn-weak: rgba(154,103,0,0.12);
-    --warn-border: rgba(154,103,0,0.30);
-    --danger: #cf222e;
-    --danger-weak: rgba(207,34,46,0.10);
-    /* "Inactive" status badge — a rose so the not-selected app reads at a glance. */
-    --idle: #c0344e;
-    --idle-weak: rgba(192,52,78,0.10);
+    --bg: #fcfefb;
+    --fg: ${cloverLight.ink};
+    --border: #dce7dc;
+    --border-strong: #b7cbba;
+    --surface: #f2f7f1;
+    --surface-2: #e9f1e8;
+    --text-2: #405c49;
+    --text-3: #5a6c5e;
+    --accent: ${cloverLight.accent};
+    --accent-fg: #ffffff;
+    --accent-text: #226f32;
+    --accent-weak: #e3f3df;
+    --ok: #146038;
+    --ok-weak: #e0f3e7;
+    --warn: #894c00;
+    --warn-weak: #fff2d6;
+    --warn-border: #e6c782;
+    --danger: #ac2330;
+    --danger-weak: #ffe9e8;
+    --idle: #a12e49;
+    --idle-weak: #fce8ee;
     --font-sans: 'Geist', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
     --font-mono: 'Geist Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
     --radius: 12px;
@@ -102,26 +106,27 @@ const PAGE_STYLES = `
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #000;
-      --fg: #ededed;
-      --border: rgba(255,255,255,0.1);
-      --border-strong: rgba(255,255,255,0.2);
-      --surface: #111;
-      --surface-2: #161616;
-      --text-2: #8f8f8f;
-      --text-3: #949494;
-      --accent: #3291ff;
-      --accent-fg: #001;
-      --accent-weak: rgba(50,145,255,0.14);
-      --ok: #3fb950;
-      --ok-weak: rgba(63,185,80,0.15);
-      --warn: #d29922;
-      --warn-weak: rgba(210,153,34,0.15);
-      --warn-border: rgba(210,153,34,0.35);
-      --danger: #f85149;
-      --danger-weak: rgba(248,81,73,0.15);
-      --idle: #f7768e;
-      --idle-weak: rgba(247,118,142,0.16);
+      --bg: #0b130e;
+      --fg: ${cloverDark.ink};
+      --border: #263b2c;
+      --border-strong: #44604b;
+      --surface: #111f16;
+      --surface-2: #1a2e20;
+      --text-2: #bdd3c1;
+      --text-3: #99b5a0;
+      --accent: ${cloverDark.accent};
+      --accent-fg: #10260f;
+      --accent-text: var(--accent);
+      --accent-weak: #223917;
+      --ok: #8be6ac;
+      --ok-weak: #123626;
+      --warn: #ffc56e;
+      --warn-weak: #382811;
+      --warn-border: #7a5622;
+      --danger: #ff9394;
+      --danger-weak: #411d21;
+      --idle: #ff9db5;
+      --idle-weak: #3b1b29;
     }
   }
   html { height: 100%; }
@@ -167,7 +172,8 @@ const PAGE_STYLES = `
     text-transform: uppercase;
     letter-spacing: 0.15em;
   }
-  .wordmark {
+  .hero > svg { display: block; width: auto; height: clamp(43px, 8.5vw, 66px); }
+  .starting {
     font-family: 'Geist Pixel', var(--font-mono);
     font-size: clamp(40px, 8vw, 64px);
     font-weight: 400;
@@ -175,7 +181,7 @@ const PAGE_STYLES = `
     letter-spacing: -0.03em;
     color: var(--fg);
   }
-  .wordmark .dot { color: var(--accent); }
+  .starting .dot { color: var(--accent); }
 
   /* Content column ---------------------------------------------------------- */
   .content {
@@ -386,7 +392,7 @@ const PAGE_STYLES = `
   .badge-ok { color: var(--ok); background: var(--ok-weak); }
   .badge-warn { color: var(--warn); background: var(--warn-weak); }
   .badge-danger { color: var(--danger); background: var(--danger-weak); }
-  .badge-accent { color: var(--accent); background: var(--accent-weak); }
+  .badge-accent { color: var(--accent-text); background: var(--accent-weak); }
   .badge-muted { color: var(--text-3); background: var(--surface-2); }
   .badge-idle { color: var(--idle); background: var(--idle-weak); }
 
@@ -433,8 +439,8 @@ const PAGE_STYLES = `
     cursor: pointer;
     transition: filter 0.15s var(--ease), background 0.15s var(--ease), border-color 0.15s var(--ease);
   }
-  .btn:hover { filter: brightness(1.08); }
-  .btn:active { filter: brightness(0.96); }
+  .btn:hover { filter: brightness(0.95); }
+  .btn:active { filter: brightness(0.90); }
   .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .btn-ghost {
     background: transparent;
@@ -561,7 +567,7 @@ const PAGE_STYLES = `
   .tabs #os-win:checked ~ .tablist label[for="os-win"],
   .tabs #os-ff:checked ~ .tablist label[for="os-ff"] {
     background: var(--bg);
-    color: var(--fg);
+    color: var(--accent-text);
     box-shadow: 0 1px 2px rgba(0,0,0,0.06);
   }
   .tabs #os-mac:checked ~ .panels #panel-mac,
@@ -600,13 +606,12 @@ const PAGE_STYLES = `
     display: flex;
     align-items: center;
     gap: 10px;
-    font-size: 11px;
-    color: var(--text-3);
-    font-family: var(--font-mono);
-    letter-spacing: 0.08em;
+    font-size: 12px;
   }
+  .footer svg { display: block; height: 21px; width: auto; }
   .footer a { color: var(--text-3); text-decoration: none; transition: color 0.15s var(--ease); }
-  .footer a:hover { color: var(--text-2); }
+  .footer a:hover { color: var(--accent-text); }
+  .footer a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
   .footer .sep { opacity: 0.5; }
 
   @media (prefers-reduced-motion: reduce) {
@@ -641,6 +646,7 @@ export function renderShell(opts: ShellOptions): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex">
+<link rel="icon" type="image/svg+xml" href="${TAB_ICON}">
 <title>${opts.title}</title>
 <style>${PAGE_STYLES}</style>
 </head>
@@ -648,7 +654,7 @@ export function renderShell(opts: ShellOptions): string {
 <div class="page${opts.top ? " page-top" : ""}">
 ${opts.hero}
 ${opts.body}
-<p class="footer"><a href="https://github.com/ENK0DED/portless">portless</a>${footerLinks}</p>
+<p class="footer"><a href="https://github.com/ENK0DED/portless">${WORDMARK}</a>${footerLinks}</p>
 </div>
 ${script}
 </body>
@@ -662,7 +668,7 @@ export function renderNumeralHero(status: number, statusText: string): string {
 
 /** Wordmark hero used by the dashboard / certificate pages. */
 export function renderWordmarkHero(subtitle: string): string {
-  return `<div class="hero"><div class="wordmark">portless<span class="dot">.</span></div><h2>${subtitle}</h2></div>`;
+  return `<div class="hero">${WORDMARK}<h2>${subtitle}</h2></div>`;
 }
 
 /**

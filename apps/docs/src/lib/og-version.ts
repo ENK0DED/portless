@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 // Bump when the card layout or fonts change so social caches fetch a new image.
-export const ogGeneratorVersion = "1";
+export const ogGeneratorVersion = "2";
 
 export function versionedOgImage(path: string, title: string) {
   const version = createHash("sha256")

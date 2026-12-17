@@ -1,11 +1,16 @@
-# @enk0ded/portless
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="apps/docs/public/portless-dark.svg">
+    <img alt="@enk0ded/portless" src="apps/docs/public/portless.svg" width="260">
+  </picture>
+</h1>
 
 Replace port numbers with stable, named .localhost URLs for local development. For humans and agents.
 
 <p>
-  <a href="https://www.npmjs.com/package/@enk0ded/portless"><img alt="npm version: @enk0ded/portless" src="https://img.shields.io/npm/v/@enk0ded/portless.svg?style=for-the-badge&amp;labelColor=000000" height="28"></a>
-  <a href="https://github.com/ENK0DED/portless/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/github/license/ENK0DED/portless.svg?style=for-the-badge&amp;labelColor=000000" height="28"></a>
-  <a href="https://www.npmjs.com/package/@enk0ded/portless"><img alt="npm downloads per month: @enk0ded/portless" src="https://img.shields.io/npm/dm/@enk0ded/portless.svg?style=for-the-badge&amp;labelColor=000000&amp;label=npm%20downloads" height="28"></a>
+  <a href="https://www.npmjs.com/package/@enk0ded/portless"><img alt="npm version: @enk0ded/portless" src="https://img.shields.io/npm/v/@enk0ded/portless.svg?style=for-the-badge&amp;labelColor=163521&amp;color=258137" height="28"></a>
+  <a href="https://github.com/ENK0DED/portless/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/github/license/ENK0DED/portless.svg?style=for-the-badge&amp;labelColor=163521&amp;color=258137" height="28"></a>
+  <a href="https://www.npmjs.com/package/@enk0ded/portless"><img alt="npm downloads per month: @enk0ded/portless" src="https://img.shields.io/npm/dm/@enk0ded/portless.svg?style=for-the-badge&amp;labelColor=163521&amp;color=258137&amp;label=npm%20downloads" height="28"></a>
 </p>
 
 ```diff

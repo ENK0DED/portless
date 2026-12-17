@@ -27,10 +27,10 @@ them exactly what is running, what went wrong, or what to do next, then gets out
 
 ## Brand Personality
 
-Precise, calm, infrastructural. Three words: **minimal, exact, dependable.** The voice is the
-voice of a good error message — plain, specific, never cute, always actionable. It borrows the
-Vercel/Geist design tradition (the fork inherits the Vercel look from upstream): monochrome surfaces, one
-restrained blue accent, generous whitespace, a single pixel display face for the big numeral.
+Keep the interface precise, calm and dependable. Give status numbers a single
+pixel display face and generous whitespace. The 29C Clover wordmark pairs forest
+ink with a green connecting stroke. Carry those colors through the surfaces and
+controls.
 
 ## Anti-references
 
@@ -48,9 +48,9 @@ restrained blue accent, generous whitespace, a single pixel display face for the
    state legible and honest. Never imply safety (public exposure, trusted CA) that isn't real.
 3. **Match the existing grain.** There is a committed design language in `pages.ts`. New browser
    UI reuses its tokens and components rather than inventing a parallel look.
-4. **Restraint over color.** Color carries meaning, not decoration: blue = link/action, the
-   accent ramp for warnings/exposure, monochrome for everything else. The terminal stays nearly
-   colorless by design (red=error, yellow=warn, dim=secondary, bold=emphasis).
+4. **Restraint over color.** Clover marks actions and links. Mint indicates success, amber flags
+   warnings and public exposure, and red signals errors. The terminal uses its configured green
+   for commands and URLs.
 5. **Secure by default, surfaced clearly.** Trust flows and public-exposure state get explicit,
    unmissable affordances; nothing dangerous happens without visible user intent.
 

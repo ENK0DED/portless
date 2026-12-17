@@ -9,6 +9,7 @@ import {
 } from "react";
 import { Button } from "@vercel/geistdocs/components/button";
 import { cn } from "@/lib/utils";
+import { Wordmark } from "@/components/wordmark";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { Streamdown } from "streamdown";
@@ -344,7 +345,9 @@ export function DocsChat({
     <>
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-gray-alpha-400 shrink-0">
-        <span className="text-sm font-medium text-gray-1000">portless Docs</span>
+        <span className="flex items-center gap-2 text-sm font-medium text-gray-1000">
+          <Wordmark compact /> Docs
+        </span>
         <div className="flex items-center gap-3">
           {showMessages && (
             <Button

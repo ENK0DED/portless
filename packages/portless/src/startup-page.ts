@@ -59,7 +59,7 @@ export function renderWaitHint(status: 404 | 503): string {
 export function renderStartingPage(host: string, autoReload: boolean): string {
   return renderShell({
     title: "Starting",
-    hero: '<div class="hero"><div class="wordmark">Starting<span class="dot" aria-hidden="true" data-dots>...</span></div><h2>Waiting for the app</h2></div>',
+    hero: '<div class="hero"><div class="starting">Starting<span class="dot" aria-hidden="true" data-dots>...</span></div><h2>Waiting for the app</h2></div>',
     body: `<div class="content"><p class="desc"><strong>${escapeHtml(host)}</strong></p>${autoReload ? renderWaitHint(503) : ""}</div>`,
     ...(autoReload ? { script: WAIT_SCRIPT } : {}),
   });
