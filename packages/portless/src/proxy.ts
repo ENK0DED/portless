@@ -14,9 +14,17 @@ import * as net from "node:net";
 import * as nodeTls from "node:tls";
 import * as https from "node:https";
 import * as crypto from "node:crypto";
-import { parsePort } from "./utils.js";
+import { renderStartingPage, renderWaitHint, WAIT_SCRIPT } from "./startup-page.js";
 import type { ProxyServerOptions, RouteInfo, TunnelAlias } from "./types.js";
-import { escapeHtml, formatUrl, matchesPathPrefix, normalizePathPrefix } from "./utils.js";
+import {
+  escapeHtml,
+  formatUrl,
+  isErrnoException,
+  isProcessAlive,
+  matchesPathPrefix,
+  normalizePathPrefix,
+  parsePort,
+} from "./utils.js";
 import {
   APP_FILTER_CONTROLS,
   APP_FILTER_NO_MATCH,
@@ -191,11 +199,51 @@ function sendProxyError(
   res.setHeader("Vary", "Accept");
   if (wantsHtml(req)) {
     res.writeHead(status, { "Content-Type": "text/html" });
-    res.end(renderHtml());
+    res.end(req.method === "HEAD" ? undefined : renderHtml());
     return;
   }
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify({ error, upstream, message }));
+}
+
+/** Only proxy-generated waiting pages carry this header. */
+export const PORTLESS_WAITING_HEADER = "X-Portless-Waiting";
+
+function markWaiting(res: http.ServerResponse): void {
+  res.setHeader(PORTLESS_WAITING_HEADER, "1");
+  res.setHeader("Cache-Control", "no-store");
+}
+
+function canAutoReload(req: http.IncomingMessage): boolean {
+  return req.method === "GET" && isBodylessRequest(req);
+}
+
+/** A live owner can register its route before the app starts listening. */
+function sendStartingIfRefused(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  route: RouteInfo,
+  err: NodeJS.ErrnoException
+): boolean {
+  // Node wraps h2c connection failures in a stream cancellation error.
+  const cause =
+    err.code === "ERR_HTTP2_STREAM_CANCEL" && isErrnoException(err.cause) ? err.cause : err;
+  if (res.headersSent || cause.code !== "ECONNREFUSED" || !isProcessAlive(route.pid ?? 0))
+    return false;
+
+  const host = getRequestHost(req);
+  markWaiting(res);
+  res.setHeader("Retry-After", "1");
+  sendProxyError(
+    req,
+    res,
+    503,
+    "starting",
+    "The target app is not accepting connections yet.",
+    host,
+    () => renderStartingPage(host, canAutoReload(req))
+  );
+  return true;
 }
 
 /** Send the 502 shared by the HTTP/1.1 and h2c forwarding paths. */
@@ -489,7 +537,7 @@ function h2cRequestHeaders(
 function proxyH2c(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  route: { hostname: string; port: number },
+  route: RouteInfo,
   reqTls: boolean,
   hops: number,
   sessions: H2cSessionCache,
@@ -516,9 +564,10 @@ function proxyH2c(
   });
 
   proxyReq.on("error", (err) => {
-    onError(`h2c proxy error for ${getRequestHost(req)}: ${dialErrorMessage(err)}`);
     req.unpipe(proxyReq);
     req.resume();
+    if (sendStartingIfRefused(req, res, route, err)) return;
+    onError(`h2c proxy error for ${getRequestHost(req)}: ${dialErrorMessage(err)}`);
     if (!res.headersSent) {
       sendBadGateway(req, res, route, "The target app may not be running.");
     } else {
@@ -1410,6 +1459,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           : host;
       const safeSuggestion = escapeHtml(strippedHost);
       const linkSuffix = activeAppLinkSuffix(target.forwardTarget);
+      markWaiting(res);
       sendProxyError(
         req,
         res,
@@ -1419,6 +1469,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
         host,
         () => {
           const now = Date.now();
+          const autoReload = canAutoReload(req);
           const routesList =
             routes.length > 0
               ? `<div class="section"><p class="label">Apps <span class="count">${routes.length}</span></p>${routes.length > APP_FILTER_THRESHOLD ? APP_FILTER_CONTROLS : ""}${appList(
@@ -1439,8 +1490,10 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           return renderPage(
             404,
             "Not Found",
-            `<div class="content"><p class="desc">No app registered for <strong>${safeHost}</strong></p>${routesList}<div class="section"><div class="terminal"><span class="prompt">$ </span>portless ${safeSuggestion} your-command</div></div></div>`,
-            routes.length > APP_FILTER_THRESHOLD ? APP_SCRIPT + APP_FILTER_SCRIPT : APP_SCRIPT
+            `<div class="content"><p class="desc">No app registered for <strong>${safeHost}</strong></p>${autoReload ? renderWaitHint(404) : ""}${routesList}<div class="section"><div class="terminal"><span class="prompt">$ </span>portless ${safeSuggestion} your-command</div></div></div>`,
+            APP_SCRIPT +
+              (routes.length > APP_FILTER_THRESHOLD ? APP_FILTER_SCRIPT : "") +
+              (autoReload ? WAIT_SCRIPT : "")
           );
         }
       );
@@ -1560,6 +1613,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           return;
         }
         finish();
+        if (sendStartingIfRefused(req, res, route, errWithCode)) return;
         onError(`Proxy error for ${getRequestHost(req)}: ${dialErrorMessage(err)}`);
         if (!res.headersSent) {
           const detail =

@@ -199,6 +199,7 @@ describe("createProxyServer", () => {
       expect(res.headers.vary).toBe("Accept");
       const body = JSON.parse(res.body);
       expect(body.error).toBe("not_found");
+      expect(res.headers["x-portless-waiting"]).toBe("1");
       expect(body.upstream).toBe("other.localhost");
       expect(body.message).toContain("No app registered for other.localhost");
       expect(body.message).toContain("portless other your-command");
@@ -297,6 +298,7 @@ describe("createProxyServer", () => {
       for (const accept of [null, "text/html"]) {
         const res = await request(server, { host: "public.example.com", path: "/nope", accept });
         expect(res.status).toBe(404);
+        expect(res.headers["x-portless-waiting"]).toBeUndefined();
         expect(res.body).not.toContain("myapp.localhost");
         expect(res.body).not.toContain("other.localhost");
         expect(res.body).not.toContain("your-command");
@@ -1604,6 +1606,101 @@ describe("createProxyServer", () => {
 
       expect(response).toContain("400");
       expect(response).toContain("Missing Host header");
+    });
+  });
+
+  describe("waiting for an app", () => {
+    const host = "boot.localhost";
+    async function setup() {
+      const routes: RouteInfo[] = [];
+      const onError = vi.fn();
+      const server = trackServer(
+        createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT, onError })
+      );
+      await listen(server);
+      const port = await unusedPort();
+      return { server, routes, port, onError };
+    }
+
+    it("tracks registration and startup, then forwards the app's own 503", async () => {
+      const { server, routes, port, onError } = await setup();
+      const before = await request(server, { host });
+      expect(before.status).toBe(404);
+      expect(before.headers["x-portless-waiting"]).toBe("1");
+      expect(before.headers["cache-control"]).toBe("no-store");
+      expect(before.headers["retry-after"]).toBeUndefined();
+      expect(before.body).toContain('data-wait="404"');
+
+      routes.push({ hostname: host, port, pid: process.pid });
+      const probe = await request(server, { host, method: "HEAD" });
+      expect(probe.status).toBe(503);
+      expect(probe.headers["x-portless-waiting"]).toBe("1");
+      expect(probe.body).toBe("");
+      const starting = await request(server, { host });
+      expect(starting.status).toBe(503);
+      expect(starting.headers["cache-control"]).toBe("no-store");
+      expect(starting.headers["retry-after"]).toBe("1");
+      expect(starting.body).toContain("<title>Starting</title>");
+      expect(starting.body).toContain('data-wait="503"');
+      expect(onError).not.toHaveBeenCalled();
+
+      const backend = trackServer(
+        http.createServer((_req, res) => {
+          res.writeHead(503);
+          res.end("maintenance");
+        })
+      );
+      await new Promise<void>((resolve) => backend.listen(port, "127.0.0.1", resolve));
+      const after = await request(server, { host });
+      expect(after.status).toBe(503);
+      expect(after.headers["x-portless-waiting"]).toBeUndefined();
+      expect(after.body).toBe("maintenance");
+    });
+
+    it.each(["http1", "https", "h2c"] as const)(
+      "returns starting JSON on %s refusal",
+      async (protocol) => {
+        const { server, routes, port, onError } = await setup();
+        routes.push({ hostname: host, port, protocol, pid: process.pid });
+        const res = await request(server, { host, accept: "application/json" });
+        expect(res.status).toBe(503);
+        expect(res.headers.vary).toBe("Accept");
+        expect(res.headers["x-portless-waiting"]).toBe("1");
+        expect(res.headers["retry-after"]).toBe("1");
+        expect(JSON.parse(res.body)).toMatchObject({ error: "starting", upstream: host });
+        expect(onError).not.toHaveBeenCalled();
+      }
+    );
+
+    it("never automatically resubmits a form", async () => {
+      const { server, routes, port } = await setup();
+      const options = { host, method: "POST", body: "form" };
+      expect((await request(server, options)).body).not.toContain("location.reload");
+      routes.push({ hostname: host, port, pid: process.pid });
+      const res = await request(server, options);
+      expect(res.status).toBe(503);
+      expect(res.body).not.toContain("location.reload");
+    });
+
+    it("keeps a 502 when a live app accepts a request and then drops it", async () => {
+      const { server, routes, port, onError } = await setup();
+      const backend = trackServer(http.createServer((req) => req.socket.destroy()));
+      await new Promise<void>((resolve) => backend.listen(port, "127.0.0.1", resolve));
+      routes.push({ hostname: host, port, pid: process.pid });
+      const res = await request(server, { host });
+      expect(res.status).toBe(502);
+      expect(res.headers["x-portless-waiting"]).toBeUndefined();
+      expect(onError).toHaveBeenCalledOnce();
+    });
+
+    it.each([0, 2147483647])("keeps a 502 when the owner PID is %i", async (pid) => {
+      const { server, routes, port, onError } = await setup();
+      routes.push({ hostname: host, port, pid });
+      const res = await request(server, { host });
+      expect(res.status).toBe(502);
+      expect(res.headers["x-portless-waiting"]).toBeUndefined();
+      expect(res.body).not.toContain("location.reload");
+      expect(onError).toHaveBeenCalledOnce();
     });
   });
 
