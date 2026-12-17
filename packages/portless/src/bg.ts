@@ -126,13 +126,13 @@ function printBgHelp(): void {
 ${colors.bold("portless bg")} - Manage portless apps running in the background.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless bg start [options] [command...]")}  Start an app in the background
-  ${colors.cyan("portless bg stop [name]")}                   Stop a background app
-  ${colors.cyan("portless bg restart [name]")}                Restart a background app
-  ${colors.cyan("portless bg status [name]")}                 Show one background app
-  ${colors.cyan("portless bg list")}                          List background apps
-  ${colors.cyan("portless bg logs [name]")}                   Print background app logs
-  ${colors.cyan("portless bg clean [name]")}                  Remove dead background entries
+  ${colors.accent("portless bg start [options] [command...]")}  Start an app in the background
+  ${colors.accent("portless bg stop [name]")}                   Stop a background app
+  ${colors.accent("portless bg restart [name]")}                Restart a background app
+  ${colors.accent("portless bg status [name]")}                 Show one background app
+  ${colors.accent("portless bg list")}                          List background apps
+  ${colors.accent("portless bg logs [name]")}                   Print background app logs
+  ${colors.accent("portless bg clean [name]")}                  Remove dead background entries
 
 ${colors.bold("Examples:")}
   portless bg start
@@ -148,7 +148,7 @@ function printBgStartHelp(): void {
 ${colors.bold("portless bg start")} - Start a portless app in the background.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless bg start [options] [command...]")}
+  ${colors.accent("portless bg start [options] [command...]")}
 
 ${colors.bold("Run options forwarded to portless run:")}
   --name <name>                 Use an explicit app name
@@ -186,7 +186,7 @@ function printBgStopHelp(): void {
 ${colors.bold("portless bg stop")} - Stop a background app.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless bg stop [name] [--path <prefix>] [--force] [--json]")}
+  ${colors.accent("portless bg stop [name] [--path <prefix>] [--force] [--json]")}
 
 ${colors.bold("Options:")}
   --path <prefix>               Resolve a path-scoped background route
@@ -205,8 +205,8 @@ function printBgRestartHelp(): void {
 ${colors.bold("portless bg restart")} - Restart a background app.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless bg restart [name] [--path <prefix>] [--force] [--wait [seconds]]")}
-  ${colors.cyan("portless bg restart [name] --no-wait")}
+  ${colors.accent("portless bg restart [name] [--path <prefix>] [--force] [--wait [seconds]]")}
+  ${colors.accent("portless bg restart [name] --no-wait")}
 
 ${colors.bold("Options:")}
   --path <prefix>               Resolve a path-scoped background route
@@ -224,8 +224,8 @@ function printBgCleanHelp(): void {
 ${colors.bold("portless bg clean")} - Remove dead background entries.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless bg clean [name] [--path <prefix>] [--json]")}
-  ${colors.cyan("portless bg clean --all [--json]")}
+  ${colors.accent("portless bg clean [name] [--path <prefix>] [--json]")}
+  ${colors.accent("portless bg clean --all [--json]")}
 
 ${colors.bold("Options:")}
   --path <prefix>               Resolve a path-scoped background route
@@ -240,7 +240,7 @@ function printBgStatusHelp(): void {
 ${colors.bold("portless bg status")} - Show background app status.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless bg status [name] [--path <prefix>] [--json]")}
+  ${colors.accent("portless bg status [name] [--path <prefix>] [--json]")}
 
 ${colors.bold("Options:")}
   --path <prefix>               Resolve a path-scoped background route
@@ -254,7 +254,7 @@ function printBgListHelp(): void {
 ${colors.bold("portless bg list")} - List background apps.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless bg list [--json]")}
+  ${colors.accent("portless bg list [--json]")}
 
 ${colors.bold("Options:")}
   --json                        Print machine-readable output
@@ -267,10 +267,10 @@ function printBgLogsHelp(): void {
 ${colors.bold("portless bg logs")} - Print background app logs.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless bg logs [name] [--path <prefix>] [--tail <lines>]")}
-  ${colors.cyan("portless bg logs [name] --all")}
-  ${colors.cyan("portless bg logs [name] --errors")}
-  ${colors.cyan("portless bg logs [name] --bg")}
+  ${colors.accent("portless bg logs [name] [--path <prefix>] [--tail <lines>]")}
+  ${colors.accent("portless bg logs [name] --all")}
+  ${colors.accent("portless bg logs [name] --errors")}
+  ${colors.accent("portless bg logs [name] --bg")}
 
 ${colors.bold("Options:")}
   --path <prefix>               Resolve a path-scoped background route
@@ -514,7 +514,7 @@ function printStartResult(
   }
   if (ready && entry.url) {
     console.log(colors.green(`Started background app "${entry.label}" (PID ${entry.pid}).`));
-    console.log(colors.cyan(`  ${entry.url}`));
+    console.log(colors.accent(`  ${entry.url}`));
   } else {
     console.log(colors.green(`Started background app "${entry.label}" (PID ${entry.pid}).`));
     console.log(colors.yellow("Readiness was not requested; state remains starting."));
@@ -820,7 +820,7 @@ async function handleBgStatus(args: string[]): Promise<void> {
     parsed = parseNamePathJsonArgs(args, 2);
   } catch (err) {
     console.error(colors.red(`Error: ${(err as Error).message}`));
-    console.error(colors.cyan("  portless bg status --help"));
+    console.error(colors.accent("  portless bg status --help"));
     process.exit(1);
   }
   const context = await createBgContext();
@@ -849,7 +849,7 @@ async function handleBgList(args: string[]): Promise<void> {
       json = true;
     } else {
       console.error(colors.red(`Error: Unknown flag "${args[i]}".`));
-      console.error(colors.cyan("  portless bg list --help"));
+      console.error(colors.accent("  portless bg list --help"));
       process.exit(1);
     }
   }
@@ -968,7 +968,7 @@ async function handleBgLogs(args: string[]): Promise<void> {
     parsed = parseLogsArgs(args);
   } catch (err) {
     console.error(colors.red(`Error: ${(err as Error).message}`));
-    console.error(colors.cyan("  portless bg logs --help"));
+    console.error(colors.accent("  portless bg logs --help"));
     process.exit(1);
   }
   const context = await createBgContext();
@@ -1012,7 +1012,7 @@ async function handleBgStop(args: string[]): Promise<void> {
     parsed = parseStopArgs(args);
   } catch (err) {
     console.error(colors.red(`Error: ${(err as Error).message}`));
-    console.error(colors.cyan("  portless bg stop --help"));
+    console.error(colors.accent("  portless bg stop --help"));
     process.exit(1);
   }
   const context = await createBgContext();
@@ -1088,7 +1088,7 @@ async function handleBgRestart(args: string[], options: { entryScript: string })
     parsed = parseRestartArgs(args);
   } catch (err) {
     console.error(colors.red(`Error: ${(err as Error).message}`));
-    console.error(colors.cyan("  portless bg restart --help"));
+    console.error(colors.accent("  portless bg restart --help"));
     process.exit(1);
   }
   const context = await createBgContext();
@@ -1163,7 +1163,7 @@ async function handleBgClean(args: string[]): Promise<void> {
     parsed = parseCleanArgs(args);
   } catch (err) {
     console.error(colors.red(`Error: ${(err as Error).message}`));
-    console.error(colors.cyan("  portless bg clean --help"));
+    console.error(colors.accent("  portless bg clean --help"));
     process.exit(1);
   }
   const context = await createBgContext();
@@ -1237,7 +1237,7 @@ async function handleBgStart(
     parsed = parseBgStartArgs(startArgs);
   } catch (err) {
     console.error(colors.red(`Error: ${(err as Error).message}`));
-    console.error(colors.cyan("  portless bg start --help"));
+    console.error(colors.accent("  portless bg start --help"));
     process.exit(1);
   }
 
@@ -1533,6 +1533,6 @@ export async function handleBg(args: string[], options: { entryScript: string })
   }
 
   console.error(colors.red(`Error: Unknown bg subcommand "${subcommand}".`));
-  console.error(colors.cyan("  portless bg --help"));
+  console.error(colors.accent("  portless bg --help"));
   process.exit(1);
 }

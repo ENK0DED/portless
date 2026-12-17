@@ -372,8 +372,8 @@ function printProxyConfigMismatch(
     console.error(chalk.yellow(`- ${message}`));
   }
   console.error(chalk.blue("Stop it first, then restart with the desired settings:"));
-  console.error(chalk.cyan(`  ${needsSudo ? "sudo " : ""}portless proxy stop${portFlag}`));
-  console.error(chalk.cyan(`  ${formatProxyStartCommand(proxyPort, desiredConfig)}`));
+  console.error(chalk.accent(`  ${needsSudo ? "sudo " : ""}portless proxy stop${portFlag}`));
+  console.error(chalk.accent(`  ${formatProxyStartCommand(proxyPort, desiredConfig)}`));
   process.exit(1);
 }
 
@@ -996,17 +996,17 @@ function startProxyServer(
     if (err.code === "EADDRINUSE") {
       console.error(colors.red(`Port ${proxyPort} is already in use.`));
       console.error(colors.blue("Stop the existing proxy first:"));
-      console.error(colors.cyan("  portless proxy stop"));
+      console.error(colors.accent("  portless proxy stop"));
       console.error(colors.blue("Or check what is using the port:"));
       console.error(
-        colors.cyan(
+        colors.accent(
           isWindows ? `  netstat -ano | findstr :${proxyPort}` : `  lsof -ti tcp:${proxyPort}`
         )
       );
     } else if (err.code === "EACCES") {
       console.error(colors.red(`Permission denied for port ${proxyPort}.`));
       console.error(colors.blue("Use an unprivileged port (no sudo needed):"));
-      console.error(colors.cyan("  portless proxy start -p 1355"));
+      console.error(colors.accent("  portless proxy start -p 1355"));
     } else {
       console.error(colors.red(`Proxy error: ${err.message}`));
     }
@@ -1137,7 +1137,7 @@ function startProxyServer(
   process.on("SIGINT", cleanup);
   process.on("SIGTERM", cleanup);
 
-  console.log(colors.cyan("\nProxy is running. Press Ctrl+C to stop.\n"));
+  console.log(colors.accent("\nProxy is running. Press Ctrl+C to stop.\n"));
   if (process.env.PORTLESS_DASHBOARD !== "0") {
     const scheme = isTls ? "https" : "http";
     const portPart = proxyPort === (isTls ? 443 : 80) ? "" : `:${proxyPort}`;
@@ -1155,12 +1155,12 @@ function sudoStopOrHint(port: number): void {
     if (!sudoStop(port)) {
       console.error(colors.red("Failed to stop proxy with sudo."));
       console.error(colors.blue("Try manually:"));
-      console.error(colors.cyan(`  portless proxy stop -p ${port}`));
+      console.error(colors.accent(`  portless proxy stop -p ${port}`));
     }
   } else {
     console.error(colors.red("Permission denied. The proxy was started with elevated privileges."));
     console.error(colors.blue("Stop it with:"));
-    console.error(colors.cyan("  Run portless proxy stop as Administrator"));
+    console.error(colors.accent("  Run portless proxy stop as Administrator"));
   }
 }
 
@@ -1216,7 +1216,7 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
             console.error(colors.red(`Failed to stop proxy: ${message}`));
             console.error(colors.blue("Check if the process is still running:"));
             console.error(
-              colors.cyan(
+              colors.accent(
                 isWindows ? `  netstat -ano | findstr :${proxyPort}` : `  lsof -ti tcp:${proxyPort}`
               )
             );
@@ -1228,7 +1228,7 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
         console.error(colors.red(`Could not identify the process on port ${proxyPort}.`));
         console.error(colors.blue("Try manually:"));
         console.error(
-          colors.cyan(
+          colors.accent(
             isWindows ? "  taskkill /F /PID <pid>" : `  sudo kill "$(lsof -ti tcp:${proxyPort})"`
           )
         );
@@ -1290,7 +1290,7 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
       console.error(colors.red(`Failed to stop proxy: ${message}`));
       console.error(colors.blue("Check if the process is still running:"));
       console.error(
-        colors.cyan(
+        colors.accent(
           isWindows ? `  netstat -ano | findstr :${proxyPort}` : `  lsof -ti tcp:${proxyPort}`
         )
       );
@@ -1406,7 +1406,7 @@ function listRoutes(
     const targetPath = pathPrefix === "/" ? "" : pathPrefix;
     const target = `localhost:${route.port}${targetPath}${route.protocol === "h2c" ? " (h2c)" : ""}`;
     console.log(
-      `  ${colors.cyan(url)}  ${colors.gray("->")}  ${colors.white(target)}  ${colors.gray(label)}${uptime ? ` ${colors.gray(`up ${uptime}`)}` : ""}`
+      `  ${colors.accent(url)}  ${colors.gray("->")}  ${colors.white(target)}  ${colors.gray(label)}${uptime ? ` ${colors.gray(`up ${uptime}`)}` : ""}`
     );
     if (route.tailscaleUrl) {
       const tsLabel = route.tailscaleFunnel
@@ -1439,7 +1439,7 @@ function listRoutes(
       const pathPrefix = normalizePathPrefix(route.pathPrefix);
       const url = formatUrl(route.hostname, proxyPort, tls, pathPrefix);
       console.log(
-        `  ${colors.cyan(url)}  ${colors.gray("->")}  ${colors.white(`localhost:${route.port}`)}  ${colors.gray(`(was pid ${route.pid}, process group ${route.childPgid})`)}`
+        `  ${colors.accent(url)}  ${colors.gray("->")}  ${colors.white(`localhost:${route.port}`)}  ${colors.gray(`(was pid ${route.pid}, process group ${route.childPgid})`)}`
       );
     }
     console.log(
@@ -1451,7 +1451,7 @@ function listRoutes(
     for (const alias of aliases) {
       const label = alias.managed ? `${alias.provider ?? "managed"} managed` : "manual";
       console.log(
-        `  ${colors.cyan(alias.externalHostname)}  ${colors.gray("->")}  ${colors.white(tunnelAliasLabel(alias))}  ${colors.gray(`(${label})`)}`
+        `  ${colors.accent(alias.externalHostname)}  ${colors.gray("->")}  ${colors.white(tunnelAliasLabel(alias))}  ${colors.gray(`(${label})`)}`
       );
     }
   }
@@ -1565,13 +1565,13 @@ async function ensureProxyRunning(
   if (needsSudo && !isInteractive) {
     console.error(colors.red("Proxy is not running and no TTY is available for sudo."));
     console.error(colors.blue("Option 1: start the proxy in a terminal (will prompt for sudo):"));
-    console.error(colors.cyan(`  ${manualStartCommand}`));
+    console.error(colors.accent(`  ${manualStartCommand}`));
     console.error(
       colors.blue(
         `Option 2: use an unprivileged port (no sudo needed, URLs will include :${FALLBACK_PROXY_PORT}):`
       )
     );
-    console.error(colors.cyan(`  ${fallbackStartCommand}`));
+    console.error(colors.accent(`  ${fallbackStartCommand}`));
     process.exit(1);
   }
 
@@ -1616,7 +1616,7 @@ async function ensureProxyRunning(
     const fallbackDir = resolveStateDir(effectivePort);
     const logPath = path.join(fallbackDir, "proxy.log");
     console.error(colors.blue("Try starting it manually:"));
-    console.error(colors.cyan(`  ${manualStartCommand}`));
+    console.error(colors.accent(`  ${manualStartCommand}`));
     if (fs.existsSync(logPath)) {
       console.error(colors.gray(`Logs: ${logPath}`));
     }
@@ -1725,7 +1725,7 @@ async function runApp(
         !message.includes("MagicDNS is disabled")
       ) {
         console.error(colors.blue("Make sure Tailscale is connected:"));
-        console.error(colors.cyan("  tailscale up"));
+        console.error(colors.accent("  tailscale up"));
       }
       process.exit(1);
     }
@@ -1902,9 +1902,9 @@ async function runApp(
   }
 
   const finalUrl = formatUrl(hostname, proxyPort, tls, routePathPrefix);
-  progress(chalk.cyan.bold(`\n  -> ${finalUrl}\n`));
+  progress(chalk.accent.bold(`\n  -> ${finalUrl}\n`));
   for (const secondaryHostname of hostnames.slice(1)) {
-    progress(chalk.cyan(`  -> ${formatUrl(secondaryHostname, proxyPort, tls, routePathPrefix)}`));
+    progress(chalk.accent(`  -> ${formatUrl(secondaryHostname, proxyPort, tls, routePathPrefix)}`));
   }
   if (lanIp) {
     progress(chalk.green(`  LAN -> ${finalUrl}`));
@@ -2509,7 +2509,7 @@ function routeProtocolFromEnv(): RouteProtocol | undefined {
 function parseTunnelProvider(value: string | undefined, source: string): TunnelProviderName {
   if (!value || value.startsWith("--")) {
     console.error(colors.red(`Error: ${source} requires a tunnel provider.`));
-    console.error(colors.cyan(`  ${source} cloudflare`));
+    console.error(colors.accent(`  ${source} cloudflare`));
     process.exit(1);
   }
   try {
@@ -2523,7 +2523,7 @@ function parseTunnelProvider(value: string | undefined, source: string): TunnelP
 function parseTunnelHostname(value: string | undefined, source: string): string {
   if (!value || value.startsWith("--")) {
     console.error(colors.red(`Error: ${source} requires a hostname.`));
-    console.error(colors.cyan(`  ${source} example.ngrok-free.dev`));
+    console.error(colors.accent(`  ${source} example.ngrok-free.dev`));
     process.exit(1);
   }
   try {
@@ -2557,7 +2557,7 @@ function tunnelFromEnv(): ManagedTunnelOptions | undefined {
 function parsePathPrefix(value: string | undefined, source: string): string {
   if (!value || value.startsWith("--")) {
     console.error(colors.red(`Error: ${source} requires a path prefix.`));
-    console.error(colors.cyan(`  ${source} /api`));
+    console.error(colors.accent(`  ${source} /api`));
     process.exit(1);
   }
   try {
@@ -2597,7 +2597,7 @@ function consumeWorktreeFlag(args: string[], i: number, state: WorktreeFlagState
   const value = args[i + 1];
   if (value === undefined || (value !== "" && value.startsWith("-"))) {
     console.error(colors.red("Error: --worktree-prefix requires a value."));
-    console.error(colors.cyan("  portless run --worktree-prefix <prefix> <command...>"));
+    console.error(colors.accent("  portless run --worktree-prefix <prefix> <command...>"));
     process.exit(1);
   }
   if (!value.trim()) {
@@ -2659,7 +2659,7 @@ function assertNotReservedHostname(hostname: string, tld: string): void {
     console.error(
       colors.blue("It serves the portless dashboard and certificate pages. Pick another name:")
     );
-    console.error(colors.cyan("  portless myapp -- <command>"));
+    console.error(colors.accent("  portless myapp -- <command>"));
     process.exit(1);
   }
 }
@@ -2765,7 +2765,7 @@ function splitLeadingChildEnv(commandArgs: string[]): {
 function rejectMisplacedWildcardFlag(): never {
   console.error(colors.red("Error: --wildcard is a proxy-level flag."));
   console.error(colors.blue("Restart the proxy with wildcard routing enabled:"));
-  console.error(colors.cyan("  portless proxy stop && portless proxy start --wildcard"));
+  console.error(colors.accent("  portless proxy stop && portless proxy start --wildcard"));
   process.exit(1);
 }
 
@@ -2797,7 +2797,7 @@ function parseRunArgs(args: string[]): ParsedRunArgs {
 ${colors.bold("portless run")} - Infer project name and run through the proxy.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless run [options] [command...]")}
+  ${colors.accent("portless run [options] [command...]")}
 
   When no command is given, runs the configured script (default: "dev")
   from package.json.
@@ -2918,7 +2918,7 @@ ${colors.bold("Examples:")}
       i++;
       if (!args[i] || args[i].startsWith("-")) {
         console.error(colors.red("Error: --name requires a name value."));
-        console.error(colors.cyan("  portless run --name <name> <command...>"));
+        console.error(colors.accent("  portless run --name <name> <command...>"));
         process.exit(1);
       }
       name = args[i];
@@ -3121,8 +3121,8 @@ const COMMANDS: Command[] = [
     description: "Infer project name and run through the proxy",
     dispatch: (args, script) => handleRunMode(args.slice(1), script),
     usage: [
-      `  ${colors.cyan("portless run")}                     Same as above`,
-      `  ${colors.cyan("portless run <cmd>")}               Run a command through the proxy`,
+      `  ${colors.accent("portless run")}                     Same as above`,
+      `  ${colors.accent("portless run <cmd>")}               Run a command through the proxy`,
     ],
   },
   {
@@ -3130,7 +3130,7 @@ const COMMANDS: Command[] = [
     description: "Run Docker Compose behind the proxy",
     dispatch: handleCompose,
     usage: [
-      `  ${colors.cyan("portless compose <command>")}       Route Docker Compose services with up or down`,
+      `  ${colors.accent("portless compose <command>")}       Route Docker Compose services with up or down`,
     ],
   },
   {
@@ -3138,23 +3138,23 @@ const COMMANDS: Command[] = [
     description: "Print URL for a service",
     dispatch: handleGet,
     usage: [
-      `  ${colors.cyan("portless get <name>")}              Print URL for a service (for cross-service refs)`,
-      `  ${colors.cyan("portless get <name> --json")}       Print service info as JSON`,
+      `  ${colors.accent("portless get <name>")}              Print URL for a service (for cross-service refs)`,
+      `  ${colors.accent("portless get <name> --json")}       Print service info as JSON`,
     ],
   },
   {
     name: "url",
     description: "Alias for get",
     dispatch: (args) => handleGet(["get", ...args.slice(1)]),
-    usage: [`  ${colors.cyan("portless url <name>")}              Alias for portless get`],
+    usage: [`  ${colors.accent("portless url <name>")}              Alias for portless get`],
   },
   {
     name: "alias",
     description: "Register or remove a static route",
     dispatch: handleAlias,
     usage: [
-      `  ${colors.cyan("portless alias <name> <port>")}     Register a static route (e.g. for Docker)`,
-      `  ${colors.cyan("portless alias --remove <name>")}   Remove a static route`,
+      `  ${colors.accent("portless alias <name> <port>")}     Register a static route (e.g. for Docker)`,
+      `  ${colors.accent("portless alias --remove <name>")}   Remove a static route`,
     ],
   },
   {
@@ -3162,7 +3162,7 @@ const COMMANDS: Command[] = [
     description: "Manage public tunnel aliases",
     dispatch: handleTunnel,
     usage: [
-      `  ${colors.cyan("portless tunnel map <route> <host>")} Manage exact public tunnel aliases`,
+      `  ${colors.accent("portless tunnel map <route> <host>")} Manage exact public tunnel aliases`,
     ],
   },
   {
@@ -3170,8 +3170,8 @@ const COMMANDS: Command[] = [
     description: "Manage hosts file entries",
     dispatch: handleHosts,
     usage: [
-      `  ${colors.cyan("portless hosts sync")}              Add routes to ${HOSTS_DISPLAY} (fixes Safari)`,
-      `  ${colors.cyan("portless hosts clean")}             Remove portless entries from ${HOSTS_DISPLAY}`,
+      `  ${colors.accent("portless hosts sync")}              Add routes to ${HOSTS_DISPLAY} (fixes Safari)`,
+      `  ${colors.accent("portless hosts clean")}             Remove portless entries from ${HOSTS_DISPLAY}`,
     ],
   },
   {
@@ -3179,8 +3179,8 @@ const COMMANDS: Command[] = [
     description: "Show active routes",
     dispatch: handleList,
     usage: [
-      `  ${colors.cyan("portless list")}                    Show active routes and uptime`,
-      `  ${colors.cyan("portless list --json")}             Show active routes as JSON`,
+      `  ${colors.accent("portless list")}                    Show active routes and uptime`,
+      `  ${colors.accent("portless list --json")}             Show active routes as JSON`,
     ],
   },
   {
@@ -3188,7 +3188,7 @@ const COMMANDS: Command[] = [
     description: "Alias for list",
     dispatch: (args) => handleList(["list", ...args.slice(1)]),
     usage: [
-      `  ${colors.cyan("portless ls")} / ${colors.cyan("portless status")}   Aliases for portless list`,
+      `  ${colors.accent("portless ls")} / ${colors.accent("portless status")}   Aliases for portless list`,
     ],
   },
   {
@@ -3201,7 +3201,7 @@ const COMMANDS: Command[] = [
     name: "doctor",
     description: "Check local portless health",
     dispatch: handleDoctor,
-    usage: [`  ${colors.cyan("portless doctor")}                  Check local portless health`],
+    usage: [`  ${colors.accent("portless doctor")}                  Check local portless health`],
   },
   {
     name: "trust",
@@ -3211,7 +3211,7 @@ const COMMANDS: Command[] = [
       return handleTrust();
     },
     usage: [
-      `  ${colors.cyan("portless trust")}                   Add local CA to system trust store`,
+      `  ${colors.accent("portless trust")}                   Add local CA to system trust store`,
     ],
   },
   {
@@ -3219,7 +3219,7 @@ const COMMANDS: Command[] = [
     description: "Remove portless artifacts from this machine",
     dispatch: handleClean,
     usage: [
-      `  ${colors.cyan("portless clean")}                   Remove portless state, trust entry, and hosts block`,
+      `  ${colors.accent("portless clean")}                   Remove portless state, trust entry, and hosts block`,
     ],
   },
   {
@@ -3227,7 +3227,7 @@ const COMMANDS: Command[] = [
     description: "Kill orphaned dev servers from crashed sessions",
     dispatch: handlePrune,
     usage: [
-      `  ${colors.cyan("portless prune")}                   Kill orphaned dev servers from crashed sessions`,
+      `  ${colors.accent("portless prune")}                   Kill orphaned dev servers from crashed sessions`,
     ],
   },
   {
@@ -3235,9 +3235,9 @@ const COMMANDS: Command[] = [
     description: "Manage proxy lifecycle",
     dispatch: handleProxy,
     usage: [
-      `  ${colors.cyan("portless proxy start")}             Start the proxy (HTTPS on port 443, daemon); rarely needed since it auto-starts on first run`,
-      `  ${colors.cyan("portless proxy stop")}              Stop the proxy`,
-      `  ${colors.cyan("portless proxy status [--json]")}   Show whether the proxy is running and its settings`,
+      `  ${colors.accent("portless proxy start")}             Start the proxy (HTTPS on port 443, daemon); rarely needed since it auto-starts on first run`,
+      `  ${colors.accent("portless proxy stop")}              Stop the proxy`,
+      `  ${colors.accent("portless proxy status [--json]")}   Show whether the proxy is running and its settings`,
     ],
   },
   {
@@ -3245,13 +3245,13 @@ const COMMANDS: Command[] = [
     description: "Manage portless apps running in the background",
     dispatch: (args) => handleBg(args, { entryScript: getEntryScript() }),
     usage: [
-      `  ${colors.cyan("portless bg start")}                Start an app in the background`,
-      `  ${colors.cyan("portless bg status [name]")}        Show background app status`,
-      `  ${colors.cyan("portless bg list")}                 List background apps`,
-      `  ${colors.cyan("portless bg logs [name]")}          Print background app logs`,
-      `  ${colors.cyan("portless bg stop [name]")}          Stop a background app`,
-      `  ${colors.cyan("portless bg restart [name]")}       Restart a background app`,
-      `  ${colors.cyan("portless bg clean [name]")}         Remove dead background entries`,
+      `  ${colors.accent("portless bg start")}                Start an app in the background`,
+      `  ${colors.accent("portless bg status [name]")}        Show background app status`,
+      `  ${colors.accent("portless bg list")}                 List background apps`,
+      `  ${colors.accent("portless bg logs [name]")}          Print background app logs`,
+      `  ${colors.accent("portless bg stop [name]")}          Stop a background app`,
+      `  ${colors.accent("portless bg restart [name]")}       Restart a background app`,
+      `  ${colors.accent("portless bg clean [name]")}         Remove dead background entries`,
     ],
   },
   {
@@ -3259,7 +3259,7 @@ const COMMANDS: Command[] = [
     description: "Manage startup service",
     dispatch: (args) => handleService(args, { entryScript: getEntryScript() }),
     usage: [
-      `  ${colors.cyan("portless service install")}         Start proxy automatically when the OS starts`,
+      `  ${colors.accent("portless service install")}         Start proxy automatically when the OS starts`,
     ],
   },
   {
@@ -3267,14 +3267,14 @@ const COMMANDS: Command[] = [
     description: "Start a stdio MCP server for agents",
     dispatch: (args) => runMcp(args.slice(1)),
     usage: [
-      `  ${colors.cyan("portless mcp")}                     Start a stdio MCP server for agents`,
+      `  ${colors.accent("portless mcp")}                     Start a stdio MCP server for agents`,
     ],
   },
   {
     name: "completion",
     description: "Generate shell completion script",
     dispatch: handleCompletion,
-    usage: [`  ${colors.cyan("portless completion <shell>")}      Print shell completion script`],
+    usage: [`  ${colors.accent("portless completion <shell>")}      Print shell completion script`],
   },
 ];
 const byName = new Map(COMMANDS.map((command) => [command.name, command]));
@@ -3481,7 +3481,7 @@ function printCompletionHelp(): void {
 ${colors.bold("portless completion <shell>")} - Print a shell completion script.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless completion <shell>")}
+  ${colors.accent("portless completion <shell>")}
 
 ${colors.bold("Shells:")}
   bash
@@ -3489,9 +3489,9 @@ ${colors.bold("Shells:")}
   fish
 
 ${colors.bold("Examples:")}
-  ${colors.cyan("source <(portless completion bash)")}
-  ${colors.cyan('eval "$(portless completion zsh)"')}
-  ${colors.cyan("portless completion fish > ~/.config/fish/completions/portless.fish")}
+  ${colors.accent("source <(portless completion bash)")}
+  ${colors.accent('eval "$(portless completion zsh)"')}
+  ${colors.accent("portless completion fish > ~/.config/fish/completions/portless.fish")}
 `);
 }
 
@@ -3787,16 +3787,16 @@ The MCP server bundles the portless and oauth skills. See portless mcp --help
 for --elicit and --require-elicitation.
 
 ${colors.bold("Install:")}
-  ${colors.cyan("npm install -g @enk0ded/portless")} Global (recommended)
-  ${colors.cyan("npm install -D @enk0ded/portless")} Project dev dependency
+  ${colors.accent("npm install -g @enk0ded/portless")} Global (recommended)
+  ${colors.accent("npm install -D @enk0ded/portless")} Project dev dependency
 
 ${colors.bold("Requirements:")}
   Node.js 24+
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless")}                         Run dev script through proxy
-  ${colors.cyan("portless")}                         From monorepo root: run all workspace packages
-  ${colors.cyan("portless <name> <cmd>")}            Run with an explicit app name
+  ${colors.accent("portless")}                         Run dev script through proxy
+  ${colors.accent("portless")}                         From monorepo root: run all workspace packages
+  ${colors.accent("portless <name> <cmd>")}            Run with an explicit app name
 ${COMMANDS.flatMap((command) => command.usage).join("\n")}
 
 ${colors.bold("Examples:")}
@@ -3889,10 +3889,10 @@ ${colors.bold("Background apps:")}
   itself. Public exposure still requires explicit sharing flags.
   Private stdout, stderr, and lifecycle logs are stored under
   PORTLESS_STATE_DIR/bg/logs with owner-only permissions.
-  ${colors.cyan("portless bg start --name web bun run dev")}
-  ${colors.cyan("portless bg status web")}
-  ${colors.cyan("portless bg logs web --tail 100")}
-  ${colors.cyan("portless bg stop web")}
+  ${colors.accent("portless bg start --name web bun run dev")}
+  ${colors.accent("portless bg status web")}
+  ${colors.accent("portless bg logs web --tail 100")}
+  ${colors.accent("portless bg stop web")}
   Elevated proxy processes keep the invoking user's ~/.portless state directory.
 
 ${colors.bold("HTTP/2 + HTTPS (default):")}
@@ -3936,9 +3936,9 @@ ${colors.bold("LAN mode:")}
   Use PORTLESS_LAN=0 for one start to switch back to .localhost mode.
   If a proxy is already running with different explicit LAN/TLS/suffix settings,
   stop it first.
-  ${colors.cyan("portless proxy start --lan")}
-  ${colors.cyan("portless proxy start --lan --https")}
-  ${colors.cyan("portless proxy start --lan --ip 192.168.1.42")}
+  ${colors.accent("portless proxy start --lan")}
+  ${colors.accent("portless proxy start --lan --https")}
+  ${colors.accent("portless proxy start --lan --ip 192.168.1.42")}
 
 ${colors.bold("Tailscale sharing:")}
   Use --tailscale to share your dev server with teammates on your tailnet.
@@ -3961,11 +3961,11 @@ ${colors.bold("Tailscale sharing:")}
   certificate is needed. WireGuard still encrypts the traffic, but browsers
   treat a plain-HTTP URL as an insecure context. It cannot be combined with
   --funnel or --tailscale-service.
-  ${colors.cyan("portless myapp --tailscale next dev")}
-  ${colors.cyan("portless myapp --tailscale-http next dev")}
-  ${colors.cyan("portless myapp --tailscale-service next dev")}
-  ${colors.cyan("portless myapp --tailscale-service --tailscale-service-name api next dev")}
-  ${colors.cyan("portless myapp --funnel next dev")}
+  ${colors.accent("portless myapp --tailscale next dev")}
+  ${colors.accent("portless myapp --tailscale-http next dev")}
+  ${colors.accent("portless myapp --tailscale-service next dev")}
+  ${colors.accent("portless myapp --tailscale-service --tailscale-service-name api next dev")}
+  ${colors.accent("portless myapp --funnel next dev")}
 
 ${colors.bold("Public tunnel sharing:")}
   Use --tunnel cloudflare or --tunnel ngrok to expose your dev server to
@@ -3973,12 +3973,12 @@ ${colors.bold("Public tunnel sharing:")}
   A path-prefixed route still exposes the whole app. --cloudflare aliases --tunnel cloudflare.
   Use portless tunnel map when you already have an external tunnel hostname.
   Requires cloudflared or ngrok to be installed.
-  ${colors.cyan("portless myapp --tunnel cloudflare next dev")}
+  ${colors.accent("portless myapp --tunnel cloudflare next dev")}
 
 ${colors.bold("ngrok direct sharing:")}
   Use --ngrok to expose your dev server directly with ngrok.
   Requires the ngrok CLI to be installed and authenticated.
-  ${colors.cyan("portless myapp --ngrok next dev")}
+  ${colors.accent("portless myapp --ngrok next dev")}
 
 ${colors.bold("NetBird sharing:")}
   Use --netbird to expose your dev server to the public internet with
@@ -3987,7 +3987,7 @@ ${colors.bold("NetBird sharing:")}
   NetBird URLs are public reverse-proxy URLs. Use --netbird-password,
   --netbird-pin, or --netbird-groups to restrict access.
   Portless keeps the child app bound to 127.0.0.1 by default.
-  ${colors.cyan("portless myapp --netbird --netbird-groups team next dev")}
+  ${colors.accent("portless myapp --netbird --netbird-groups team next dev")}
 
 ${colors.bold("Multiplexed hostnames:")}
   Use --multiplex to let several apps share one hostname (e.g. two worktrees
@@ -3996,13 +3996,13 @@ ${colors.bold("Multiplexed hostnames:")}
   your choice is remembered per hostname until you switch at /__portless/switch.
   Portless never modifies your app's HTML or headers - the selection lives only
   in portless's own pages.
-  ${colors.cyan("portless myapp --multiplex -- npm run dev          # from worktree A")}
-  ${colors.cyan("portless myapp --multiplex --label hotfix -- npm run dev  # from worktree B")}
+  ${colors.accent("portless myapp --multiplex -- npm run dev          # from worktree A")}
+  ${colors.accent("portless myapp --multiplex --label hotfix -- npm run dev  # from worktree B")}
 
 ${colors.bold("Local pages:")}
   While the proxy runs it serves two of its own pages, reachable in the browser:
-  ${colors.cyan("https://portless.localhost")}      Dashboard: every running app and its status
-  ${colors.cyan("https://cert.localhost")}          Download and trust the local CA on any device
+  ${colors.accent("https://portless.localhost")}      Dashboard: every running app and its status
+  ${colors.accent("https://cert.localhost")}          Download and trust the local CA on any device
   These hostnames are reserved; disable the dashboard with PORTLESS_DASHBOARD=0.
 
 ${colors.bold("Options:")}
@@ -4064,6 +4064,7 @@ ${colors.bold("Options:")}
   --                            Stop flag parsing; everything after is passed to the child
 
 ${colors.bold("Environment variables:")}
+  NO_COLOR=1                    Disable terminal colors and emphasis
   PORTLESS_PORT=<number>        Override the default proxy port (e.g. in .bashrc)
   PORTLESS_APP_PORT=<number>    Use a fixed app port (same as --app-port)
   PORTLESS_APP_PORT_STRATEGY=<s>
@@ -4172,11 +4173,11 @@ ${colors.bold("Safari / DNS:")}
   Safari relies on the system DNS resolver, which may not handle them.
   Auto-syncs ${HOSTS_DISPLAY} for route hostnames by default (including .localhost,
   custom suffixes, and LAN .local). Set PORTLESS_SYNC_HOSTS=0 to disable. To manually sync:
-    ${colors.cyan("portless hosts sync")}
+    ${colors.accent("portless hosts sync")}
   If a route hostname will not resolve, the command that registered it warns instead
   of failing silently and points you to the same command.
   Clean up later with:
-    ${colors.cyan("portless hosts clean")}
+    ${colors.accent("portless hosts clean")}
 
 ${colors.bold("Skip portless:")}
   PORTLESS=0 bun dev            # Runs command directly without proxy
@@ -4289,7 +4290,7 @@ macOS/Linux may prompt for sudo when the proxy, trust store, or ${HOSTS_DISPLAY}
 require elevated privileges. On Windows, run as Administrator if needed.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless clean [--dry-run]")}
+  ${colors.accent("portless clean [--dry-run]")}
 
 ${colors.bold("Options:")}
   --dry-run              Preview cleanup without stopping, deleting or elevating
@@ -4301,7 +4302,7 @@ ${colors.bold("Options:")}
   const dryRun = args[1] === "--dry-run";
   if (args.length > (dryRun ? 2 : 1)) {
     console.error(colors.red(`Error: Unknown argument "${args[dryRun ? 2 : 1]}".`));
-    console.error(colors.cyan("  portless clean --help"));
+    console.error(colors.accent("  portless clean --help"));
     process.exit(1);
   }
 
@@ -4456,8 +4457,8 @@ them as orphaned until you run or prune. It stops serving an orphaned route
 within about a second of its owner dying (404) and writes nothing to do so.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless prune")}
-  ${colors.cyan("portless prune --force")}     Send SIGKILL instead of SIGTERM
+  ${colors.accent("portless prune")}
+  ${colors.accent("portless prune --force")}     Send SIGKILL instead of SIGTERM
 
 ${colors.bold("Options:")}
   --force                Send SIGKILL instead of SIGTERM
@@ -4584,7 +4585,7 @@ async function handleDoctor(args: string[]): Promise<void> {
 ${colors.bold("portless doctor")} - Run read-only diagnostics for the local portless installation.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless doctor")}
+  ${colors.accent("portless doctor")}
 
 Checks Node.js, state and sudo handoff, ordered and dotted suffixes, proxy bind
 mode, routes, generated or custom certificates, cert.<suffix> pages, hosts sync,
@@ -4603,7 +4604,7 @@ ${colors.bold("Options:")}
 
   if (args.length > 1 && !(args.length === 2 && args[1] === "--json")) {
     console.error(colors.red(`Error: Unknown argument "${args[1]}".`));
-    console.error(colors.cyan("  portless doctor --help"));
+    console.error(colors.accent("  portless doctor --help"));
     process.exit(1);
   }
 
@@ -4651,8 +4652,8 @@ async function handleList(args: string[] = []): Promise<void> {
 ${colors.bold("portless list")} - Show active routes.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless list")}              Show active routes (human-readable)
-  ${colors.cyan("portless list --json")}       Output routes as JSON for scripts and agents
+  ${colors.accent("portless list")}              Show active routes (human-readable)
+  ${colors.accent("portless list --json")}       Output routes as JSON for scripts and agents
 
 ${colors.bold("Options:")}
   --json                 Output a JSON array to stdout
@@ -4695,10 +4696,10 @@ async function handleGet(args: string[]): Promise<void> {
 ${colors.bold("portless get")} - Print the URL for a service.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless get <name>")}
-  ${colors.cyan("portless url <name>")}
-  ${colors.cyan("portless get <name> --json")}
-  ${colors.cyan("portless get <name> --worktree-prefix <prefix>")}
+  ${colors.accent("portless get <name>")}
+  ${colors.accent("portless url <name>")}
+  ${colors.accent("portless get <name> --json")}
+  ${colors.accent("portless get <name> --worktree-prefix <prefix>")}
 
 Constructs the URL using the same hostname and worktree logic as
 "portless run", then prints it to stdout. Useful for wiring services
@@ -4780,9 +4781,9 @@ ${colors.bold("JSON fields:")}
   if (positional.length === 0) {
     console.error(colors.red("Error: Missing service name."));
     console.error(colors.blue("Usage:"));
-    console.error(colors.cyan("  portless get <name>"));
+    console.error(colors.accent("  portless get <name>"));
     console.error(colors.blue("Example:"));
-    console.error(colors.cyan("  portless get backend"));
+    console.error(colors.accent("  portless get backend"));
     process.exit(1);
   }
 
@@ -4860,11 +4861,11 @@ Tunnel aliases let public tunnel hostnames route through the portless proxy
 without allowing arbitrary public Host headers to reach local apps.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless tunnel map <route> <external-host>")}
-  ${colors.cyan("portless tunnel map <route> <external-host> --path /api")}
-  ${colors.cyan("portless tunnel unmap <external-host>")}
-  ${colors.cyan("portless tunnel list")}
-  ${colors.cyan("portless tunnel list --json")}
+  ${colors.accent("portless tunnel map <route> <external-host>")}
+  ${colors.accent("portless tunnel map <route> <external-host> --path /api")}
+  ${colors.accent("portless tunnel unmap <external-host>")}
+  ${colors.accent("portless tunnel list")}
+  ${colors.accent("portless tunnel list --json")}
 
 ${colors.bold("Examples:")}
   portless tunnel map myapp abc.trycloudflare.com
@@ -4885,7 +4886,7 @@ ${colors.bold("Examples:")}
     const externalHostname = args[3];
     if (!routeName || !externalHostname) {
       console.error(colors.red("Error: Missing tunnel map arguments."));
-      console.error(colors.cyan("  portless tunnel map <route> <external-host>"));
+      console.error(colors.accent("  portless tunnel map <route> <external-host>"));
       process.exit(1);
     }
     let pathPrefix = pathPrefixFromEnv();
@@ -4923,7 +4924,7 @@ ${colors.bold("Examples:")}
     const externalHostname = args[2];
     if (!externalHostname) {
       console.error(colors.red("Error: Missing external tunnel hostname."));
-      console.error(colors.cyan("  portless tunnel unmap <external-host>"));
+      console.error(colors.accent("  portless tunnel unmap <external-host>"));
       process.exit(1);
     }
     for (let i = 3; i < args.length; i++) {
@@ -4967,7 +4968,7 @@ ${colors.bold("Examples:")}
     console.log(colors.blue.bold("\nTunnel aliases:\n"));
     for (const alias of aliases) {
       console.log(
-        `  ${colors.cyan(alias.externalHostname)}  ${colors.gray("->")}  ${colors.white(tunnelAliasLabel(alias))}`
+        `  ${colors.accent(alias.externalHostname)}  ${colors.gray("->")}  ${colors.white(tunnelAliasLabel(alias))}`
       );
     }
     console.log();
@@ -4975,7 +4976,7 @@ ${colors.bold("Examples:")}
   }
 
   console.error(colors.red(`Error: Unknown tunnel subcommand "${command}".`));
-  console.error(colors.cyan("  portless tunnel --help"));
+  console.error(colors.accent("  portless tunnel --help"));
   process.exit(1);
 }
 
@@ -4985,13 +4986,13 @@ async function handleAlias(args: string[]): Promise<void> {
 ${colors.bold("portless alias")} - Register a static route for services not managed by portless.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless alias <name> <port>")}        Register a route
-  ${colors.cyan("portless alias <name> <port> --https")} Verify a localhost HTTPS backend
-  ${colors.cyan("portless alias <name> <port> --h2c")}  Register an h2c route
-  ${colors.cyan("portless alias <name> <port> --path /api")}
+  ${colors.accent("portless alias <name> <port>")}        Register a route
+  ${colors.accent("portless alias <name> <port> --https")} Verify a localhost HTTPS backend
+  ${colors.accent("portless alias <name> <port> --h2c")}  Register an h2c route
+  ${colors.accent("portless alias <name> <port> --path /api")}
                          Register a route at a path prefix
-  ${colors.cyan("portless alias --remove <name>")}      Remove a route
-  ${colors.cyan("portless alias <name> <port> --force")} Override existing route
+  ${colors.accent("portless alias --remove <name>")}      Remove a route
+  ${colors.accent("portless alias <name> <port> --force")} Override existing route
 
 ${colors.bold("Examples:")}
   portless alias admin 8081     # -> https://admin.localhost
@@ -5012,7 +5013,7 @@ ${colors.bold("Examples:")}
     const aliasName = args[2];
     if (!aliasName) {
       console.error(colors.red("Error: No alias name provided."));
-      console.error(colors.cyan("  portless alias --remove <name>"));
+      console.error(colors.accent("  portless alias --remove <name>"));
       process.exit(1);
     }
     const hostnames = buildHostnames(aliasName, tlds);
@@ -5047,10 +5048,10 @@ ${colors.bold("Examples:")}
   if (!aliasName || !aliasPort) {
     console.error(colors.red("Error: Missing arguments."));
     console.error(colors.blue("Usage:"));
-    console.error(colors.cyan("  portless alias <name> <port>"));
-    console.error(colors.cyan("  portless alias --remove <name>"));
+    console.error(colors.accent("  portless alias <name> <port>"));
+    console.error(colors.accent("  portless alias --remove <name>"));
     console.error(colors.blue("Example:"));
-    console.error(colors.cyan("  portless alias admin 8081"));
+    console.error(colors.accent("  portless alias admin 8081"));
     process.exit(1);
   }
 
@@ -5109,15 +5110,15 @@ Safari relies on the system DNS resolver, which may not handle .localhost
 subdomains. This command adds entries to ${HOSTS_DISPLAY} as a workaround.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless hosts sync")}    Add current routes to ${HOSTS_DISPLAY}
+  ${colors.accent("portless hosts sync")}    Add current routes to ${HOSTS_DISPLAY}
                          (removes stale entries; with no routes it clears them)
-  ${colors.cyan("portless hosts clean")}   Remove portless entries from ${HOSTS_DISPLAY}
+  ${colors.accent("portless hosts clean")}   Remove portless entries from ${HOSTS_DISPLAY}
 
 ${colors.bold("Auto-sync:")}
   The proxy updates ${HOSTS_DISPLAY} for route hostnames by default. Disable with
   PORTLESS_SYNC_HOSTS=0. If a route hostname will not resolve, the command that
   registered it warns instead of failing silently and points you to:
-    ${colors.cyan("portless hosts sync")}
+    ${colors.accent("portless hosts sync")}
 `);
     process.exit(0);
   }
@@ -5156,8 +5157,8 @@ ${colors.bold("Auto-sync:")}
     console.log(`
 ${colors.bold("Usage: portless hosts <command>")}
 
-  ${colors.cyan("portless hosts sync")}    Add current routes to ${HOSTS_DISPLAY}
-  ${colors.cyan("portless hosts clean")}   Remove portless entries from ${HOSTS_DISPLAY}
+  ${colors.accent("portless hosts sync")}    Add current routes to ${HOSTS_DISPLAY}
+  ${colors.accent("portless hosts clean")}   Remove portless entries from ${HOSTS_DISPLAY}
 `);
     process.exit(0);
   }
@@ -5165,8 +5166,8 @@ ${colors.bold("Usage: portless hosts <command>")}
   if (args[1] !== "sync") {
     console.error(colors.red(`Error: Unknown hosts subcommand "${args[1]}".`));
     console.error(colors.blue("Usage:"));
-    console.error(colors.cyan(`  portless hosts sync    # Add routes to ${HOSTS_DISPLAY}`));
-    console.error(colors.cyan("  portless hosts clean   # Remove portless entries"));
+    console.error(colors.accent(`  portless hosts sync    # Add routes to ${HOSTS_DISPLAY}`));
+    console.error(colors.accent("  portless hosts clean   # Remove portless entries"));
     process.exit(1);
   }
 
@@ -5186,7 +5187,7 @@ ${colors.bold("Usage: portless hosts <command>")}
     }
     console.log(colors.green(`Synced ${hostnames.length} hostname(s) to ${HOSTS_DISPLAY}:`));
     for (const h of hostnames) {
-      console.log(colors.cyan(`  127.0.0.1 ${h}`));
+      console.log(colors.accent(`  127.0.0.1 ${h}`));
     }
     return;
   }
@@ -5250,11 +5251,11 @@ async function handleProxyStatus(args: string[]): Promise<void> {
 ${colors.bold("portless proxy status")} - Show whether the proxy is running and how it is configured.
 
 Read-only: it never starts, stops, or elevates the proxy. This is not
-${colors.cyan("portless status")}, which is an alias of ${colors.cyan("portless list")} and shows routes.
+${colors.accent("portless status")}, which is an alias of ${colors.accent("portless list")} and shows routes.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless proxy status")}           Human-readable summary
-  ${colors.cyan("portless proxy status --json")}    One line of JSON for scripts and launchers
+  ${colors.accent("portless proxy status")}           Human-readable summary
+  ${colors.accent("portless proxy status --json")}    One line of JSON for scripts and launchers
 
 ${colors.bold("JSON fields:")}
   running        true when a portless proxy answers on its port
@@ -5283,7 +5284,7 @@ ${colors.bold("Options:")}
   const unknown = rest.find((arg) => arg !== "--json");
   if (unknown !== undefined) {
     console.error(colors.red(`Error: Unknown argument "${unknown}".`));
-    console.error(colors.cyan("  portless proxy status --help"));
+    console.error(colors.accent("  portless proxy status --help"));
     process.exit(1);
   }
 
@@ -5321,8 +5322,8 @@ async function handleProxy(args: string[]): Promise<void> {
 ${colors.bold("portless proxy stop")} - Stop the proxy.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless proxy stop")}             Stop the discovered proxy
-  ${colors.cyan("portless proxy stop -p 1355")}     Stop the proxy on a specific port
+  ${colors.accent("portless proxy stop")}             Stop the discovered proxy
+  ${colors.accent("portless proxy stop -p 1355")}     Stop the proxy on a specific port
 
 ${colors.bold("Options:")}
   --port, -p <port>      Port of the proxy to stop
@@ -5384,24 +5385,24 @@ ${colors.bold("Options:")}
 ${colors.bold("portless proxy")} - Manage the portless proxy server.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless proxy start")}                Start the HTTPS proxy on port 443 (daemon)
-  ${colors.cyan("portless proxy start --no-tls")}       Start without HTTPS (port 80)
-  ${colors.cyan("portless proxy start --lan")}          Enable LAN mode (mDNS, .local suffix)
-  ${colors.cyan("portless proxy start --skip-trust")}   Skip adding the generated CA to trust
-  ${colors.cyan("portless proxy start --foreground")}   Start in foreground (for debugging)
-  ${colors.cyan("portless proxy start -p 1355")}        Start on a custom port (no sudo)
-  ${colors.cyan("portless proxy start --suffix test")}  Use .test instead of .localhost
-  ${colors.cyan("portless proxy start --suffix test --suffix local.example.com")}
+  ${colors.accent("portless proxy start")}                Start the HTTPS proxy on port 443 (daemon)
+  ${colors.accent("portless proxy start --no-tls")}       Start without HTTPS (port 80)
+  ${colors.accent("portless proxy start --lan")}          Enable LAN mode (mDNS, .local suffix)
+  ${colors.accent("portless proxy start --skip-trust")}   Skip adding the generated CA to trust
+  ${colors.accent("portless proxy start --foreground")}   Start in foreground (for debugging)
+  ${colors.accent("portless proxy start -p 1355")}        Start on a custom port (no sudo)
+  ${colors.accent("portless proxy start --suffix test")}  Use .test instead of .localhost
+  ${colors.accent("portless proxy start --suffix test --suffix local.example.com")}
                          Serve every app under both suffixes
-  ${colors.cyan("portless proxy start --tld test")}     Compatibility alias for --suffix
-  ${colors.cyan("portless proxy start --unprivileged")} Bind without sudo; HTTP by default, hosts sync off
-  ${colors.cyan("portless proxy start --wildcard")}     Allow unregistered subdomains to fall back to parent (local only)
-  ${colors.cyan("portless proxy start --idle-exit 60")} Stop 60s after the last app, 0 disables
-  ${colors.cyan("portless proxy start --routes-cleanup-interval 60")}  Sweep dead routes every 60s (default 300, 0 disables)
-  ${colors.cyan("portless proxy status")}               Show whether the proxy is running and its settings
-  ${colors.cyan("portless proxy status --json")}        The same as one line of JSON, for scripts
-  ${colors.cyan("portless proxy stop")}                 Stop the proxy
-  ${colors.cyan("portless proxy stop -p 1355")}         Stop the proxy on a specific port
+  ${colors.accent("portless proxy start --tld test")}     Compatibility alias for --suffix
+  ${colors.accent("portless proxy start --unprivileged")} Bind without sudo; HTTP by default, hosts sync off
+  ${colors.accent("portless proxy start --wildcard")}     Allow unregistered subdomains to fall back to parent (local only)
+  ${colors.accent("portless proxy start --idle-exit 60")} Stop 60s after the last app, 0 disables
+  ${colors.accent("portless proxy start --routes-cleanup-interval 60")}  Sweep dead routes every 60s (default 300, 0 disables)
+  ${colors.accent("portless proxy status")}               Show whether the proxy is running and its settings
+  ${colors.accent("portless proxy status --json")}        The same as one line of JSON, for scripts
+  ${colors.accent("portless proxy stop")}                 Stop the proxy
+  ${colors.accent("portless proxy stop -p 1355")}         Stop the proxy on a specific port
 
 ${colors.bold("LAN mode (--lan):")}
   Without LAN mode, the proxy listens only on 127.0.0.1 and ::1.
@@ -5473,7 +5474,7 @@ ${colors.bold("LAN mode (--lan):")}
     if (!portValue || portValue.startsWith("-")) {
       console.error(colors.red("Error: --port / -p requires a port number."));
       console.error(colors.blue("Usage:"));
-      console.error(colors.cyan("  portless proxy start -p 8080"));
+      console.error(colors.accent("  portless proxy start -p 8080"));
       process.exit(1);
     }
     const parsedPort = parsePort(portValue);
@@ -5619,7 +5620,7 @@ ${colors.bold("LAN mode (--lan):")}
     if (!permission.ok) {
       console.error(colors.red(permission.reason));
       console.error(
-        colors.cyan(`  sudo sysctl -w net.ipv4.ip_unprivileged_port_start=${proxyPort}`)
+        colors.accent(`  sudo sysctl -w net.ipv4.ip_unprivileged_port_start=${proxyPort}`)
       );
       process.exit(1);
     }
@@ -5655,7 +5656,7 @@ ${colors.bold("LAN mode (--lan):")}
       )
     );
     console.warn(colors.yellow("Hosts sync is disabled. To add entries manually, run:"));
-    console.warn(colors.cyan("  sudo portless hosts sync"));
+    console.warn(colors.accent("  sudo portless hosts sync"));
   }
 
   const store = new RouteStore(stateDir, {
@@ -5698,7 +5699,7 @@ ${colors.bold("LAN mode (--lan):")}
     console.error(colors.red(`Error: A proxy is already running on port ${otherTrackedPort}.`));
     console.error(colors.blue("To move it, stop it first:"));
     console.error(
-      colors.cyan(
+      colors.accent(
         `  portless proxy stop -p ${otherTrackedPort} && portless proxy start -p ${proxyPort}`
       )
     );
@@ -5733,7 +5734,7 @@ ${colors.bold("LAN mode (--lan):")}
     if (!lanIp) {
       console.error(colors.red("Error: Could not detect LAN IP. Are you connected to a network?"));
       console.error(colors.blue("Specify manually:"));
-      console.error(colors.cyan("  portless proxy start --lan --ip 192.168.1.42"));
+      console.error(colors.accent("  portless proxy start --lan --ip 192.168.1.42"));
       process.exit(1);
     }
   } else {
@@ -5843,7 +5844,7 @@ ${colors.bold("LAN mode (--lan):")}
 
     console.error(colors.red("Error: sudo failed. The proxy was not started."));
     console.error(colors.blue("Try again in a terminal:"));
-    console.error(colors.cyan(`  ${currentCommand}`));
+    console.error(colors.accent(`  ${currentCommand}`));
     process.exit(1);
   }
 
@@ -5904,7 +5905,7 @@ ${colors.bold("LAN mode (--lan):")}
           console.warn(
             colors.yellow("Browsers will show certificate warnings. To fix this later, run:")
           );
-          console.warn(colors.cyan("  portless trust"));
+          console.warn(colors.accent("  portless trust"));
         }
       }
 
@@ -5989,7 +5990,7 @@ ${colors.bold("LAN mode (--lan):")}
   if (!(await waitForProxy(proxyPort, undefined, undefined, useHttps))) {
     console.error(colors.red("Proxy failed to start (timed out waiting for it to listen)."));
     console.error(colors.blue("Try starting the proxy in the foreground to see the error:"));
-    console.error(colors.cyan("  portless proxy start --foreground"));
+    console.error(colors.accent("  portless proxy start --foreground"));
     if (fs.existsSync(logPath)) {
       console.error(colors.gray(`Logs: ${logPath}`));
     }
@@ -6375,7 +6376,7 @@ async function spawnProxiedApp(
   const preexistingListeners =
     assignedAppPort === undefined ? [] : await findPreexistingListeners(assignedAppPort);
   const child = spawnChildProcess(app.commandArgs, env, app.pkg.dir);
-  pipeOutput(child, chalk.cyan(`[${app.name}]`));
+  pipeOutput(child, chalk.accent(`[${app.name}]`));
   if (store && hostnames && routePathPrefix && child.pid) {
     recordChildProcessGroup(store, hostnames, child.pid, {
       pathPrefix: routePathPrefix,
@@ -6927,9 +6928,9 @@ async function handleRunMode(args: string[], globalScript?: string): Promise<voi
   if (parsed.commandArgs.length === 0) {
     console.error(colors.red("Error: No command provided."));
     console.error(colors.blue("Usage:"));
-    console.error(colors.cyan("  portless run <command...>"));
+    console.error(colors.accent("  portless run <command...>"));
     console.error(colors.blue("Example:"));
-    console.error(colors.cyan("  portless run next dev"));
+    console.error(colors.accent("  portless run next dev"));
     process.exit(1);
   }
 
@@ -7008,9 +7009,9 @@ async function handleNamedMode(args: string[]): Promise<void> {
   if (parsed.commandArgs.length === 0) {
     console.error(colors.red("Error: No command provided."));
     console.error(colors.blue("Usage:"));
-    console.error(colors.cyan("  portless <name> <command...>"));
+    console.error(colors.accent("  portless <name> <command...>"));
     console.error(colors.blue("Example:"));
-    console.error(colors.cyan("  portless myapp next dev"));
+    console.error(colors.accent("  portless myapp next dev"));
     process.exit(1);
   }
 
@@ -7061,15 +7062,15 @@ function printComposeHelp(): void {
   console.log(`
 ${colors.bold("portless compose")} - Run a Docker Compose project behind portless.
 
-Each service that publishes an HTTP port gets ${colors.cyan("<service>.<project>.localhost")}.
+Each service that publishes an HTTP port gets ${colors.accent("<service>.<project>.localhost")}.
 Database and cache ports such as 5432, 3306, 6379, and 27017 keep their
 published port.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless compose up [args...]")}       Start the project and register routes
-  ${colors.cyan("portless compose up -d [args...]")}    Keep routes until down
-  ${colors.cyan("portless compose down [args...]")}     Stop the project and remove its routes
-  ${colors.cyan("portless compose <command> [args]")}   Any other compose command, unchanged
+  ${colors.accent("portless compose up [args...]")}       Start the project and register routes
+  ${colors.accent("portless compose up -d [args...]")}    Keep routes until down
+  ${colors.accent("portless compose down [args...]")}     Stop the project and remove its routes
+  ${colors.accent("portless compose <command> [args]")}   Any other compose command, unchanged
 
 Global compose flags (-f, -p, --profile, --env-file, --project-directory) go
 before the command, as with docker compose.
@@ -7350,7 +7351,7 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
       conflicts.delete(primary);
       registered.set(primary, port);
       added.push(...route.hostnames);
-      console.error(colors.cyan(`  -> ${route.url}  (${route.service}:${route.target})`));
+      console.error(colors.accent(`  -> ${route.url}  (${route.service}:${route.target})`));
     }
     if (added.length) await reportHostsSyncHere(added, proxyPort, tls, lanMode);
     return true;
@@ -7484,8 +7485,8 @@ async function main() {
   if ((isNpx || isPnpmDlx) && !isLocallyInstalled()) {
     console.error(colors.red("Error: portless should not be run via npx or pnpm dlx."));
     console.error(colors.blue("Install globally or as a project dependency:"));
-    console.error(colors.cyan("  npm install -g @enk0ded/portless"));
-    console.error(colors.cyan("  npm install -D @enk0ded/portless"));
+    console.error(colors.accent("  npm install -g @enk0ded/portless"));
+    console.error(colors.accent("  npm install -D @enk0ded/portless"));
     process.exit(1);
   }
 
@@ -7527,7 +7528,7 @@ async function main() {
   const ipResult = stripGlobalFlag("--ip", true);
   if (ipResult === false) {
     console.error(chalk.red("Error: --ip requires an IP address."));
-    console.error(chalk.cyan("  portless --lan --ip 192.168.1.42 run <command>"));
+    console.error(chalk.accent("  portless --lan --ip 192.168.1.42 run <command>"));
     process.exit(1);
   } else if (typeof ipResult === "string") {
     process.env.PORTLESS_LAN_IP = ipResult;
@@ -7571,7 +7572,7 @@ async function main() {
   const labelResult = stripGlobalFlag("--label", true);
   if (labelResult === false) {
     console.error(colors.red("Error: --label requires a value."));
-    console.error(colors.cyan("  portless myapp --label feature -- npm run dev"));
+    console.error(colors.accent("  portless myapp --label feature -- npm run dev"));
     process.exit(1);
   } else if (typeof labelResult === "string") {
     process.env.PORTLESS_LABEL = labelResult;
@@ -7580,7 +7581,7 @@ async function main() {
   const pathResult = stripGlobalFlag("--path", true);
   if (pathResult === false) {
     console.error(colors.red("Error: --path requires a path prefix."));
-    console.error(colors.cyan("  portless --path /api run <command>"));
+    console.error(colors.accent("  portless --path /api run <command>"));
     process.exit(1);
   } else if (typeof pathResult === "string") {
     process.env.PORTLESS_PATH = parsePathPrefix(pathResult, "--path");
@@ -7589,7 +7590,7 @@ async function main() {
   const tunnelResult = stripGlobalFlag("--tunnel", true);
   if (tunnelResult === false) {
     console.error(colors.red("Error: --tunnel requires a tunnel provider."));
-    console.error(colors.cyan("  portless --tunnel cloudflare run <command>"));
+    console.error(colors.accent("  portless --tunnel cloudflare run <command>"));
     process.exit(1);
   } else if (typeof tunnelResult === "string") {
     process.env.PORTLESS_TUNNEL = parseTunnelProvider(tunnelResult, "--tunnel");
@@ -7597,7 +7598,9 @@ async function main() {
   const tunnelHostnameResult = stripGlobalFlag("--tunnel-hostname", true);
   if (tunnelHostnameResult === false) {
     console.error(colors.red("Error: --tunnel-hostname requires a hostname."));
-    console.error(colors.cyan("  portless --tunnel-hostname example.ngrok-free.dev run <command>"));
+    console.error(
+      colors.accent("  portless --tunnel-hostname example.ngrok-free.dev run <command>")
+    );
     process.exit(1);
   } else if (typeof tunnelHostnameResult === "string") {
     process.env.PORTLESS_TUNNEL_HOSTNAME = parseTunnelHostname(
@@ -7632,7 +7635,7 @@ async function main() {
   const scriptResult = stripGlobalFlag("--script", true);
   if (scriptResult === false) {
     console.error(colors.red("Error: --script requires a script name."));
-    console.error(colors.cyan("  portless --script start"));
+    console.error(colors.accent("  portless --script start"));
     process.exit(1);
   }
   const globalScript = typeof scriptResult === "string" ? scriptResult : undefined;
@@ -7672,7 +7675,7 @@ async function main() {
     args.shift();
     if (!args[0]) {
       console.error(colors.red("Error: --name requires an app name."));
-      console.error(colors.cyan("  portless --name <name> <command...>"));
+      console.error(colors.accent("  portless --name <name> <command...>"));
       process.exit(1);
     }
     const skipPortless =

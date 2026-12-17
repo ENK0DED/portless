@@ -906,6 +906,7 @@ bg stop --force                  Force-stop the registered background app and it
 
 ```
 # Configuration
+NO_COLOR=1                       Disable terminal colors and emphasis
 PORTLESS_PORT=<number>           Override the default proxy port
 PORTLESS_APP_PORT=<number>       Use a fixed app port (same as --app-port)
 PORTLESS_APP_PORT_STRATEGY=<s>   How to pick an app port: random (default), stable, sequential

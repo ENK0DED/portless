@@ -1686,6 +1686,7 @@ export function printMcpHelp(): void {
       "Start a Model Context Protocol server over stdio. The client launches this",
       "process and exchanges newline-delimited JSON-RPC messages on stdin/stdout;",
       "stdout carries only protocol messages and diagnostics go to stderr.",
+      "CLI tool results omit terminal colors and emphasis.",
       "",
       "MCP 2026-07-28 supports server/discover, per-request _meta, form confirmation",
       "and events/list, events/poll and events/stream for route_changed and",

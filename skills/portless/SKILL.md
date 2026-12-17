@@ -287,6 +287,7 @@ The proxy periodically removes route records whose owning process is dead. The s
 
 | Variable                          | Description                                                                 |
 | --------------------------------- | --------------------------------------------------------------------------- |
+| `NO_COLOR`                        | Set to `1` to disable terminal colors and emphasis. MCP does this for you.  |
 | `PORTLESS_PORT`                   | Override the default proxy port (default: 443 with HTTPS, 80 without)       |
 | `PORTLESS_APP_PORT`               | Use a fixed app port; browser-blocked ports are rejected                    |
 | `PORTLESS_APP_PORT_STRATEGY`      | How to pick an app port: `random` (default), `stable` or `sequential`       |

@@ -1518,11 +1518,11 @@ export function printServiceHelp(): void {
 ${colors.bold("portless service")} - Start portless automatically when the OS starts.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless service install")}             Install and start the HTTPS service on port 443
-  ${colors.cyan("portless service install --lan")}       Enable LAN mode for the startup service
-  ${colors.cyan("portless service install -p 8443")}     Use a custom proxy port
-  ${colors.cyan("portless service uninstall")}           Stop and remove the startup service
-  ${colors.cyan("portless service status")}              Show service and proxy status, including the pinned Node binary
+  ${colors.accent("portless service install")}             Install and start the HTTPS service on port 443
+  ${colors.accent("portless service install --lan")}       Enable LAN mode for the startup service
+  ${colors.accent("portless service install -p 8443")}     Use a custom proxy port
+  ${colors.accent("portless service uninstall")}           Stop and remove the startup service
+  ${colors.accent("portless service status")}              Show service and proxy status, including the pinned Node binary
 
 ${colors.bold("Install options:")}
   -p, --port <number>              Port for the proxy service
