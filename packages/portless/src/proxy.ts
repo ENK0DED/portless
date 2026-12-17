@@ -690,12 +690,7 @@ interface H2WebSocketRouteSelection {
   hops: number;
   route?: RouteInfo;
   rejectReason?:
-    | "missing-host"
-    | "internal-host"
-    | "loop"
-    | "bad-target"
-    | "missing-route"
-    | "h2c-route";
+    "missing-host" | "internal-host" | "loop" | "bad-target" | "missing-route" | "h2c-route";
 }
 
 function singleHeaderValue(value: string | string[] | number | undefined): string | undefined {

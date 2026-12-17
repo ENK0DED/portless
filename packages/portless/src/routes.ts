@@ -135,15 +135,13 @@ function normalizeLabel(label: string | undefined): string | undefined {
 
 /** Runtime check that a parsed JSON value is a valid RouteMapping. */
 function isValidRoute(value: unknown): value is RouteMapping {
-  if (
-    !(
-      typeof value === "object" &&
-      value !== null &&
-      typeof (value as RouteMapping).hostname === "string" &&
-      typeof (value as RouteMapping).port === "number" &&
-      typeof (value as RouteMapping).pid === "number"
-    )
-  ) {
+  if (!(
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as RouteMapping).hostname === "string" &&
+    typeof (value as RouteMapping).port === "number" &&
+    typeof (value as RouteMapping).pid === "number"
+  )) {
     return false;
   }
   const pathPrefix = (value as RouteMapping).pathPrefix;

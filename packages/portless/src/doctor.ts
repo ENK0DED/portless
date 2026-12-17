@@ -524,30 +524,28 @@ export async function collectDoctorSnapshot(
   const managedHostnames = new Set(dependencies.managedHostnames());
 
   const routes = await Promise.all(
-    rawRoutes.map(
-      async (route): Promise<DoctorRouteSnapshot> => ({
-        hostname: route.hostname,
-        port: route.port,
-        pid: route.pid,
-        pidAlive: route.pid === 0 || dependencies.isProcessAlive(route.pid),
-        portListening:
-          Number.isInteger(route.port) && route.port > 0 && route.port <= 65535
-            ? await dependencies.isPortListening(route.port)
-            : false,
-        resolves:
-          state.lanMode && isExactLocalHostname(route.hostname)
-            ? true
-            : await dependencies.resolvesHostname(route.hostname),
-        managedHost: managedHostnames.has(route.hostname),
-        ...(route.tunnelProvider
-          ? { tunnelProvider: route.tunnelProvider }
-          : route.ngrokUrl || route.ngrokPid
-            ? { tunnelProvider: "ngrok" as const }
-            : {}),
-        ...(routeHasTailscale(route) ? { tailscale: true } : {}),
-        ...(routeHasNetbird(route) ? { netbird: true } : {}),
-      })
-    )
+    rawRoutes.map(async (route): Promise<DoctorRouteSnapshot> => ({
+      hostname: route.hostname,
+      port: route.port,
+      pid: route.pid,
+      pidAlive: route.pid === 0 || dependencies.isProcessAlive(route.pid),
+      portListening:
+        Number.isInteger(route.port) && route.port > 0 && route.port <= 65535
+          ? await dependencies.isPortListening(route.port)
+          : false,
+      resolves:
+        state.lanMode && isExactLocalHostname(route.hostname)
+          ? true
+          : await dependencies.resolvesHostname(route.hostname),
+      managedHost: managedHostnames.has(route.hostname),
+      ...(route.tunnelProvider
+        ? { tunnelProvider: route.tunnelProvider }
+        : route.ngrokUrl || route.ngrokPid
+          ? { tunnelProvider: "ngrok" as const }
+          : {}),
+      ...(routeHasTailscale(route) ? { tailscale: true } : {}),
+      ...(routeHasNetbird(route) ? { netbird: true } : {}),
+    }))
   );
 
   const background = bgEntries.map((entry): DoctorBackgroundSnapshot => {

@@ -365,7 +365,7 @@ export function ownedProcessIds(
   const impostorAt = rootRow && rootRow[2] > watcherStartedAt ? rootRow[2] : Infinity;
   const created = new Map<number, number>();
   if (rootRow && impostorAt === Infinity) created.set(root, rootRow[2]);
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const [pid, ppid, at] of rows) {
       if (created.has(pid) || pid === root) continue;

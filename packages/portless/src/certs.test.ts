@@ -51,7 +51,8 @@ function getCertSignatureAlgo(certPath: string): string {
 
 /** Count how many times the Basic Constraints extension appears in a PEM cert file. */
 function countBasicConstraints(certPath: string): number {
-  const text = execFileSync("openssl", ["x509", "-in", certPath, "-noout", "-text"], {
+  // OpenSSL 4 rejects duplicate extensions before x509 can print the malformed fixture.
+  const text = execFileSync("openssl", ["asn1parse", "-in", certPath], {
     encoding: "utf-8",
   });
   return (text.match(/Basic Constraints/g) ?? []).length;
@@ -335,7 +336,7 @@ describe("ensureCerts", () => {
     const firstServerCert = fs.readFileSync(first.certPath, "utf-8");
 
     // Simulate a state dir left behind by an affected version. Expiry and
-    // signature algorithm are fine, so only the extension check can catch it.
+    // signature algorithm are fine, but the duplicate extension makes it invalid.
     fs.writeFileSync(first.caPath, DUPLICATE_BASIC_CONSTRAINTS_CA_PEM);
     expect(countBasicConstraints(first.caPath)).toBe(2);
 

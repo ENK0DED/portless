@@ -64,7 +64,13 @@ describe("tool registry", () => {
       expect(inProfile.has(name)).toBe(true);
       if (name !== "tools_profiles") {
         expect(() =>
-          buildArgv(name, sampleArgs(TOOLS.find((t) => t.name === name)!, true))
+          buildArgv(
+            name,
+            sampleArgs(
+              TOOLS.find((t) => t.name === name)!,
+              true
+            )
+          )
         ).not.toThrow();
       }
     }

@@ -1,0 +1,26 @@
+diff --git a/dist/build/templates/app-page-runtime.js b/dist/build/templates/app-page-runtime.js
+index e3dc38b3b9429e027d4c82afd2ae3f0cbe03b036..bbf58e2430d5b41a653a8e068a756a9912b2861d 100644
+--- a/dist/build/templates/app-page-runtime.js
++++ b/dist/build/templates/app-page-runtime.js
+@@ -479,7 +479,7 @@ function createAppPageEntrypoint({ tree, page, pathname, require: __next_app_req
+         };
+         try {
+             const varyHeader = routeModule.getVaryHeader(resolvedPathname, interceptionRoutePatterns);
+-            res.setHeader('Vary', varyHeader);
++            res.appendHeader('Vary', varyHeader);
+             const invokeRouteModule = async (span, context, renderOperation)=>{
+                 const result = renderOperation === 'prerender' ? routeModule.prerender(context) : routeModule.render(new _node.NodeNextRequest(req), new _node.NodeNextResponse(res), context);
+                 return result.finally(()=>{
+diff --git a/dist/esm/build/templates/app-page-runtime.js b/dist/esm/build/templates/app-page-runtime.js
+index dec5b380964cbe01cdbe77342cbcdcbc1c71b5bc..91242e7baf557d50095b1dd79012b33cde34c4ed 100644
+--- a/dist/esm/build/templates/app-page-runtime.js
++++ b/dist/esm/build/templates/app-page-runtime.js
+@@ -506,7 +506,7 @@ export function createAppPageEntrypoint({ tree, page, pathname, require: __next_
+         };
+         try {
+             const varyHeader = routeModule.getVaryHeader(resolvedPathname, interceptionRoutePatterns);
+-            res.setHeader('Vary', varyHeader);
++            res.appendHeader('Vary', varyHeader);
+             const invokeRouteModule = async (span, context, renderOperation)=>{
+                 const result = renderOperation === 'prerender' ? routeModule.prerender(context) : routeModule.render(new NodeNextRequest(req), new NodeNextResponse(res), context);
+                 return result.finally(()=>{

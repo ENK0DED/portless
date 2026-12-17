@@ -1668,8 +1668,7 @@ function listRoutes(
 }
 
 type EnsureProxyResult =
-  | { started: true; state: Awaited<ReturnType<typeof discoverState>> }
-  | { started: false };
+  { started: true; state: Awaited<ReturnType<typeof discoverState>> } | { started: false };
 
 interface ProxyDesiredState {
   explicit: ProxyConfigExplicitness;
