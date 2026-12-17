@@ -69,13 +69,13 @@ function readSelectionCookie(req: http.IncomingMessage): string | undefined {
 }
 
 /** Format a CA SHA-256 fingerprint as colon-separated uppercase byte pairs. */
-function formatFingerprint(ca: Buffer): string {
-  return crypto
-    .createHash("sha256")
-    .update(ca)
-    .digest("hex")
-    .toUpperCase()
-    .replace(/(.{2})(?=.)/g, "$1:");
+function formatFingerprint(ca: Buffer): string | undefined {
+  try {
+    // Match the SHA-256 fingerprint reported by certificate viewers and OpenSSL.
+    return new crypto.X509Certificate(ca).fingerprint256;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Stable signature of the route table, used for the dashboard's live refresh. */

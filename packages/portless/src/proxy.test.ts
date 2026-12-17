@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import { describe, it, expect, afterAll, afterEach, beforeAll, vi } from "vitest";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -3360,6 +3361,21 @@ describe("createProxyServer with TLS (HTTP/2)", () => {
     } finally {
       client.close();
     }
+  });
+
+  it("displays the X.509 fingerprint of the downloadable CA certificate", async () => {
+    const ca = fs.readFileSync(path.join(certDir, "ca.pem"));
+    const server = trackServer(
+      createProxyServer({
+        getRoutes: () => [],
+        proxyPort: TEST_PROXY_PORT,
+        tls: { cert: tlsCert, key: tlsKey, ca },
+      })
+    );
+    await listen(server);
+    const response = await httpsRequest(server, { host: "cert.localhost" });
+    expect(response.status).toBe(200);
+    expect(response.body.replaceAll("<wbr>", "")).toContain(new X509Certificate(ca).fingerprint256);
   });
 
   it("verifies HTTPS loopback aliases without changing the app Host header", async () => {
