@@ -188,3 +188,34 @@ describe("publish", () => {
     }
   );
 });
+
+it.skipIf(process.platform === "win32")(
+  "waits for publisher exit before replacing it and retries a failed publisher",
+  async () => {
+    const { createMdnsReconciler } = await import("./mdns.js");
+    const children: EventEmitter[] = [];
+    spawnMock.mockImplementation(() => {
+      const child = Object.assign(new EventEmitter(), { kill: vi.fn(() => true) });
+      children.push(child);
+      return child;
+    });
+    const health = vi.fn();
+    const manager = createMdnsReconciler(3000, health);
+    await manager.reconcile(["app.local"], "192.168.1.1");
+    const next = manager.reconcile(["app.local"], "192.168.1.2");
+    await Promise.resolve();
+    expect(children).toHaveLength(1);
+    children[0]!.emit("exit", 0);
+    await next;
+    expect(children).toHaveLength(2);
+    children[1]!.emit("exit", 1);
+    expect(health).toHaveBeenLastCalledWith(expect.stringContaining("app.local"));
+    await manager.reconcile(["app.local"], "192.168.1.2");
+    expect(children).toHaveLength(3);
+    await manager.reconcile(["app.local"], "192.168.1.2");
+    expect(health).toHaveBeenLastCalledWith(null);
+    children[2]!.emit("exit", 0);
+    await manager.stop();
+    spawnMock.mockReset();
+  }
+);

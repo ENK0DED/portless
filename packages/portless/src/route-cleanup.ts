@@ -39,7 +39,9 @@ export function cleanupRouteSharing(
   if (route.tailscaleHttpsPort || route.tailscaleServiceName) {
     actions.unregisterTailscale(route);
   }
-  if (route.ngrokPid) {
+  // Older direct ngrok records can coexist with normalized tunnel metadata.
+  // Stop each owned provider process at most once.
+  if (route.ngrokPid && route.ngrokPid !== route.tunnelPid) {
     actions.stopNgrok(route);
   }
   if (options.stopTunnels !== false && route.tunnelPid) {
@@ -48,7 +50,11 @@ export function cleanupRouteSharing(
   if (route.tunnelExternalHostname) {
     actions.removeManagedAlias(route.tunnelExternalHostname, route.pid);
   }
-  if (route.netbirdPid) {
+  if (
+    route.netbirdPid &&
+    route.netbirdPid !== route.tunnelPid &&
+    route.netbirdPid !== route.ngrokPid
+  ) {
     actions.stopNetbird(route);
   }
 }
@@ -79,11 +85,12 @@ export class DeadOwnerSharingStopper {
       if (this.isOwnerAlive(route)) continue;
       const key = routeDeathKey(route);
       if (this.handled.has(key)) continue;
-      this.handled.add(key);
       try {
         this.cleanup(route);
+        this.handled.add(key);
       } catch {
-        // Sharing cleanup is best effort; the sweep still reaps the route.
+        // Leave the recovery record available for the next sweep.
+        continue;
       }
       stopped.push(route);
     }

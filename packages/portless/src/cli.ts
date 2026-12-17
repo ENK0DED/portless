@@ -2,6 +2,16 @@
 
 declare const __VERSION__: string;
 
+import { createIdleExitTracker, holdProxyLease } from "./idle-exit.js";
+import { ProxyState, parseIdleExitSeconds, DEFAULT_IDLE_EXIT_SECONDS } from "./proxy-state.js";
+import { withTrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
+import {
+  normalizeTlds,
+  primaryTld,
+  resolveProxyConfig,
+  type ProxyConfig,
+  type ProxyConfigExplicitness,
+} from "./proxy-mode.js";
 import colors from "./colors.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -18,7 +28,6 @@ import {
 import { createHttpRedirectServer, createProxyServer } from "./proxy.js";
 import type { RouteProtocol, TunnelAlias, TunnelProviderName } from "./types.js";
 import {
-  fixOwnership,
   formatUptime,
   formatUrl,
   isErrnoException,
@@ -37,7 +46,7 @@ import {
 } from "./hosts.js";
 import {
   generateHostsSyncToken,
-  removeHostsSyncToken,
+  readHostsSyncToken,
   writeHostsSyncToken,
 } from "./hosts-sync-auth.js";
 import {
@@ -92,7 +101,6 @@ import {
   canBindWithoutRoot,
   isUnprivilegedEnvEnabled,
   readUnprivilegedMarker,
-  writeUnprivilegedMarker,
   BLOCKED_PORTS,
   DEFAULT_TLD,
   FALLBACK_PROXY_PORT,
@@ -105,6 +113,7 @@ import {
   WAIT_FOR_PROXY_MAX_ATTEMPTS,
   discoverState,
   readPortFromDir,
+  getProtocolPort,
   appPortKey,
   findFreePort,
   resolveAppPortAllocation,
@@ -133,11 +142,8 @@ import {
   killTree,
   listenOnProxyInterface,
   hasLanMarker,
-  readLanMarker,
   readPersistedProxyState,
   reportHostsSync,
-  readTldsFromDir,
-  readTlsMarker,
   readWildcardMarker,
   cmdEscape,
   cmdEscapeCommand,
@@ -153,13 +159,6 @@ import {
   parseTldList,
   syncHostsWithWarning,
   waitForProxy,
-  writeLanModeMarker,
-  writeLanMarker,
-  writeCustomCertMarker,
-  writeInternalPagesDisabledMarker,
-  writeTldsFile,
-  writeTlsMarker,
-  writeWildcardMarker,
 } from "./cli-utils.js";
 import type { AppPortAllocation } from "./cli-utils.js";
 import {
@@ -170,10 +169,8 @@ import {
 import {
   getLocalNetworkIp,
   isMdnsSupported,
-  publish,
+  createMdnsReconciler,
   startLanIpMonitor,
-  unpublish,
-  cleanupAll as cleanupMdns,
 } from "./mdns.js";
 import {
   loadConfig,
@@ -223,12 +220,6 @@ const WHOLE_APP_TUNNEL_NOTICE =
   "  Notice: the tunnel exposes the whole app, including paths outside the route prefix.";
 const HOSTS_DISPLAY = isWindows ? "hosts file" : "/etc/hosts";
 
-/** Debounce delay (ms) for reloading routes after a file change. */
-const DEBOUNCE_MS = 100;
-
-/** Polling interval (ms) when fs.watch is unavailable. */
-const POLL_INTERVAL_MS = 3000;
-
 /**
  * Interval (ms) at which the proxy daemon checks whether the owner of any
  * served route has died, so a killed owner stops being served within about a
@@ -245,176 +236,24 @@ const EXIT_TIMEOUT_MS = 2000;
 /** Timeout (ms) for the sudo spawn when auto-starting the proxy. */
 const SUDO_SPAWN_TIMEOUT_MS = 30_000;
 
-type ProxyConfigExplicitness = {
-  useHttps: boolean;
-  customCert: boolean;
-  lanMode: boolean;
-  lanIp: boolean;
-  tld: boolean;
-  useWildcard: boolean;
-  unprivileged: boolean;
-};
-
-type ProxyConfig = {
-  useHttps: boolean;
-  customCertPath: string | null;
-  customKeyPath: string | null;
-  lanMode: boolean;
-  lanIp: string | null;
-  lanIpExplicit: boolean;
-  tld: string;
-  tlds: string[];
-  tldsExplicit: boolean;
-  useWildcard: boolean;
-  unprivileged: boolean;
-};
-
-function normalizeTlds(tlds: readonly string[]): string[] {
-  return [...new Set(tlds.length > 0 ? tlds : [DEFAULT_TLD])];
-}
-
-function mergeLanTlds(tlds: readonly string[]): string[] {
-  const normalized = normalizeTlds(tlds);
-  return normalized.includes("local") ? normalized : [...normalized, "local"];
-}
-
-function primaryTld(tlds: readonly string[]): string {
-  return tlds[0] ?? DEFAULT_TLD;
-}
-
 function formatTldList(tlds: readonly string[]): string {
   return tlds.map((tld) => `.${tld}`).join(", ");
 }
 
-function defaultProxyConfig(
-  tlds: readonly string[],
-  useHttps: boolean,
-  lanMode: boolean,
-  tldsExplicit: boolean
-): ProxyConfig {
-  const effectiveTlds = lanMode
-    ? tldsExplicit
-      ? mergeLanTlds(tlds)
-      : ["local"]
-    : normalizeTlds(tlds);
-  return {
-    useHttps,
-    customCertPath: null,
-    customKeyPath: null,
-    lanMode,
-    lanIp: null,
-    lanIpExplicit: false,
-    tld: primaryTld(effectiveTlds),
-    tlds: effectiveTlds,
-    tldsExplicit,
-    useWildcard: false,
-    unprivileged: false,
-  };
-}
-
-function resolveProxyConfig(options: {
-  persistedLanMode: boolean;
-  persistedUseWildcard?: boolean;
-  explicit: ProxyConfigExplicitness;
-  defaultTlds: string[];
-  useHttps: boolean;
-  customCertPath: string | null;
-  customKeyPath: string | null;
-  lanMode: boolean;
-  lanIp: string | null;
-  tlds: string[];
-  useWildcard: boolean;
-  unprivileged: boolean;
-}): ProxyConfig {
-  const config = defaultProxyConfig(
-    options.defaultTlds,
-    options.useHttps,
-    options.explicit.lanMode ? options.lanMode : options.persistedLanMode,
-    options.explicit.tld
-  );
-  config.unprivileged = options.unprivileged;
-  if (config.unprivileged && !options.explicit.useHttps) config.useHttps = false;
-  config.useWildcard = options.explicit.useWildcard
-    ? options.useWildcard
-    : !!options.persistedUseWildcard;
-
-  if (options.explicit.useHttps) {
-    config.useHttps = options.useHttps;
-    if (!options.useHttps) {
-      config.customCertPath = null;
-      config.customKeyPath = null;
-    }
-  }
-
-  if (options.explicit.customCert) {
-    config.useHttps = true;
-    config.customCertPath = options.customCertPath;
-    config.customKeyPath = options.customKeyPath;
-  }
-
-  if (options.explicit.lanMode) {
-    config.lanMode = options.lanMode;
-    if (!options.lanMode) {
-      config.lanIp = null;
-      config.lanIpExplicit = false;
-      if (!options.explicit.tld) {
-        config.tlds = normalizeTlds(options.defaultTlds);
-        config.tld = primaryTld(config.tlds);
-        config.tldsExplicit = false;
-      }
-    }
-  }
-
-  if (options.explicit.lanIp && options.lanIp) {
-    config.lanMode = true;
-    config.lanIp = options.lanIp;
-    config.lanIpExplicit = true;
-  }
-
-  if (options.explicit.tld) {
-    config.tlds = normalizeTlds(options.tlds);
-    config.tld = primaryTld(config.tlds);
-    config.tldsExplicit = true;
-  }
-
-  if (!config.lanMode) {
-    config.lanIp = null;
-    config.lanIpExplicit = false;
-  }
-
-  if (config.lanMode) {
-    config.tlds = config.tldsExplicit ? mergeLanTlds(config.tlds) : ["local"];
-    config.tld = primaryTld(config.tlds);
-    if (!config.lanIpExplicit) {
-      config.lanIp = null;
-    }
-  }
-
-  if (!config.useHttps) {
-    config.customCertPath = null;
-    config.customKeyPath = null;
-  }
-
-  return config;
-}
-
 function readCurrentProxyConfig(dir: string): ProxyConfig {
-  const lanIp = readLanMarker(dir);
-  const tlds = readTldsFromDir(dir);
-  const tld = primaryTld(tlds);
-
+  const state = new ProxyState(dir).read();
   return {
-    useHttps: readTlsMarker(dir),
+    useHttps: state.tls,
     customCertPath: null,
     customKeyPath: null,
-    lanMode: hasLanMarker(dir),
-    lanIp,
+    lanMode: state.lanMode,
+    lanIp: state.lanIp,
     lanIpExplicit: false,
-    tld,
-    tlds,
+    tld: primaryTld(state.tlds),
+    tlds: state.tlds,
     tldsExplicit: true,
-    useWildcard: readWildcardMarker(dir),
-    unprivileged: readUnprivilegedMarker(dir),
+    useWildcard: state.useWildcard,
+    unprivileged: state.unprivileged,
   };
 }
 
@@ -828,16 +667,6 @@ function reportHostsSyncHere(
   );
 }
 
-function resetProxyRuntimeMarkers(dir: string): void {
-  removeHostsSyncToken(dir);
-  writeTlsMarker(dir, false);
-  writeCustomCertMarker(dir, false);
-  writeInternalPagesDisabledMarker(dir, false);
-  writeTldsFile(dir, [DEFAULT_TLD]);
-  writeLanMarker(dir, null);
-  writeWildcardMarker(dir, false);
-}
-
 function commandExists(command: string): boolean {
   if (!command) return false;
 
@@ -875,18 +704,20 @@ function startProxyServer(
   proxyPort: number,
   tld: string,
   tlds: string[],
-  tlsOptions?: { cert: Buffer; key: Buffer },
+  tlsOptions?: import("./types.js").ProxyServerOptions["tls"],
   lanIp?: string | null,
   strict?: boolean,
   {
     lanMode = false,
     customCert = false,
     unprivileged = false,
+    idleSeconds = 0,
     routesCleanupIntervalSeconds = DEFAULT_ROUTES_CLEANUP_INTERVAL_SECONDS,
   }: {
     lanMode?: boolean;
     customCert?: boolean;
     unprivileged?: boolean;
+    idleSeconds?: number;
     routesCleanupIntervalSeconds?: number;
   } = {}
 ): void {
@@ -904,26 +735,31 @@ function startProxyServer(
     console.warn(chalk.yellow(formatMdnsUnavailableWarning(reason)));
   }
 
-  // Create empty routes file if it doesn't exist
-  const routesPath = store.getRoutesPath();
-  if (!fs.existsSync(routesPath)) {
-    fs.writeFileSync(routesPath, "[]", { mode: FILE_MODE });
-  }
-  try {
-    fs.chmodSync(routesPath, FILE_MODE);
-  } catch {
-    // May fail if file is owned by another user; non-fatal
-  }
-  fixOwnership(routesPath);
-
+  store.ensureRoutesFile();
   // Cache routes in memory and reload on file change (debounced)
   const tunnelAliasStore = new TunnelAliasStore(store.dir);
   let cachedRoutes = store.loadRoutes();
+  let stoppingForIdle = false;
+  const idle =
+    idleSeconds > 0
+      ? createIdleExitTracker({
+          graceMs: idleSeconds * 1000,
+          hasLiveRoutes: () => {
+            try {
+              return store.loadRoutes(false, true).length > 0;
+            } catch {
+              return true;
+            }
+          },
+          onIdle: () => {
+            stoppingForIdle = true;
+            cleanup();
+          },
+        })
+      : undefined;
+  const pinAliases = () => idle?.setPinned(cachedRoutes.some((route) => route.pid === 0));
   let cachedOrphanedRoutes = store.loadOrphanedRoutes();
   let cachedTunnelAliases = tunnelAliasStore.loadAliases();
-  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let watcher: fs.FSWatcher | null = null;
-  let pollingInterval: ReturnType<typeof setInterval> | null = null;
   let routesCleanupInterval: ReturnType<typeof setInterval> | null = null;
   let ownerCheckInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -937,40 +773,39 @@ function startProxyServer(
     );
   };
 
-  // Answers the authenticated hosts-sync endpoint: a registering CLI asks the
-  // daemon to write the managed block now instead of waiting for the watcher.
-  // Reads the routes file, not the cache, because the request can arrive before
-  // the debounced reload has run.
   const onHostsSyncRequest = (): "acted" | "disabled" => {
-    if (!autoSyncHosts) return "disabled";
-    let hostnames: string[];
+    reloadRoutes();
+    return autoSyncHosts ? "acted" : "disabled";
+  };
+
+  let lastFailure: string | null | undefined;
+  const mdns = createMdnsReconciler(proxyPort, (error) => {
+    if (lastFailure === error) return;
+    lastFailure = error;
+    if (error) console.warn(chalk.yellow(error));
     try {
-      hostnames = store.loadRoutes().map((route) => route.hostname);
+      withTrustedStateDir(store.dir, (dir) => {
+        if (error) dir.writeAtomicFile("mdns.error", error.replace(/[\r\n]+/g, " ").slice(0, 512));
+        else dir.removeFile("mdns.error");
+      });
     } catch {
-      hostnames = cachedRoutes.map((route) => route.hostname);
+      /* A stopped proxy may no longer own the state directory. */
     }
-    syncHostsAndLatch(deduplicateHostnames(hostnames));
-    return "acted";
-  };
-
-  const onMdnsError = (msg: string) => console.warn(chalk.yellow(msg));
-
+  });
   const publishCachedRoutes = () => {
-    if (!activeLanIp) return;
-    for (const hostname of deduplicateHostnames(cachedRoutes.map((route) => route.hostname))) {
-      publish(hostname, proxyPort, activeLanIp, onMdnsError);
-    }
+    if (lanMode)
+      void mdns.reconcile(
+        cachedRoutes.map((route) => route.hostname),
+        activeLanIp
+      );
   };
+  const retryMdns = lanMode ? setInterval(publishCachedRoutes, 5000).unref() : undefined;
 
   const updateLanIp = (nextIp: string | null, previousIp = activeLanIp) => {
     if (nextIp === activeLanIp) return;
 
-    if (activeLanIp) {
-      cleanupMdns();
-    }
-
     activeLanIp = nextIp;
-    writeLanModeMarker(store.dir, lanMode, activeLanIp);
+    new ProxyState(store.dir).setLanIp(activeLanIp);
 
     if (previousIp && nextIp) {
       console.log(chalk.green(`LAN IP changed: ${previousIp} -> ${nextIp}`));
@@ -985,10 +820,8 @@ function startProxyServer(
 
   const reloadRoutes = () => {
     try {
-      const previousHostnames = new Set(
-        deduplicateHostnames(cachedRoutes.map((route) => route.hostname))
-      );
-      cachedRoutes = store.loadRoutes();
+      cachedRoutes = store.loadRoutes(false, true);
+      pinAliases();
       cachedOrphanedRoutes = store.loadOrphanedRoutes();
       const currentHostnames = new Set(
         deduplicateHostnames(cachedRoutes.map((route) => route.hostname))
@@ -996,19 +829,7 @@ function startProxyServer(
       if (autoSyncHosts) {
         syncHostsAndLatch([...currentHostnames]);
       }
-      // Sync mDNS records with current routes
-      if (activeLanIp) {
-        for (const hostname of currentHostnames) {
-          if (!previousHostnames.has(hostname)) {
-            publish(hostname, proxyPort, activeLanIp, onMdnsError);
-          }
-        }
-        for (const hostname of previousHostnames) {
-          if (!currentHostnames.has(hostname)) {
-            unpublish(hostname);
-          }
-        }
-      }
+      publishCachedRoutes();
     } catch {
       // File may be mid-write; keep existing cached routes
     }
@@ -1022,35 +843,10 @@ function startProxyServer(
     }
   };
 
-  try {
-    const routesFilename = path.basename(routesPath);
-    const aliasesFilename = path.basename(tunnelAliasStore.getAliasesPath());
-    // Canonicalize the watched directory: on Windows, watching an 8.3
-    // short-path spelling (e.g. RUNNER~1) makes libuv assert in fs-event.c
-    // when events arrive under the long name, aborting the process.
-    let watchDir = store.dir;
-    try {
-      watchDir = fs.realpathSync.native(store.dir);
-    } catch {
-      // Fall back to the configured spelling if the path cannot be resolved
-    }
-    watcher = fs.watch(watchDir, (_eventType, filename) => {
-      const name = filename?.toString();
-      if (name && name !== routesFilename && name !== aliasesFilename) return;
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        reloadRoutes();
-        reloadTunnelAliases();
-      }, DEBOUNCE_MS);
-    });
-  } catch {
-    // fs.watch may not be supported; fall back to periodic polling
-    console.warn(colors.yellow("fs.watch unavailable; falling back to polling for route changes"));
-    pollingInterval = setInterval(() => {
-      reloadRoutes();
-      reloadTunnelAliases();
-    }, POLL_INTERVAL_MS);
-  }
+  const stopWatching = store.watch(() => {
+    reloadRoutes();
+    reloadTunnelAliases();
+  }, [tunnelAliasStore.getAliasesPath()]);
 
   // A SIGKILLed owner never touches the routes file, so no watcher event fires
   // and the cache would keep serving its route. Probe each cached owner with
@@ -1075,17 +871,13 @@ function startProxyServer(
       try {
         // Never kill here. A dead-owner route whose spawned process group still
         // runs stays on file, marked orphaned, until the next run or prune.
-        const staleRoutes = store.pruneStaleRoutes({ keepOrphaned: true });
-        for (const route of staleRoutes) {
-          // The owner check already stopped this route's sharing; its pids may
-          // have been reused since, so do not signal them a second time.
-          if (deadOwnerSharing.consume(route)) continue;
-          try {
-            cleanupRouteSharing(route, { tunnelAliasStore });
-          } catch {
-            // Sharing cleanup is best effort; the stale route is already gone.
-          }
-        }
+        store.pruneStaleRoutes({
+          keepOrphaned: true,
+          cleanupSharing(route) {
+            if (!deadOwnerSharing.consume(route)) cleanupRouteSharing(route, { tunnelAliasStore });
+            return true;
+          },
+        });
       } catch {
         // Best-effort background route cleanup; non-fatal.
       }
@@ -1128,6 +920,18 @@ function startProxyServer(
     return value;
   };
 
+  if (tlsOptions?.ca && !customCert) {
+    tlsOptions.SNICallback = createSNICallback(
+      store.dir,
+      tlsOptions.cert,
+      tlsOptions.key,
+      tlds,
+      tlsOptions.ca,
+      {
+        isRegistered: (name: string) => cachedRoutes.some((route) => route.hostname === name),
+      }
+    );
+  }
   const createServer = () =>
     createProxyServer({
       getRoutes: () => cachedRoutes,
@@ -1143,6 +947,7 @@ function startProxyServer(
       internalPages: process.env.PORTLESS_DASHBOARD !== "0",
       getCaTrusted,
       onHostsSyncRequest,
+      onLeaseRequest: idle?.lease,
       hostsSyncToken,
     });
   const server = createServer();
@@ -1229,20 +1034,24 @@ function startProxyServer(
   }
 
   listenOnProxyInterface(server, proxyPort, primaryBindTarget, () => {
+    new ProxyState(store.dir).publish({
+      idleExit: idleSeconds,
+      pid: process.pid,
+      port: proxyPort,
+      tls: isTls,
+      customCert: isTls && customCert,
+      unprivileged,
+      useWildcard: strict === false,
+      internalPagesDisabled: process.env.PORTLESS_DASHBOARD === "0",
+      tlds: [...tlds],
+      lanMode,
+      lanIp: activeLanIp,
+    });
+    idle?.start();
+    pinAliases();
     if (!writeHostsSyncToken(store.dir, hostsSyncToken)) {
       console.warn(colors.yellow("Could not publish hosts sync authorization."));
     }
-    // Save PID and port once the server is actually listening
-    fs.writeFileSync(store.pidPath, process.pid.toString(), { mode: FILE_MODE });
-    fs.writeFileSync(store.portFilePath, proxyPort.toString(), { mode: FILE_MODE });
-    writeTlsMarker(store.dir, isTls);
-    writeUnprivilegedMarker(store.dir, unprivileged);
-    writeCustomCertMarker(store.dir, isTls && customCert);
-    writeInternalPagesDisabledMarker(store.dir, process.env.PORTLESS_DASHBOARD === "0");
-    writeTldsFile(store.dir, tlds);
-    writeLanModeMarker(store.dir, lanMode, activeLanIp);
-    writeWildcardMarker(store.dir, strict === false);
-    fixOwnership(store.dir, store.pidPath, store.portFilePath);
     console.log(
       colors.green(
         `${proto} proxy listening on ${formatBindEndpoint(primaryBindTarget.host, proxyPort)}${tldLabel}${modeLabel}`
@@ -1273,33 +1082,25 @@ function startProxyServer(
   const cleanup = () => {
     if (exiting) return;
     exiting = true;
-    if (debounceTimer) clearTimeout(debounceTimer);
-    if (pollingInterval) clearInterval(pollingInterval);
+    idle?.closeAll();
+    stopWatching();
+    clearInterval(retryMdns);
     if (routesCleanupInterval) clearInterval(routesCleanupInterval);
     if (ownerCheckInterval) clearInterval(ownerCheckInterval);
     if (lanMonitor) lanMonitor.stop();
-    if (watcher) {
-      watcher.close();
-    }
-    if (activeLanIp) cleanupMdns();
+    const stoppedMdns = mdns.stop();
     closeAuxiliaryServers();
     // Older versions let a second proxy take over this state directory. Leave
     // the state alone when proxy.pid names that other proxy.
-    if ((readProxyPid(store.pidPath) ?? process.pid) === process.pid) {
-      try {
-        fs.unlinkSync(store.pidPath);
-      } catch {
-        // PID file may already be removed; non-fatal
-      }
-      try {
-        fs.unlinkSync(store.portFilePath);
-      } catch {
-        // Port file may already be removed; non-fatal
-      }
-      resetProxyRuntimeMarkers(store.dir);
-      if (autoSyncHosts) cleanHostsFile();
-    }
-    server.close(() => process.exit(0));
+    const state = new ProxyState(store.dir);
+    const currentPid = state.read().pid;
+    if (
+      (currentPid === null || currentPid === process.pid) &&
+      state.reset({ expectedPid: currentPid, keepSettings: stoppingForIdle }) &&
+      autoSyncHosts
+    )
+      cleanHostsFile();
+    server.close(() => void stoppedMdns.finally(() => process.exit(0)));
     // Force exit after a short timeout in case connections don't drain
     setTimeout(() => process.exit(0), EXIT_TIMEOUT_MS).unref();
   };
@@ -1335,15 +1136,6 @@ function sudoStopOrHint(port: number): void {
   }
 }
 
-function readProxyPid(pidPath: string): number | null {
-  try {
-    const pid = parseInt(fs.readFileSync(pidPath, "utf-8"), 10);
-    return isNaN(pid) ? null : pid;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Port of the live proxy that the state files track, when it is not `port`.
  * That proxy owns the state files, so work on `port` must not touch them.
@@ -1353,7 +1145,7 @@ function readProxyPid(pidPath: string): number | null {
 async function findOtherTrackedProxyPort(store: RouteStore, port: number): Promise<number | null> {
   const trackedPort = readPortFromDir(store.dir);
   if (trackedPort === null || trackedPort === port) return null;
-  const pid = readProxyPid(store.pidPath);
+  const pid = new ProxyState(store.dir).read().pid;
   if (pid === null || !isProcessAlive(pid)) return null;
   const serving =
     (await isProxyRunning(trackedPort)) ||
@@ -1362,10 +1154,12 @@ async function findOtherTrackedProxyPort(store: RouteStore, port: number): Promi
 }
 
 async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): Promise<void> {
-  const pidPath = store.pidPath;
+  const state = new ProxyState(store.dir);
+  const tracked = state.read();
+  const pid = tracked.pid;
   const otherTrackedPort = await findOtherTrackedProxyPort(store, proxyPort);
 
-  if (!fs.existsSync(pidPath) || otherTrackedPort !== null) {
+  if (pid === null || otherTrackedPort !== null) {
     // The PID file is missing or belongs to another proxy; check whether
     // something is still listening on the requested port.
     // Use plain HTTP: the TLS proxy accepts it via byte-peeking, and this
@@ -1383,12 +1177,7 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
         try {
           process.kill(pid, "SIGTERM");
           if (otherTrackedPort === null) {
-            try {
-              fs.unlinkSync(store.portFilePath);
-            } catch {
-              // Port file may already be absent; non-fatal
-            }
-            resetProxyRuntimeMarkers(store.dir);
+            state.reset({ expectedPid: tracked.pid });
           }
           console.log(colors.green(`Killed process ${pid}. Proxy stopped.`));
         } catch (err: unknown) {
@@ -1417,20 +1206,24 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
         );
       }
     } else {
+      if (otherTrackedPort === null && tracked.idlePort === proxyPort)
+        state.reset({ expectedPid: null });
       console.log(colors.yellow("Proxy is not running."));
     }
     return;
   }
 
   try {
-    const pid = parseInt(fs.readFileSync(pidPath, "utf-8"), 10);
-    if (isNaN(pid)) {
-      console.error(colors.red("Corrupted PID file. Removing it."));
-      fs.unlinkSync(pidPath);
-      resetProxyRuntimeMarkers(store.dir);
+    if (
+      tracked.startTime &&
+      getProcessStartTime(pid) !== tracked.startTime &&
+      isProcessAlive(pid)
+    ) {
+      console.error(
+        colors.red("Proxy PID no longer identifies the recorded process. Refusing to stop it.")
+      );
       return;
     }
-
     // Check if the process is still alive before trying to kill it
     try {
       process.kill(pid, 0);
@@ -1440,13 +1233,7 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
         return;
       }
       console.log(colors.yellow("Proxy process is no longer running. Cleaning up stale files."));
-      fs.unlinkSync(pidPath);
-      try {
-        fs.unlinkSync(store.portFilePath);
-      } catch {
-        // Port file may already be absent; non-fatal
-      }
-      resetProxyRuntimeMarkers(store.dir);
+      state.reset({ expectedPid: pid });
       return;
     }
 
@@ -1460,19 +1247,12 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
         )
       );
       console.log(colors.yellow("Removing stale PID file."));
-      fs.unlinkSync(pidPath);
-      resetProxyRuntimeMarkers(store.dir);
+      state.reset({ expectedPid: pid });
       return;
     }
 
     process.kill(pid, "SIGTERM");
-    fs.unlinkSync(pidPath);
-    try {
-      fs.unlinkSync(store.portFilePath);
-    } catch {
-      // Port file may already be removed; non-fatal
-    }
-    resetProxyRuntimeMarkers(store.dir);
+    state.reset({ expectedPid: pid });
     console.log(colors.green("Proxy stopped."));
   } catch (err: unknown) {
     if (isErrnoException(err) && err.code === "EPERM") {
@@ -1675,6 +1455,7 @@ function resolveProxyDesiredState(lanMode: boolean): ProxyDesiredState {
   };
   const desiredConfig = resolveProxyConfig({
     persistedLanMode: lanMode,
+    persistedTls: new ProxyState(resolveStateDir()).read().tls,
     explicit,
     defaultTlds: envTlds,
     useHttps: !isHttpsEnvDisabled(),
@@ -1720,7 +1501,7 @@ async function ensureProxyRunning(
   let startPort: number | undefined;
 
   if (persisted) {
-    if (!explicit.useHttps && persisted.tls !== desiredConfig.useHttps) {
+    if (!explicit.useHttps && !explicit.unprivileged && persisted.tls !== desiredConfig.useHttps) {
       startConfig.useHttps = persisted.tls;
     }
     if (!explicit.tld) {
@@ -1735,7 +1516,11 @@ async function ensureProxyRunning(
       startConfig.useWildcard = persisted.useWildcard;
     }
     const envPort = getDefaultPort(startConfig.useHttps);
-    if (persisted.port !== envPort) {
+    if (
+      persisted.port !== envPort &&
+      !process.env.PORTLESS_PORT &&
+      !(explicit.useHttps && persisted.port === getProtocolPort(persisted.tls))
+    ) {
       startPort = persisted.port;
     }
   }
@@ -1815,6 +1600,13 @@ async function ensureProxyRunning(
   }
 
   return { started: true, state: discovered };
+}
+
+async function leaseRunningProxy(dir: string, port: number, tls: boolean): Promise<void> {
+  if (new ProxyState(dir).read().idleExit === 0) return;
+  const result = await holdProxyLease(port, tls, readHostsSyncToken(dir));
+  if (result !== "held")
+    throw new Error(`Cannot hold the idle proxy open (${result}). Check portless proxy status.`);
 }
 
 async function runApp(
@@ -2004,6 +1796,7 @@ async function runApp(
     console.log(chalk.gray("-- Proxy is running"));
   }
 
+  await leaseRunningProxy(stateDir, proxyPort, tls);
   // Compute hostname after auto-start so tld reflects the running proxy
   // (e.g. --lan changes tld from "localhost" to "local")
   const hostnames = buildHostnames(name, tlds);
@@ -2144,7 +1937,7 @@ async function runApp(
           netbirdUrl: null,
           netbirdPid: null,
         },
-        { pathPrefix: routePathPrefix }
+        { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
       );
     } catch {
       // Best-effort cleanup; non-fatal
@@ -2174,7 +1967,7 @@ async function runApp(
           ngrokUrl: null,
           ngrokPid: null,
         },
-        { pathPrefix: routePathPrefix }
+        { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
       );
     } catch {
       // Best-effort cleanup; non-fatal
@@ -2206,7 +1999,7 @@ async function runApp(
           tunnelExternalHostname: null,
           tunnelPid: null,
         },
-        { pathPrefix: routePathPrefix }
+        { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
       );
     } catch {
       // Best-effort cleanup; non-fatal
@@ -2249,7 +2042,7 @@ async function runApp(
           tailscaleServiceUrl,
           tailscaleServicePending,
         },
-        { pathPrefix: routePathPrefix }
+        { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
       );
     } catch {
       // Non-fatal: route display metadata only
@@ -2303,7 +2096,7 @@ async function runApp(
           tailscaleFunnel: wantsFunnel || undefined,
           tailscaleHttp: wantsTailscaleHttp || undefined,
         },
-        { pathPrefix: routePathPrefix }
+        { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
       );
     } catch {
       // Non-fatal: route display metadata only
@@ -2342,7 +2135,7 @@ async function runApp(
             netbirdUrl,
             netbirdPid: netbirdProcess.pid,
           },
-          { pathPrefix: routePathPrefix }
+          { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
         );
       } catch {
         // Non-fatal: route display metadata only
@@ -2370,11 +2163,23 @@ async function runApp(
           tailscaleHttp: wantsTailscaleHttp || undefined,
           tailscaleServiceName,
         });
-      } catch {
-        // Best-effort cleanup; non-fatal
+      } catch (error) {
+        console.warn(
+          colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
+        );
+        for (const name of hostnames)
+          store.retireRoute(name, process.pid, {
+            pathPrefix: routePathPrefix,
+            label: multiplexLabelFromEnv(),
+          });
+        process.exitCode = 1;
+        return;
       }
       try {
-        removeRoutes(store, hostnames, process.pid, { pathPrefix: routePathPrefix });
+        removeRoutes(store, hostnames, process.pid, {
+          pathPrefix: routePathPrefix,
+          label: multiplexLabelFromEnv(),
+        });
       } catch {
         // Best-effort cleanup; non-fatal
       }
@@ -2400,7 +2205,7 @@ async function runApp(
             ngrokUrl,
             ngrokPid: ngrokProcess.pid,
           },
-          { pathPrefix: routePathPrefix }
+          { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
         );
       } catch {
         // Non-fatal: route display metadata only
@@ -2429,11 +2234,23 @@ async function runApp(
           tailscaleHttp: wantsTailscaleHttp || undefined,
           tailscaleServiceName,
         });
-      } catch {
-        // Best-effort cleanup; non-fatal
+      } catch (error) {
+        console.warn(
+          colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
+        );
+        for (const name of hostnames)
+          store.retireRoute(name, process.pid, {
+            pathPrefix: routePathPrefix,
+            label: multiplexLabelFromEnv(),
+          });
+        process.exitCode = 1;
+        return;
       }
       try {
-        removeRoutes(store, hostnames, process.pid, { pathPrefix: routePathPrefix });
+        removeRoutes(store, hostnames, process.pid, {
+          pathPrefix: routePathPrefix,
+          label: multiplexLabelFromEnv(),
+        });
       } catch {
         // Best-effort cleanup; non-fatal
       }
@@ -2465,7 +2282,7 @@ async function runApp(
             tunnelExternalHostname: managedTunnel.hostname,
             tunnelPid: managedTunnel.pid,
           },
-          { pathPrefix: routePathPrefix }
+          { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
         );
       } catch {
         // Non-fatal: route display metadata only
@@ -2492,11 +2309,23 @@ async function runApp(
           tailscaleHttp: wantsTailscaleHttp || undefined,
           tailscaleServiceName,
         });
-      } catch {
-        // Best-effort cleanup; non-fatal
+      } catch (error) {
+        console.warn(
+          colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
+        );
+        for (const name of hostnames)
+          store.retireRoute(name, process.pid, {
+            pathPrefix: routePathPrefix,
+            label: multiplexLabelFromEnv(),
+          });
+        process.exitCode = 1;
+        return;
       }
       try {
-        removeRoutes(store, hostnames, process.pid, { pathPrefix: routePathPrefix });
+        removeRoutes(store, hostnames, process.pid, {
+          pathPrefix: routePathPrefix,
+          label: multiplexLabelFromEnv(),
+        });
       } catch {
         // Best-effort cleanup; non-fatal
       }
@@ -2660,11 +2489,23 @@ async function runApp(
           tailscaleHttp: wantsTailscaleHttp || undefined,
           tailscaleServiceName,
         });
-      } catch {
-        // Best-effort cleanup; non-fatal
+      } catch (error) {
+        console.warn(
+          colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
+        );
+        for (const name of hostnames)
+          store.retireRoute(name, process.pid, {
+            pathPrefix: routePathPrefix,
+            label: multiplexLabelFromEnv(),
+          });
+        process.exitCode = 1;
+        return;
       }
       try {
-        removeRoutes(store, hostnames, process.pid, { pathPrefix: routePathPrefix });
+        removeRoutes(store, hostnames, process.pid, {
+          pathPrefix: routePathPrefix,
+          label: multiplexLabelFromEnv(),
+        });
       } catch {
         // Lock acquisition may fail during cleanup; non-fatal
       }
@@ -3395,6 +3236,11 @@ const GLOBAL_COMPLETION_FLAGS: CompletionFlag[] = [
   { name: "--foreground", description: "Run proxy in foreground" },
   { name: "--suffix", description: "Add a custom suffix (repeatable)", value: "suffix" },
   { name: "--tld", description: "Compatibility alias for suffix", value: "suffix" },
+  {
+    name: "--idle-exit",
+    description: "Stop after the last app exits (0 disables)",
+    value: "seconds",
+  },
   { name: "--wildcard", description: "Enable wildcard routing" },
   {
     name: "--routes-cleanup-interval",
@@ -3496,6 +3342,7 @@ const PROXY_START_COMPLETION_FLAGS = GLOBAL_COMPLETION_FLAGS.filter((flag) =>
     "--suffix",
     "--tld",
     "--wildcard",
+    "--idle-exit",
     "--routes-cleanup-interval",
     "--state-dir",
   ].includes(flag.name)
@@ -4111,6 +3958,7 @@ ${colors.bold("Options:")}
   --wildcard                    Allow unregistered subdomains to fall back to parent route
                                 Local proxy mode only; mDNS LAN mode cannot resolve wildcards
                                 Proxy-level only; restart proxy to change this mode
+  --idle-exit [seconds]         Stop after the last app exits (5s if omitted, 0 disables)
   --routes-cleanup-interval <s> Sweep dead routes every <s> seconds (default 300, 0 disables)
   --state-dir <path>            Use a custom state directory with service install
   --app-port <number>           Use a fixed app port; browser-blocked ports are rejected
@@ -4168,6 +4016,7 @@ ${colors.bold("Environment variables:")}
   PORTLESS_TLD=<tld>            Compatibility alias for PORTLESS_SUFFIX
   PORTLESS_WILDCARD=1           Allow unregistered subdomains to fall back to parent route
                                 Local proxy mode only; mDNS LAN mode cannot resolve wildcards
+  PORTLESS_IDLE_EXIT             Idle exit delay in seconds (0 disables)
   PORTLESS_ROUTES_CLEANUP_INTERVAL=<s>
                                 Sweep dead routes every <s> seconds (default 300, 0 disables)
   PORTLESS_SYNC_HOSTS=0         Disable auto-sync of ${HOSTS_DISPLAY} (on by default)
@@ -4274,11 +4123,11 @@ function printVersion(): void {
 }
 
 async function handleTrust(): Promise<void> {
-  const { dir, port, tls } = await discoverState();
+  const { dir, port, tls, tlds } = await discoverState();
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  const { caGenerated } = ensureCerts(dir);
+  const { caGenerated } = ensureCerts(dir, hasConfiguredTldEnv() ? getDefaultTlds() : tlds);
   if (caGenerated) {
     console.log(colors.gray("Generated local CA certificate."));
     // A running proxy keeps the previous CA and the TLS contexts it already
@@ -4547,7 +4396,20 @@ ${colors.bold("Options:")}
     onWarning: (msg) => console.warn(colors.yellow(msg)),
   });
 
-  const stale = store.pruneStaleRoutes();
+  let failedShares = 0;
+  const stale = store.pruneStaleRoutes({
+    cleanupSharing(route) {
+      try {
+        cleanupRouteSharing(route, { tunnelAliasStore });
+        return true;
+      } catch (error) {
+        failedShares++;
+        console.warn(colors.yellow(`Retaining ${route.hostname} for retry: ${String(error)}`));
+        return false;
+      }
+    },
+  });
+  if (failedShares) process.exitCode = 1;
   const staleAliases = tunnelAliasStore.pruneManagedAliases();
   const bgPruned = await pruneBgEntriesForState(dir);
   if (stale.length === 0 && staleAliases.length === 0 && bgPruned.removed === 0) {
@@ -4559,34 +4421,8 @@ ${colors.bold("Options:")}
     console.log(colors.gray(`  removed ${bgPruned.removed} dead background app ${bgWord}`));
   }
 
-  for (const route of stale) {
-    const routeLabel = formatRouteLabel(route);
-    if (route.tailscaleHttpsPort || route.tailscaleServiceName) {
-      try {
-        unregisterTailscale(route);
-        const label = route.tailscaleServiceName
-          ? `service ${route.tailscaleServiceName}`
-          : `serve on port ${route.tailscaleHttpsPort}`;
-        console.log(colors.gray(`  ${routeLabel} - removed tailscale ${label}`));
-      } catch {
-        // Tailscale CLI may not be installed; non-fatal during prune
-      }
-    }
-    if (route.ngrokPid) {
-      stopNgrok(route);
-      console.log(colors.gray(`  ${routeLabel} - stopped ngrok tunnel`));
-    }
-    if (route.tunnelPid) {
-      stopTunnelPid(route.tunnelPid);
-      console.log(colors.gray(`  ${routeLabel} - stopped managed tunnel`));
-    }
-    if (route.netbirdPid) {
-      stopNetbird(route);
-      console.log(colors.gray(`  ${routeLabel} - stopped NetBird expose`));
-    }
-  }
   for (const alias of staleAliases) {
-    if (alias.tunnelPid) {
+    if (alias.tunnelPid && !stale.some((route) => route.tunnelPid === alias.tunnelPid)) {
       stopTunnelPid(alias.tunnelPid);
       console.log(colors.gray(`  ${alias.externalHostname} - stopped managed tunnel alias`));
     }
@@ -4729,7 +4565,7 @@ ${colors.bold("JSON fields:")}
   url                    Full URL served by the proxy
   target_port            Local port the app listens on
   path_prefix            Route path prefix
-  upstream_protocol      "http1" or "h2c"
+  upstream_protocol      "http1", "https" or "h2c"
   pid                    Owning process PID (0 for alias)
   kind                   "app", "alias", or "orphan"
   orphaned               true on orphan entries: the owner exited but its dev server
@@ -5017,6 +4853,7 @@ ${colors.bold("portless alias")} - Register a static route for services not mana
 
 ${colors.bold("Usage:")}
   ${colors.cyan("portless alias <name> <port>")}        Register a route
+  ${colors.cyan("portless alias <name> <port> --https")} Verify a localhost HTTPS backend
   ${colors.cyan("portless alias <name> <port> --h2c")}  Register an h2c route
   ${colors.cyan("portless alias <name> <port> --path /api")}
                          Register a route at a path prefix
@@ -5059,20 +4896,15 @@ ${colors.bold("Examples:")}
       }
     }
     const normalizedPathPrefix = normalizePathPrefix(pathPrefix);
-    const routes = store.loadRoutes();
-    const existing = routes.find(
-      (r) =>
-        r.hostname === hostname &&
-        normalizePathPrefix(r.pathPrefix) === normalizedPathPrefix &&
-        r.pid === 0
-    );
-    if (!existing) {
+    const removed = store.removeStaticAliases(aliasName, hostnames, normalizedPathPrefix);
+    if (!removed.length) {
       const label = normalizedPathPrefix === "/" ? hostname : `${hostname}${normalizedPathPrefix}`;
       console.error(colors.red(`Error: No alias found for "${label}".`));
       process.exit(1);
     }
-    removeRoutes(store, hostnames, undefined, { pathPrefix: normalizedPathPrefix });
-    const label = normalizedPathPrefix === "/" ? hostname : `${hostname}${normalizedPathPrefix}`;
+    const removedName = removed[0]!;
+    const label =
+      normalizedPathPrefix === "/" ? removedName : `${removedName}${normalizedPathPrefix}`;
     console.log(colors.green(`Removed alias: ${label}`));
     return;
   }
@@ -5105,7 +4937,11 @@ ${colors.bold("Examples:")}
     if (arg === "--force") {
       force = true;
     } else if (arg === "--h2c") {
+      if (protocol === "https") throw new Error("--h2c and --https cannot be combined.");
       protocol = "h2c";
+    } else if (arg === "--https") {
+      if (protocol === "h2c") throw new Error("--h2c and --https cannot be combined.");
+      protocol = "https";
     } else if (arg === "--path") {
       i++;
       pathPrefix = parsePathPrefix(args[i], "--path");
@@ -5121,14 +4957,14 @@ ${colors.bold("Examples:")}
     protocol,
     pathPrefix: normalizedPathPrefix,
   });
-  const suffix = protocol === "h2c" ? " (h2c)" : "";
+  await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
+  const suffix = protocol && protocol !== "http1" ? ` (${protocol})` : "";
   const label = normalizedPathPrefix === "/" ? hostname : `${hostname}${normalizedPathPrefix}`;
   console.log(
     colors.green(
       `Alias registered: ${label} (${hostnames.length} suffix${hostnames.length === 1 ? "" : "es"}) -> 127.0.0.1:${port}${suffix}`
     )
   );
-  await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
 }
 
 async function handleHosts(args: string[]): Promise<void> {
@@ -5297,6 +5133,7 @@ ${colors.bold("JSON fields:")}
   unprivileged   true when started with --unprivileged
   stateDir       State directory (holds ca.pem when HTTPS is on)
   wildcard       true when unregistered subdomains fall back to the parent (fork field)
+  idleExit       Idle exit seconds or null when off
   lanIp          LAN IP recorded for LAN mode, or null (fork field)
 
 Every field is always present. While the proxy is not running, everything
@@ -5333,6 +5170,7 @@ ${colors.bold("Options:")}
     console.log(`  LAN mode: ${status.lan ? "yes" : "no"}`);
     if (status.lanIp !== null) console.log(`  LAN IP: ${status.lanIp}`);
     console.log(`  Unprivileged: ${status.unprivileged ? "yes" : "no"}`);
+    console.log(`  Idle exit: ${status.idleExit ? status.idleExit + "s" : "off"}`);
     console.log(`  Wildcard: ${status.wildcard ? "yes" : "no"}`);
   }
   console.log(`  State directory: ${status.stateDir}`);
@@ -5425,6 +5263,7 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start --tld test")}     Compatibility alias for --suffix
   ${colors.cyan("portless proxy start --unprivileged")} Bind without sudo; HTTP by default, hosts sync off
   ${colors.cyan("portless proxy start --wildcard")}     Allow unregistered subdomains to fall back to parent (local only)
+  ${colors.cyan("portless proxy start --idle-exit 60")} Stop 60s after the last app, 0 disables
   ${colors.cyan("portless proxy start --routes-cleanup-interval 60")}  Sweep dead routes every 60s (default 300, 0 disables)
   ${colors.cyan("portless proxy status")}               Show whether the proxy is running and its settings
   ${colors.cyan("portless proxy status --json")}        The same as one line of JSON, for scripts
@@ -5575,9 +5414,27 @@ ${colors.bold("LAN mode (--lan):")}
       stateDir = currentState.dir;
     }
   }
+  const idleIndex = args.indexOf("--idle-exit");
+  if (idleIndex >= 0 && args[idleIndex + 1]?.match(/^-\d/))
+    throw new Error("Invalid idle exit delay.");
+  const idleRaw =
+    idleIndex < 0
+      ? process.env.PORTLESS_IDLE_EXIT
+      : args[idleIndex + 1] && !args[idleIndex + 1].startsWith("-")
+        ? args[idleIndex + 1]
+        : String(DEFAULT_IDLE_EXIT_SECONDS);
+  const idleSeconds =
+    idleRaw === undefined
+      ? new ProxyState(stateDir).read().idleExit
+      : idleRaw === "0"
+        ? 0
+        : parseIdleExitSeconds(idleRaw);
+  if (idleSeconds === null)
+    throw new Error("Invalid idle exit delay. Use whole seconds, or 0 to disable.");
   const desiredConfig = resolveProxyConfig({
     persistedLanMode,
     persistedUseWildcard: readWildcardMarker(stateDir),
+    persistedTls: new ProxyState(stateDir).read().tls,
     explicit,
     defaultTlds: getDefaultTlds(),
     useHttps: wantHttps || !!(customCertPath && customKeyPath),
@@ -5781,6 +5638,8 @@ ${colors.bold("LAN mode (--lan):")}
         skipTrust,
         routesCleanupIntervalSeconds,
       }).args,
+      "--idle-exit",
+      String(idleSeconds),
     ];
     const fallbackCommand = formatProxyStartCommand(FALLBACK_PROXY_PORT, resolvedConfig);
     const currentCommand = formatProxyStartCommand(proxyPort, resolvedConfig);
@@ -5874,7 +5733,7 @@ ${colors.bold("LAN mode (--lan):")}
       }
     } else {
       console.log(colors.gray("Ensuring TLS certificates..."));
-      const certs = ensureCerts(stateDir);
+      const certs = ensureCerts(stateDir, tlds);
       if (certs.caGenerated) {
         console.log(colors.green("Generated local CA certificate."));
       }
@@ -5910,7 +5769,6 @@ ${colors.bold("LAN mode (--lan):")}
         cert,
         key,
         ca,
-        SNICallback: createSNICallback(stateDir, cert, key, tlds, ca),
       };
     }
   }
@@ -5930,6 +5788,7 @@ ${colors.bold("LAN mode (--lan):")}
         lanMode,
         unprivileged,
         customCert: !!(customCertPath && customKeyPath),
+        idleSeconds,
         routesCleanupIntervalSeconds,
       }
     );
@@ -5939,15 +5798,10 @@ ${colors.bold("LAN mode (--lan):")}
   // Daemon mode (default): fork and detach, logging to file
   store.ensureDir();
   const logPath = path.join(stateDir, "proxy.log");
-  const logFd = fs.openSync(logPath, "a");
+  const logFd = withEnsuredStateDir(stateDir, (handle) =>
+    handle.openAppendFile("proxy.log", FILE_MODE)
+  );
   try {
-    try {
-      fs.chmodSync(logPath, FILE_MODE);
-    } catch {
-      // May fail if file is owned by another user; non-fatal
-    }
-    fixOwnership(logPath);
-
     const daemonArgs = [
       getEntryScript(),
       "proxy",
@@ -5970,6 +5824,8 @@ ${colors.bold("LAN mode (--lan):")}
         skipTrust: true,
         routesCleanupIntervalSeconds,
       }).args,
+      "--idle-exit",
+      String(idleSeconds),
     ];
 
     const child = spawn(process.execPath, daemonArgs, {
@@ -6628,6 +6484,7 @@ async function handleDefaultMulti(
     }
   }
 
+  if (proxiedApps.length) await leaseRunningProxy(dir, port, tls);
   const useTurbo = loaded?.config.turbo !== false && hasTurboConfig(wsRoot);
 
   if (useTurbo) {

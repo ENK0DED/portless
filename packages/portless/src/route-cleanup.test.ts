@@ -131,7 +131,8 @@ describe("DeadOwnerSharingStopper", () => {
     const stopper = new DeadOwnerSharingStopper(cleanup, isOwnerAlive);
     const a = route({ hostname: "a.localhost", pid: 1 });
     const b = route({ hostname: "b.localhost", pid: 3 });
-    expect(stopper.stopForDeadOwners([a, b])).toEqual([a, b]);
+    expect(stopper.stopForDeadOwners([a, b])).toEqual([b]);
+    expect(stopper.consume(a)).toBe(false);
     expect(cleanup).toHaveBeenCalledTimes(2);
   });
 

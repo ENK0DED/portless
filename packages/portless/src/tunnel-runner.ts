@@ -101,18 +101,18 @@ function formatSpawnError(provider: TunnelProvider, error: Error): Error {
   return new Error(`Failed to start ${provider.binary}: ${error.message}`);
 }
 
-function formatOutputError(output: string): Error {
-  const details = normalizeSpace(output);
-  const lower = details.toLowerCase();
-  if (
-    lower.includes("authtoken") ||
-    lower.includes("authentication") ||
-    lower.includes("not logged in")
-  ) {
+export function formatOutputError(output: string): Error {
+  const code = output.match(/\bERR_NGROK_\d+\b/i)?.[0].toUpperCase();
+  if (code === "ERR_NGROK_4018")
     return new Error(
-      "ngrok could not start because authentication is not configured. Run `ngrok config add-authtoken <token>`, then run portless again."
+      "ngrok requires a verified account and authtoken. Run `ngrok config add-authtoken <token>`, then run portless again."
+    );
+  if (/authtoken|authentication|credential|token|password/i.test(output)) {
+    return new Error(
+      `ngrok rejected authentication${code ? " (" + code + ")" : ""}. Check your ngrok account and credentials.`
     );
   }
+  const details = normalizeSpace(output).slice(0, 500);
   return new Error(
     `Failed to start ngrok tunnel: ${details || "ngrok exited before printing a public URL"}`
   );

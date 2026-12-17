@@ -489,7 +489,7 @@ function unregister(
   const result = runner([mode, "--yes", `--${flag}=${httpsPort}`, "off"]);
   if (result.error) {
     const errno = result.error as NodeJS.ErrnoException;
-    if (errno.code === "ENOENT") return;
+    if (errno.code === "ENOENT" && !options?.ignoreMissing) return;
     throw new Error(`Failed to remove tailscale ${mode}: ${result.error.message}`);
   }
   if (result.status !== 0) {
@@ -616,7 +616,7 @@ export function unregisterService(
   const result = runner(["serve", "clear", `svc:${normalizedName}`]);
   if (result.error) {
     const errno = result.error as NodeJS.ErrnoException;
-    if (errno.code === "ENOENT") return;
+    if (errno.code === "ENOENT" && !options?.ignoreMissing) return;
     throw new Error(`Failed to remove tailscale service: ${result.error.message}`);
   }
   if (result.status !== 0) {

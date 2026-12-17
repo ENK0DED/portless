@@ -3197,6 +3197,7 @@ describe("CLI", () => {
           stateDir: tmpDir,
           wildcard: null,
           lanIp: null,
+          idleExit: null,
         });
       });
 
@@ -3235,6 +3236,7 @@ describe("CLI", () => {
             stateDir: tmpDir,
             wildcard: true,
             lanIp: null,
+            idleExit: null,
           });
 
           const text = run(["proxy", "status"], { env }).stdout;
@@ -4511,6 +4513,7 @@ describe("CLI", () => {
         stateDir: tmpDir,
         wildcard: false,
         lanIp: null,
+        idleExit: null,
       });
 
       expect(run(["proxy", "stop"], { env: proxyEnv() }).status).toBe(0);
