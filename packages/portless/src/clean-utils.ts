@@ -7,6 +7,7 @@ import { LEGACY_SYSTEM_STATE_DIR, USER_STATE_DIR } from "./cli-utils.js";
 /** Filenames portless creates under a state directory (allowlisted for clean). */
 const PORTLESS_STATE_FILES = [
   "routes.json",
+  "compose-ports.json",
   STATE_FILE,
   "mdns.error",
   "tunnel-aliases.json",
@@ -35,7 +36,13 @@ const PORTLESS_STATE_FILES = [
   "cloudflared.yml",
 ];
 
-const STATE_LOCKS = ["routes.lock", "proxy.state.lock", "tunnel-aliases.lock", "ca.lock"];
+const STATE_LOCKS = [
+  "compose-ports.lock",
+  "routes.lock",
+  "proxy.state.lock",
+  "tunnel-aliases.lock",
+  "ca.lock",
+];
 const CA_IDENTITY_FILES = new Set(["ca-key.pem", "ca.pem", "ca.trust-refresh-pending"]);
 const BUNDLE_FILE = /^ca-bundle-[a-f0-9]{64}\.pem$/;
 const TURBO_FILE = /^turbo-env-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.cjs$/;

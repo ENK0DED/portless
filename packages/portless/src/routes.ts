@@ -25,6 +25,8 @@ export function isRetryableLockError(err: unknown): boolean {
 }
 
 export interface RouteMapping extends RouteInfo {
+  /** Exact Docker project name. DNS labels alone cannot prove ownership. */
+  composeProject?: string;
   pid: number;
   /** Preserve a failed cleanup without making the route live again on PID reuse. */
   retired?: boolean;
@@ -107,6 +109,7 @@ type RouteMetadataPatch = {
 };
 
 interface AddRouteOptions {
+  composeProject?: string;
   protocol?: RouteProtocol;
   pathPrefix?: string;
   /**
@@ -618,7 +621,12 @@ export class RouteStore {
           retained.push(route);
           continue;
         }
-        if (route.pid === pid) continue;
+        // Detached Compose routes all use PID 0, as do ordinary aliases.
+        if (
+          route.composeProject === options.composeProject &&
+          (route.pid === pid || (route.pid === 0 && options.composeProject !== undefined))
+        )
+          continue;
         if (!force) {
           throw new RouteConflictError(route.hostname, route.pid, pathPrefix, {
             conflict:
@@ -637,7 +645,9 @@ export class RouteStore {
       if (automatic && retained.some((route) => route.port === port)) return null;
 
       for (const hostname of new Set(hostnames)) {
-        retained.push(this.buildEntry(hostname, port, pid, pathPrefix, options.protocol, label));
+        const entry = this.buildEntry(hostname, port, pid, pathPrefix, options.protocol, label);
+        if (options.composeProject !== undefined) entry.composeProject = options.composeProject;
+        retained.push(entry);
       }
       this.saveRoutes(
         handle,
@@ -659,6 +669,17 @@ export class RouteStore {
         }
       }
       return killedPids;
+    });
+  }
+
+  /** A partial compose down can leave unselected services running. */
+  removeInactiveComposeRoutes(project: string, live: ReadonlySet<number>): void {
+    this.withLock((handle) => {
+      const { routes, orphans } = this.loadRoutesForWrite(false, true, handle);
+      const kept = routes.filter(
+        (route) => route.pid !== 0 || route.composeProject !== project || live.has(route.port)
+      );
+      if (kept.length !== routes.length) this.saveRoutes(handle, kept, orphans);
     });
   }
 
