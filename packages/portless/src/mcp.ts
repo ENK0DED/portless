@@ -420,7 +420,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "bg_start",
     "Start background app",
-    "Start a long-lived dev server in the background through portless, in the working directory. Without command, the project dev script runs. Public sharing flags are not typed into this tool. Waits up to 30 seconds for the route to become ready.",
+    "Start a long-lived dev server in the background through portless, in the working directory. Without command, the project dev script runs. Automatic port selection retries if another launch claims the port during startup. Public sharing flags are not typed into this tool. Waits up to 30 seconds for the route to become ready.",
     {
       command: {
         type: "array",
@@ -1177,6 +1177,7 @@ export function printMcpHelp(): void {
       "  PORTLESS_TLD        Compatibility alias for PORTLESS_SUFFIX.",
       "  PORTLESS_APP_PORT_STRATEGY, PORTLESS_APP_PORT_RANGE",
       "                      How apps get a port (random, stable, sequential; min-max).",
+      "                      Concurrent launches retry automatic port conflicts.",
       "                      Read from this server's environment by the CLI each tool runs,",
       "                      and saved by bg_start so bg_restart replays them. The",
       "                      appPortStrategy and appPortRange config keys need no tool support.",

@@ -683,36 +683,28 @@ type RouteRegistrationOptions = {
   label?: string;
 };
 
-function addRoutes(
+function registerAppRoutes(
   store: RouteStore,
   hostnames: readonly string[],
-  port: number,
-  pid: number,
+  name: string,
+  fixedPort: number | undefined,
+  allocation: AppPortAllocation,
   force: boolean,
-  options: RouteRegistrationOptions = {}
-): number[] {
-  const registered: string[] = [];
-  const killedPids: number[] = [];
-  try {
-    for (const hostname of hostnames) {
-      const killedPid = store.addRoute(hostname, port, pid, force, options);
-      registered.push(hostname);
-      if (killedPid !== undefined) killedPids.push(killedPid);
-    }
-  } catch (err) {
-    for (const hostname of registered) {
-      try {
-        store.removeRoute(hostname, pid, {
-          pathPrefix: options.pathPrefix,
-          label: options.label,
-        });
-      } catch {
-        // Non-fatal rollback cleanup.
-      }
-    }
-    throw err;
-  }
-  return [...new Set(killedPids)];
+  options: RouteRegistrationOptions
+) {
+  return store.registerRoutes(
+    hostnames,
+    fixedPort ??
+      ((exclude) =>
+        findFreePort(allocation.range[0], allocation.range[1], {
+          strategy: allocation.strategy,
+          key: appPortKey(name, options.pathPrefix),
+          exclude,
+        })),
+    process.pid,
+    force,
+    options
+  );
 }
 
 function removeRoutes(
@@ -2052,13 +2044,34 @@ async function runApp(
     }
   }
 
-  const port =
-    desiredPort ??
-    (await findFreePort(allocation.range[0], allocation.range[1], {
-      strategy: allocation.strategy,
-      key: appPortKey(name, routePathPrefix),
-      exclude: registeredPorts(store, hostnames, routePathPrefix),
-    }));
+  // Register route (--force kills the existing owner if any)
+  for (const [index, configuredHostname] of hostnames.entries()) {
+    assertNotReservedHostname(configuredHostname, tlds[index]!);
+  }
+  stopOrphanedProcessGroups(store);
+  let port: number;
+  let killedPids: number[];
+  try {
+    ({ port, killedPids } = await registerAppRoutes(
+      store,
+      hostnames,
+      name,
+      desiredPort,
+      allocation,
+      force,
+      {
+        protocol,
+        pathPrefix: routePathPrefix,
+        label: multiplexLabelFromEnv(),
+      }
+    ));
+  } catch (err) {
+    if (err instanceof RouteConflictError) {
+      console.error(colors.red(`Error: ${err.message}`));
+      process.exit(1);
+    }
+    throw err;
+  }
   if (desiredPort) {
     console.log(colors.green(`-- Using port ${port} (fixed)`));
   } else if (allocation.strategy === "random") {
@@ -2071,25 +2084,6 @@ async function runApp(
     );
   }
 
-  // Register route (--force kills the existing owner if any)
-  for (const [index, configuredHostname] of hostnames.entries()) {
-    assertNotReservedHostname(configuredHostname, tlds[index]!);
-  }
-  stopOrphanedProcessGroups(store);
-  let killedPids: number[];
-  try {
-    killedPids = addRoutes(store, hostnames, port, process.pid, force, {
-      protocol,
-      pathPrefix: routePathPrefix,
-      label: multiplexLabelFromEnv(),
-    });
-  } catch (err) {
-    if (err instanceof RouteConflictError) {
-      console.error(colors.red(`Error: ${err.message}`));
-      process.exit(1);
-    }
-    throw err;
-  }
   await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
   for (const killedPid of killedPids) {
     console.log(colors.yellow(`Killed existing process (PID ${killedPid})`));
@@ -2738,33 +2732,6 @@ function parseAppPort(value: string | undefined): number {
 }
 
 /**
- * Ports that live routes already own, so a new pick never doubles up on one
- * whose app has not bound it yet. Routes on the app's own hostname and path are
- * left out: a restart or `--force` replaces them, and a `stable` port must not
- * move because its previous owner is still shutting down.
- */
-function registeredPorts(
-  store: RouteStore,
-  ownHostnames: string[],
-  ownPathPrefix: string
-): Set<number> {
-  try {
-    const own = new Set(ownHostnames);
-    return new Set(
-      store
-        .loadRoutes()
-        .filter(
-          (route) =>
-            !(own.has(route.hostname) && normalizePathPrefix(route.pathPrefix) === ownPathPrefix)
-        )
-        .map((route) => route.port)
-    );
-  } catch {
-    return new Set();
-  }
-}
-
-/**
  * Resolve the app port strategy and range from the environment and the app's
  * config, or exit with the error. Done before anything starts so a typo in
  * `PORTLESS_APP_PORT_STRATEGY` fails fast.
@@ -3140,6 +3107,7 @@ ${colors.bold("App port (fixed port, then strategy):")}
   by PORTLESS_APP_PORT_STRATEGY (random, stable, sequential) and
   PORTLESS_APP_PORT_RANGE (e.g. 4200-4999), which override "appPortStrategy"
   and "appPortRange" in config. stable keys the port by app name and path.
+  If a concurrent launch claims the same automatic port, another is tried.
 
 ${colors.bold("Command placeholders:")}
   {PORT}                 Assigned app port
@@ -4272,6 +4240,8 @@ ${colors.bold("App port strategy:")}
   A fixed port (--app-port, PORTLESS_APP_PORT or "appPort") always wins; "appPort"
   next to "appPortStrategy" in one object is rejected. bg start saves the exported
   values and bg restart replays them.
+  Concurrent launches in one state directory claim automatic ports during
+  route registration and retry if another launch claimed the same port.
 
 ${colors.bold("Command placeholders:")}
   {PORT}                        Assigned app port
@@ -5155,7 +5125,7 @@ ${colors.bold("Examples:")}
   }
 
   const normalizedPathPrefix = normalizePathPrefix(pathPrefix);
-  addRoutes(store, hostnames, port, 0, force, {
+  await store.registerRoutes(hostnames, port, 0, force, {
     protocol,
     pathPrefix: normalizedPathPrefix,
   });
@@ -6205,20 +6175,6 @@ interface MultiAppEntry {
   proxied: boolean;
 }
 
-/** Pick a port for a multi-app entry with its own strategy, keyed by its name and path. */
-function pickAppPort(
-  app: MultiAppEntry,
-  store: RouteStore,
-  hostnames: string[],
-  pathPrefix: string
-): Promise<number> {
-  return findFreePort(app.allocation.range[0], app.allocation.range[1], {
-    strategy: app.allocation.strategy,
-    key: appPortKey(app.name, pathPrefix),
-    exclude: registeredPorts(store, hostnames, pathPrefix),
-  });
-}
-
 /**
  * Peer URLs handed to every proxied app in a multi-app run. An app URL depends
  * only on its name, path prefix, the proxy port and the TLDs, never on the
@@ -6364,8 +6320,6 @@ async function spawnProxiedApp(
 
     routePathPrefix = normalizePathPrefix(pathPrefixFromEnv() ?? app.path);
     hostnames = buildHostnames(app.name, tlds);
-    const appPort = app.appPort ?? (await pickAppPort(app, store, hostnames, routePathPrefix));
-    assignedAppPort = appPort;
     const url = formatUrl(hostnames[0]!, proxyPort, tls, routePathPrefix);
     displayUrl = url;
 
@@ -6373,11 +6327,20 @@ async function spawnProxiedApp(
       assertNotReservedHostname(hostname, tlds[index]!);
     }
     stopOrphanedProcessGroups(store);
-    addRoutes(store, hostnames, appPort, process.pid, false, {
-      protocol: routeProtocolFromEnv(),
-      pathPrefix: routePathPrefix,
-      label: multiplexLabelFromEnv(),
-    });
+    const { port: appPort } = await registerAppRoutes(
+      store,
+      hostnames,
+      app.name,
+      app.appPort,
+      app.allocation,
+      false,
+      {
+        protocol: routeProtocolFromEnv(),
+        pathPrefix: routePathPrefix,
+        label: multiplexLabelFromEnv(),
+      }
+    );
+    assignedAppPort = appPort;
     await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
     const viteRouteMetadata = loadViteRouteMetadata(store, hostnames, routePathPrefix);
 
@@ -6714,7 +6677,6 @@ async function runWithTurbo(
 
     const routePathPrefix = normalizePathPrefix(pathPrefixFromEnv() ?? app.path);
     const hostnames = buildHostnames(app.name, tlds);
-    const appPort = app.appPort ?? (await pickAppPort(app, store, hostnames, routePathPrefix));
     const url = formatUrl(hostnames[0]!, proxyPort, tls, routePathPrefix);
     appUrls.push({ label: app.label, url });
 
@@ -6722,11 +6684,19 @@ async function runWithTurbo(
       assertNotReservedHostname(hostname, tlds[index]!);
     }
     stopOrphanedProcessGroups(store);
-    addRoutes(store, hostnames, appPort, process.pid, false, {
-      protocol: routeProtocolFromEnv(),
-      pathPrefix: routePathPrefix,
-      label: multiplexLabelFromEnv(),
-    });
+    const { port: appPort } = await registerAppRoutes(
+      store,
+      hostnames,
+      app.name,
+      app.appPort,
+      app.allocation,
+      false,
+      {
+        protocol: routeProtocolFromEnv(),
+        pathPrefix: routePathPrefix,
+        label: multiplexLabelFromEnv(),
+      }
+    );
     await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
     const viteRouteMetadata = loadViteRouteMetadata(store, hostnames, routePathPrefix);
     routes.push({ hostnames, pathPrefix: routePathPrefix });
@@ -6845,8 +6815,7 @@ async function runWithDirectSpawn(
   const lifecycle = { stopping: false };
   const peerUrls = buildPeerUrls(proxiedApps, proxyPort, tls, tlds);
 
-  // Sequential: each spawnProxiedApp calls findFreePort() which binds/releases
-  // a port, so parallel spawning could cause port collisions.
+  // Keep workspace startup and sequential port assignment in manifest order.
   for (const app of proxiedApps) {
     const { child, displayUrl, route, settled } = await spawnProxiedApp(
       app,

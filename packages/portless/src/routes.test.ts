@@ -324,6 +324,75 @@ describe("RouteStore", () => {
     );
   });
 
+  describe("registerRoutes", () => {
+    it("rechecks a simultaneous pick and commits each suffix together", async () => {
+      const other = new RouteStore(tmpDir);
+      const picks: number[] = [];
+      const pick = async (excluded: ReadonlySet<number>) => {
+        const port = excluded.has(4000) ? 4001 : 4000;
+        picks.push(port);
+        return port;
+      };
+      // Both callbacks see an empty snapshot before either promise resumes.
+      const [a, b] = await Promise.all([
+        store.registerRoutes(["a.test", "a.localhost"], pick, process.pid),
+        other.registerRoutes(["b.test", "b.localhost"], pick, process.pid),
+      ]);
+      expect(picks).toEqual([4000, 4000, 4001]);
+      expect([a.port, b.port]).toEqual([4000, 4001]);
+      expect(store.loadRoutes().map((r) => [r.hostname, r.port])).toEqual([
+        ["a.test", 4000],
+        ["a.localhost", 4000],
+        ["b.test", 4001],
+        ["b.localhost", 4001],
+      ]);
+    });
+
+    it("reserves ports across paths and labels while allowing stable replacement", async () => {
+      store.addRoute("app.test", 4000, process.ppid, false, { label: "blue" });
+      store.addRoute("app.test", 4001, process.pid, false, { pathPrefix: "/api" });
+      store.addRoute("app.test", 4002, process.pid, false, { label: "green" });
+      await store.registerRoutes(
+        ["app.test"],
+        async (excluded) => {
+          expect(excluded).toEqual(new Set([4000, 4001]));
+          return 4002;
+        },
+        process.pid,
+        false,
+        { label: "green" }
+      );
+      expect(store.loadRoutes()).toHaveLength(3);
+    });
+
+    it("does not partially overwrite an existing route on a secondary suffix conflict", async () => {
+      store.addRoute("app.test", 4000, process.pid);
+      store.addRoute("app.localhost", 4001, 0);
+      const before = store.loadRoutes();
+      await expect(
+        store.registerRoutes(["app.test", "app.localhost"], 4002, process.pid)
+      ).rejects.toThrow(RouteConflictError);
+      expect(store.loadRoutes()).toEqual(before);
+    });
+
+    it("leaves a competing claim intact on exhaustion and permits explicit aliases", async () => {
+      const other = new RouteStore(tmpDir);
+      await expect(
+        store.registerRoutes(
+          ["app.test"],
+          async (excluded) => {
+            if (excluded.has(4000)) throw new Error("No free port found");
+            other.addRoute("alias.test", 4000, 0);
+            return 4000;
+          },
+          process.pid
+        )
+      ).rejects.toThrow("No free port found");
+      await other.registerRoutes(["other.test"], 4000, 0);
+      expect(store.loadRoutes().map((r) => r.hostname)).toEqual(["alias.test", "other.test"]);
+    });
+  });
+
   describe("addRoute", () => {
     it("adds a route to empty store", () => {
       store.addRoute("myapp.localhost", 4001, process.pid);

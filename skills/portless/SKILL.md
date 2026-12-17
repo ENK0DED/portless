@@ -658,6 +658,8 @@ Optional config file. Portless looks for `portless.json` in the current director
 
 Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `path`, `proxy`, `worktreeFlat`, `worktreeBranch`). Apps can share a `name` when they use distinct `path` values. When `apps` is present, top-level fields apply only in single-app mode, except `appPortStrategy` and `appPortRange`, which are the default for every app that does not fix `appPort`.
 
+Concurrent launches in the same state directory claim automatically selected ports when they register their routes. If another launch claims the same port first, Portless tries another available port in the configured range. This applies across suffixes, paths and multiplex labels. Fixed ports and static aliases can still share a backend.
+
 App port strategy: `random` (default), `stable` (derived from the app name including the worktree prefix, plus the route path, so a checkout keeps its port when it is free) or `sequential` (lowest free port). `PORTLESS_APP_PORT_STRATEGY` and `PORTLESS_APP_PORT_RANGE` override the files. A fixed port (`--app-port`, then `PORTLESS_APP_PORT`, then `appPort`) always wins, and `appPort` next to `appPortStrategy` or `appPortRange` in one object is an error. `portless bg start` saves the exported variables and `bg restart` replays them.
 
 ### package.json "portless" key

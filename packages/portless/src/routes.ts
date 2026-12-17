@@ -180,6 +180,22 @@ function routeMatchesKey(route: RouteMapping, hostname: string, pathPrefix: stri
   return route.hostname === hostname && routePathPrefix(route) === pathPrefix;
 }
 
+// A sole owner replaces the whole slot. A multiplex member keeps siblings
+// owned by other processes, including their ports during app startup.
+function replacesRoute(
+  route: RouteMapping,
+  hostnames: readonly string[],
+  pathPrefix: string,
+  label: string | undefined,
+  pid: number
+): boolean {
+  return (
+    hostnames.includes(route.hostname) &&
+    routePathPrefix(route) === pathPrefix &&
+    (label === undefined || route.label === undefined || route.label === label || route.pid === pid)
+  );
+}
+
 function routeLabel(hostname: string, pathPrefix: string): string {
   return pathPrefix === "/" ? hostname : `${hostname}${pathPrefix}`;
 }
@@ -552,11 +568,6 @@ export class RouteStore {
     };
   }
 
-  /** True if a route entry currently has an owning process (or is reserved). */
-  private routeIsPresent(route: RouteMapping): boolean {
-    return isRouteOwnerAlive(route);
-  }
-
   /**
    * Register a route. Two modes:
    *
@@ -577,93 +588,104 @@ export class RouteStore {
     force = false,
     options: AddRouteOptions = {}
   ): number | undefined {
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire route lock");
-    }
-    this.lockDepth++;
-    let killedPid: number | undefined;
-    try {
-      const { routes, orphans: allOrphans } = this.loadRoutesForWrite(true, true);
+    return this.commitRoutes([hostname], port, pid, force, options, false)?.at(-1);
+  }
+
+  /**
+   * Probe outside the synchronous route lock. A concurrent launcher may have
+   * claimed the same free port before its app binds, so commit checks again.
+   * Fixed ports and static aliases intentionally allow shared backends.
+   */
+  async registerRoutes(
+    hostnames: readonly string[],
+    portOrPick: number | ((excluded: ReadonlySet<number>) => Promise<number>),
+    pid: number,
+    force = false,
+    options: AddRouteOptions = {}
+  ): Promise<{ port: number; killedPids: number[] }> {
+    if (!hostnames.length) throw new Error("At least one hostname is required");
+    const automatic = typeof portOrPick === "function";
+    const excluded = new Set<number>();
+    if (automatic) {
       const pathPrefix = normalizePathPrefix(options.pathPrefix);
       const label = normalizeLabel(options.label);
-      // The new owner takes the slot, so an orphan on it is no longer needed.
-      const orphans = allOrphans.filter((r) => !routeMatchesKey(r, hostname, pathPrefix));
+      for (const route of this.loadRoutes(false, true)) {
+        if (!replacesRoute(route, hostnames, pathPrefix, label, pid)) excluded.add(route.port);
+      }
+    }
+    for (;;) {
+      const port = automatic ? await portOrPick(excluded) : portOrPick;
+      if (excluded.has(port)) throw new Error(`Port picker returned excluded port ${port}`);
+      const killedPids = this.commitRoutes(hostnames, port, pid, force, options, automatic);
+      if (killedPids) return { port, killedPids };
+      excluded.add(port);
+    }
+  }
 
-      // Other live routes already occupying this hostname+pathPrefix slot.
-      const group = routes.filter(
-        (r) => routeMatchesKey(r, hostname, pathPrefix) && r.pid !== pid && this.routeIsPresent(r)
+  /** Return null only when an automatic port was claimed during the probe. */
+  private commitRoutes(
+    hostnames: readonly string[],
+    port: number,
+    pid: number,
+    force: boolean,
+    options: AddRouteOptions,
+    automatic: boolean
+  ): number[] | null {
+    this.ensureDir();
+    if (!this.acquireLock()) throw new Error("Failed to acquire route lock");
+    this.lockDepth++;
+    try {
+      const { routes, orphans } = this.loadRoutesForWrite(false, true);
+      const pathPrefix = normalizePathPrefix(options.pathPrefix);
+      const label = normalizeLabel(options.label);
+      const displaced = new Set<number>();
+      const retained: RouteMapping[] = [];
+      for (const route of routes) {
+        if (!replacesRoute(route, hostnames, pathPrefix, label, pid)) {
+          retained.push(route);
+          continue;
+        }
+        if (route.pid === pid) continue;
+        if (!force) {
+          throw new RouteConflictError(route.hostname, route.pid, pathPrefix, {
+            conflict:
+              route.pid === 0
+                ? "static-alias"
+                : route.label === undefined
+                  ? "sole-owner"
+                  : label === undefined
+                    ? "multiplex-host"
+                    : "same-label",
+            label,
+          });
+        }
+        if (route.pid > 0) displaced.add(route.pid);
+      }
+      if (automatic && retained.some((route) => route.port === port)) return null;
+
+      for (const hostname of new Set(hostnames)) {
+        retained.push(this.buildEntry(hostname, port, pid, pathPrefix, options.protocol, label));
+      }
+      this.saveRoutes(
+        retained,
+        orphans.filter((r) => !hostnames.includes(r.hostname) || routePathPrefix(r) !== pathPrefix)
       );
 
-      const killLive = (r: RouteMapping): void => {
-        if (r.pid <= 0) return;
+      // Do not signal a displaced owner until the entire registration succeeded.
+      const killedPids: number[] = [];
+      for (const owner of displaced) {
         try {
-          process.kill(r.pid, "SIGTERM");
-          killedPid = r.pid;
+          process.kill(owner, "SIGTERM");
+          killedPids.push(owner);
         } catch {
-          // Process may have exited between the check and the kill; non-fatal
+          // Process may have exited between the check and the kill.
         }
-      };
-
-      if (label === undefined) {
-        // Sole-owner registration: any live route on this slot blocks it.
-        if (group.length > 0) {
-          if (!force) {
-            const blocker = group[0];
-            throw new RouteConflictError(hostname, blocker.pid, pathPrefix, {
-              conflict:
-                blocker.pid === 0
-                  ? "static-alias"
-                  : blocker.label !== undefined
-                    ? "multiplex-host"
-                    : "sole-owner",
-            });
-          }
-          group.forEach(killLive);
-        }
-        const filtered = routes.filter((r) => !routeMatchesKey(r, hostname, pathPrefix));
-        filtered.push(
-          this.buildEntry(hostname, port, pid, pathPrefix, options.protocol, undefined)
-        );
-        this.saveRoutes(filtered, orphans);
-      } else {
-        // Multiplex member registration.
-        const soleOwner = group.find((r) => r.label === undefined);
-        if (soleOwner) {
-          if (!force) {
-            throw new RouteConflictError(hostname, soleOwner.pid, pathPrefix, {
-              conflict: soleOwner.pid === 0 ? "static-alias" : "sole-owner",
-            });
-          }
-          killLive(soleOwner);
-        }
-        const sameLabel = group.find((r) => r.label === label);
-        if (sameLabel) {
-          if (!force) {
-            throw new RouteConflictError(hostname, sameLabel.pid, pathPrefix, {
-              conflict: "same-label",
-              label,
-            });
-          }
-          killLive(sameLabel);
-        }
-        // Keep other live members; drop this pid's prior entry, any displaced
-        // sole owner, and the same-label member being replaced.
-        const filtered = routes.filter((r) => {
-          if (!routeMatchesKey(r, hostname, pathPrefix)) return true;
-          if (r.pid === pid) return false;
-          if (r.label === undefined) return false;
-          if (r.label === label) return false;
-          return true;
-        });
-        filtered.push(this.buildEntry(hostname, port, pid, pathPrefix, options.protocol, label));
-        this.saveRoutes(filtered, orphans);
       }
+      return killedPids;
     } finally {
       this.lockDepth--;
       this.releaseLock();
     }
-    return killedPid;
   }
 
   /**
