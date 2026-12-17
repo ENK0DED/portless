@@ -1,3 +1,4 @@
+import { routeProviders } from "./route-providers.js";
 import { stopNgrok } from "./ngrok.js";
 import { stopNetbird } from "./netbird.js";
 import { unregisterTailscale } from "./tailscale.js";
@@ -15,6 +16,8 @@ export interface CleanupRouteSharingActions {
 
 export interface CleanupRouteSharingOptions {
   stopTunnels?: boolean;
+  /** Shared by a batch to avoid signaling one helper through multiple aliases. */
+  stoppedPids?: Set<number>;
   tunnelAliasStore?: TunnelAliasStore;
   actions?: CleanupRouteSharingActions;
 }
@@ -39,23 +42,16 @@ export function cleanupRouteSharing(
   if (route.tailscaleHttpsPort || route.tailscaleServiceName) {
     actions.unregisterTailscale(route);
   }
-  // Older direct ngrok records can coexist with normalized tunnel metadata.
-  // Stop each owned provider process at most once.
-  if (route.ngrokPid && route.ngrokPid !== route.tunnelPid) {
-    actions.stopNgrok(route);
-  }
-  if (options.stopTunnels !== false && route.tunnelPid) {
-    actions.stopTunnelPid(route.tunnelPid);
-  }
-  if (route.tunnelExternalHostname) {
-    actions.removeManagedAlias(route.tunnelExternalHostname, route.pid);
-  }
-  if (
-    route.netbirdPid &&
-    route.netbirdPid !== route.tunnelPid &&
-    route.netbirdPid !== route.ngrokPid
-  ) {
-    actions.stopNetbird(route);
+  const stopped = options.stoppedPids ?? new Set<number>();
+  for (const { source, pid, externalHostname } of routeProviders(route)) {
+    const managed = source === "tunnel" || source === "cloudflare";
+    if (pid && !stopped.has(pid) && (!managed || options.stopTunnels !== false)) {
+      if (source === "ngrok") actions.stopNgrok(route);
+      else if (source === "netbird") actions.stopNetbird(route);
+      else actions.stopTunnelPid(pid);
+      stopped.add(pid);
+    }
+    if (externalHostname) actions.removeManagedAlias(externalHostname, route.pid);
   }
 }
 

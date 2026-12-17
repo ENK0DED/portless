@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildNetbirdExposeArgs,
   ensureNetbirdReady,
+  isNetbirdExposeCommand,
   parseNetbirdExposeInfo,
   startNetbirdExpose,
   stopNetbirdExpose,
@@ -178,5 +179,26 @@ describe("startNetbirdExpose", () => {
 
     await expect(promise).rejects.toThrow("Timed out waiting for netbird expose");
     expect(fake.killed).toBe(true);
+  });
+});
+
+describe("isNetbirdExposeCommand", () => {
+  it.each([
+    "netbird expose 4100",
+    "/usr/local/bin/netbird expose --with-name-prefix app 4100",
+    '"C:\\Program Files\\NetBird\\netbird.exe" expose 4100',
+  ])("recognizes an expose helper for its own port: %s", (command) => {
+    expect(isNetbirdExposeCommand(command, 4100)).toBe(true);
+    expect(isNetbirdExposeCommand(command, 4101)).toBe(false);
+  });
+
+  it.each([
+    "netbird service run 4100",
+    "echo netbird expose 4100",
+    "other-netbird expose 4100",
+    "netbird expose 4100 extra",
+    "netbird expose 41001",
+  ])("does not mistake another command for the helper: %s", (command) => {
+    expect(isNetbirdExposeCommand(command, 4100)).toBe(false);
   });
 });

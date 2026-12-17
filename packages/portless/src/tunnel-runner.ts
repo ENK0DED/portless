@@ -298,7 +298,8 @@ export function stopNgrokProcess(child: TunnelChildProcess | undefined): void {
  * The command line of a Windows process, or null when it cannot be read.
  * `pid` must already be a validated integer.
  */
-function getWindowsCommandLine(pid: number): string | null {
+export function getWindowsCommandLine(pid: number): string | null {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) return null;
   const result = spawnSync(
     "powershell.exe",
     [

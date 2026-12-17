@@ -37,6 +37,59 @@ describe("cleanupRouteSharing", () => {
     expect(actions.removeManagedAlias).toHaveBeenCalledWith("public.example.com", 12345);
   });
 
+  it("cleans shared process IDs once across all records while retaining exact alias ownership", () => {
+    const actions = {
+      unregisterTailscale: vi.fn(),
+      stopNgrok: vi.fn(),
+      stopTunnelPid: vi.fn(),
+      stopNetbird: vi.fn(),
+      removeManagedAlias: vi.fn(),
+    };
+    const stoppedPids = new Set<number>();
+    const first = route({
+      tunnelPid: 243,
+      ngrokPid: 243,
+      netbirdPid: 243,
+      tunnelExternalHostname: "a.example",
+    });
+    const second = route({
+      ngrokPid: 243,
+      cloudflarePid: 244,
+      tunnelExternalHostname: "b.example",
+    });
+    cleanupRouteSharing(first, { actions, stoppedPids });
+    cleanupRouteSharing(second, { actions, stoppedPids });
+    expect(actions.stopTunnelPid.mock.calls).toEqual([[243], [244]]);
+    expect(actions.stopNgrok).not.toHaveBeenCalled();
+    expect(actions.stopNetbird).not.toHaveBeenCalled();
+    expect(actions.removeManagedAlias.mock.calls).toEqual([
+      ["a.example", first.pid],
+      ["b.example", second.pid],
+    ]);
+    expect(stoppedPids).toEqual(new Set([243, 244]));
+  });
+
+  it("retains a failed helper for a retry without signaling helpers that already stopped", () => {
+    const actions = {
+      unregisterTailscale: vi.fn(),
+      stopNgrok: vi.fn(),
+      stopTunnelPid: vi.fn(),
+      stopNetbird: vi.fn().mockImplementationOnce(() => {
+        throw new Error("permission denied");
+      }),
+      removeManagedAlias: vi.fn(),
+    };
+    const stoppedPids = new Set<number>();
+    const target = route({ ngrokPid: 789, netbirdPid: 790 });
+    expect(() => cleanupRouteSharing(target, { actions, stoppedPids })).toThrow(
+      "permission denied"
+    );
+    expect(stoppedPids).toEqual(new Set([789]));
+    cleanupRouteSharing(target, { actions, stoppedPids });
+    expect(actions.stopNgrok).toHaveBeenCalledOnce();
+    expect(actions.stopNetbird).toHaveBeenCalledTimes(2);
+  });
+
   it("passes the plain-HTTP flag through to Tailscale cleanup", () => {
     const actions = {
       unregisterTailscale: vi.fn(),
