@@ -385,11 +385,67 @@ async function backdatedNotBeforeArgsAsync(): Promise<string[]> {
 // CA generation
 // ---------------------------------------------------------------------------
 
+function validDnsName(name: string): boolean {
+  return (
+    name.length <= 253 &&
+    name
+      .split(".")
+      .every((part) => part.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(part))
+  );
+}
+
+function caDnsNames(suffixes: readonly string[]): string[] {
+  const names = new Set(["localhost", "local"]);
+  for (const suffix of suffixes) {
+    const name = suffix.toLowerCase();
+    if (!validDnsName(name))
+      throw new Error(`Invalid certificate suffix ${JSON.stringify(suffix)}`);
+    names.add(name);
+  }
+  return [...names];
+}
+
+function nameConstraints(names: readonly string[]): string {
+  return [
+    "nameConstraints=critical",
+    ...names.map((name) => `permitted;DNS:${name}`),
+    "permitted;IP:127.0.0.0/255.0.0.0",
+    "permitted;IP:0:0:0:0:0:0:0:1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+  ].join(",");
+}
+
+/** Never silently replace a trusted root to expand its scope. Older
+ * unconstrained roots keep their existing behavior until normal renewal. */
+function checkPermittedSuffixes(caPath: string, suffixes: readonly string[]): void {
+  if (suffixes.length === 0) return;
+  const text = openssl(["x509", "-in", caPath, "-noout", "-text"]);
+  const constraints = text.split("X509v3 Name Constraints:")[1];
+  if (!constraints) return;
+  const permitted = constraints
+    .split("Permitted:")[1]
+    ?.split(/Excluded:|X509v3 |Signature Algorithm:/)[0];
+  if (!permitted) return;
+  const dns = [...permitted.matchAll(/^\s*DNS:([^\s]+)\s*$/gim)].map((match) =>
+    match[1].toLowerCase()
+  );
+  if (!dns.length) return;
+  for (const suffix of suffixes) {
+    if (!dns.some((name) => suffix === name || suffix.endsWith("." + name))) {
+      throw new Error(
+        `The existing portless CA does not permit .${suffix}. Use a separate PORTLESS_STATE_DIR with the desired suffixes or provide a custom certificate and key. The existing CA was left unchanged.`
+      );
+    }
+  }
+}
+
 /**
  * Generate a local CA certificate and private key.
  * The CA is self-signed and used to sign server certificates.
  */
-function generateCA(stateDir: string): { certPath: string; keyPath: string } {
+function generateCA(
+  stateDir: string,
+  names = caDnsNames([])
+): { certPath: string; keyPath: string } {
   const keyPath = path.join(stateDir, CA_KEY_FILE);
   const certPath = path.join(stateDir, CA_CERT_FILE);
   const reqConfigPath = path.join(stateDir, `ca-req-${process.pid}-${crypto.randomUUID()}.cnf`);
@@ -447,6 +503,8 @@ function generateCA(stateDir: string): { certPath: string; keyPath: string } {
       "subjectKeyIdentifier=hash",
       "-addext",
       "authorityKeyIdentifier=keyid:always",
+      "-addext",
+      nameConstraints(names),
     ]);
   } finally {
     fs.rmSync(reqConfigPath, { force: true });
@@ -564,7 +622,10 @@ function generateServerCert(stateDir: string): { certPath: string; keyPath: stri
  * Generates the CA if missing. Regenerates the server cert if expired.
  * Returns paths to the server cert and key.
  */
-export function ensureCerts(stateDir: string): {
+export function ensureCerts(
+  stateDir: string,
+  suffixes: readonly string[] = []
+): {
   certPath: string;
   keyPath: string;
   caPath: string;
@@ -575,6 +636,7 @@ export function ensureCerts(stateDir: string): {
   const serverCertPath = path.join(stateDir, SERVER_CERT_FILE);
   const serverKeyPath = path.join(stateDir, SERVER_KEY_FILE);
 
+  const names = caDnsNames(suffixes);
   let caGenerated = false;
   const caMissing =
     !fileExists(caCertPath) ||
@@ -584,8 +646,10 @@ export function ensureCerts(stateDir: string): {
     hasDuplicateExtensions(caCertPath);
 
   if (caMissing) {
-    generateCA(stateDir);
+    generateCA(stateDir, names);
     caGenerated = true;
+  } else {
+    checkPermittedSuffixes(caCertPath, names.slice(2));
   }
 
   if (

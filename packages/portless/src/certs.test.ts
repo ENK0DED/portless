@@ -223,6 +223,114 @@ describe("ensureCerts", () => {
     expect(fs.existsSync(result.caPath)).toBe(true);
   });
 
+  it("limits a new CA to configured names and loopback IPs across server renewal", () => {
+    const first = ensureCerts(tmpDir, ["dev.example.test", "test.local", "dev.example.test"]);
+    const pem = fs.readFileSync(first.caPath);
+    const text = execFileSync("openssl", ["x509", "-in", first.caPath, "-noout", "-text"], {
+      encoding: "utf8",
+    });
+    expect(text).toContain("Name Constraints: critical");
+    expect(text.match(/DNS:dev\.example\.test/g)).toHaveLength(1);
+    fs.rmSync(first.certPath);
+    const second = ensureCerts(tmpDir, ["sub.dev.example.test"]);
+    expect(second.caGenerated).toBe(false);
+    expect(fs.readFileSync(first.caPath)).toEqual(pem);
+    execFileSync("openssl", ["verify", "-CAfile", first.caPath, second.certPath]);
+
+    const csr = path.join(tmpDir, "leaf.csr");
+    const ext = path.join(tmpDir, "extensions.cnf");
+    const leaf = path.join(tmpDir, "leaf.pem");
+    execFileSync("openssl", [
+      "req",
+      "-new",
+      "-key",
+      second.keyPath,
+      "-subj",
+      "/CN=localhost",
+      "-out",
+      csr,
+    ]);
+    for (const [san, allowed] of [
+      ["DNS:app.dev.example.test", true],
+      ["DNS:outside.example.test", false],
+      ["IP:127.0.0.1", true],
+      ["IP:::1", true],
+      ["IP:192.0.2.1", false],
+      ["IP:2001:db8::1", false],
+    ] as const) {
+      fs.writeFileSync(ext, `subjectAltName=${san}\n`);
+      execFileSync(
+        "openssl",
+        [
+          "x509",
+          "-req",
+          "-in",
+          csr,
+          "-CA",
+          first.caPath,
+          "-CAkey",
+          path.join(tmpDir, "ca-key.pem"),
+          "-set_serial",
+          "1",
+          "-extfile",
+          ext,
+          "-out",
+          leaf,
+        ],
+        { stdio: "pipe" }
+      );
+      const verify = () =>
+        execFileSync("openssl", ["verify", "-CAfile", first.caPath, leaf], { stdio: "pipe" });
+      if (allowed) expect(verify, san).not.toThrow();
+      else expect(verify, san).toThrow();
+    }
+  });
+
+  it("refuses to widen a constrained root without changing its identity", () => {
+    const first = ensureCerts(tmpDir, ["dev.example.test"]);
+    const previous = fs.readFileSync(first.caPath);
+    expect(() => ensureCerts(tmpDir, ["other.test"])).toThrow("PORTLESS_STATE_DIR");
+    expect(fs.readFileSync(first.caPath)).toEqual(previous);
+    expect(ensureCerts(tmpDir, ["dev.example.test"]).caGenerated).toBe(false);
+  });
+
+  it("preserves an existing unconstrained CA when the configured suffix changes", () => {
+    const key = path.join(tmpDir, "ca-key.pem");
+    const cert = path.join(tmpDir, "ca.pem");
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-sha256",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "365",
+        "-keyout",
+        key,
+        "-out",
+        cert,
+        "-subj",
+        "/CN=Legacy CA",
+        "-addext",
+        "subjectKeyIdentifier=hash",
+      ],
+      { stdio: "pipe" }
+    );
+    const previous = fs.readFileSync(cert);
+    expect(ensureCerts(tmpDir, ["custom.test"]).caGenerated).toBe(false);
+    expect(fs.readFileSync(cert)).toEqual(previous);
+  });
+
+  it("rejects malformed constraint inputs before generating keys", () => {
+    expect(() => ensureCerts(tmpDir, ["dev.test,permitted;DNS:other.test"])).toThrow(
+      "Invalid certificate suffix"
+    );
+    expect(fs.readdirSync(tmpDir)).toEqual([]);
+  });
+
   it("backdates the CA and server certs' notBefore when openssl can set it", () => {
     const result = ensureCerts(tmpDir);
     if (localOpensslBackdates) {
@@ -498,7 +606,7 @@ describe("createSNICallback", () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-sni-test-"));
-    const certs = ensureCerts(tmpDir);
+    const certs = ensureCerts(tmpDir, ["local.example.dev"]);
     defaultCert = fs.readFileSync(certs.certPath);
     defaultKey = fs.readFileSync(certs.keyPath);
   });
@@ -647,6 +755,7 @@ describe("createSNICallback", () => {
 
     const cert = new crypto.X509Certificate(fs.readFileSync(hostCertPath));
     expect(cert.subjectAltName).toContain("DNS:myapp.local.example.dev");
+    execFileSync("openssl", ["verify", "-CAfile", path.join(tmpDir, "ca.pem"), hostCertPath]);
     // A sibling wildcard at the TLD level covers other apps under the same TLD
     expect(cert.subjectAltName).toContain("DNS:*.local.example.dev");
   });
