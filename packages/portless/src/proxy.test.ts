@@ -999,20 +999,25 @@ describe("createProxyServer", () => {
         res.writeHead(200, { "Content-Type": "text/plain" });
         res.end("hello from ipv6 backend");
       });
-      const ipv6Available = await new Promise<boolean>((resolve) => {
-        backend.once("error", () => resolve(false));
-        backend.listen(0, "::1", () => resolve(true));
-      });
-      if (!ipv6Available) return ctx.skip();
-      trackServer(backend);
-      const backendAddr = backend.address();
-      if (!backendAddr || typeof backendAddr === "string") throw new Error("no addr");
-
-      const routes: RouteInfo[] = [{ hostname: "myapp.localhost", port: backendAddr.port }];
+      const routes: RouteInfo[] = [];
       const server = trackServer(
         createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT })
       );
       await listen(server);
+
+      // Choose a port free on IPv4 after the proxy binds. An independent
+      // ephemeral IPv6 allocation can reuse the proxy port and create a loop.
+      const port = await unusedPort();
+      const ipv6Available = await new Promise<boolean>((resolve, reject) => {
+        backend.once("error", (error: NodeJS.ErrnoException) => {
+          if (error.code === "EAFNOSUPPORT" || error.code === "EADDRNOTAVAIL") resolve(false);
+          else reject(error);
+        });
+        backend.listen(port, "::1", () => resolve(true));
+      });
+      if (!ipv6Available) return ctx.skip();
+      trackServer(backend);
+      routes.push({ hostname: "myapp.localhost", port });
 
       const res = await request(server, { host: "myapp.localhost" });
       expect(res.status).toBe(200);
