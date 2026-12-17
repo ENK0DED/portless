@@ -301,6 +301,7 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
   it("runs NSS operations as the invoking user under sudo", () => {
     createDB();
     vi.stubEnv("SUDO_USER", "alice");
+    vi.stubEnv("SUDO_UID", String(process.getuid!()));
     vi.spyOn(process, "getuid").mockReturnValue(0);
     expect(trustCA(stateDir)).toEqual({ trusted: true });
     expect(isCATrusted(stateDir)).toBe(true);

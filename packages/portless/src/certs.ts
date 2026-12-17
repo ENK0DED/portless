@@ -10,7 +10,7 @@ import * as crypto from "node:crypto";
 import * as tls from "node:tls";
 import { execFile as execFileCb, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { fixOwnership, resolveUserHome } from "./utils.js";
+import { resolveUserHome } from "./utils.js";
 import { SERVICE_OPENSSL_ENV } from "./openssl-path.js";
 import {
   isWSL,
@@ -73,6 +73,7 @@ const MACOS_SECURITY_ROOT_TIMEOUT_MS = 60_000;
 // File names
 // ---------------------------------------------------------------------------
 
+const CERT_FILE_BYTES = 64 * 1024;
 const CA_KEY_FILE = "ca-key.pem";
 const CA_CERT_FILE = "ca.pem";
 const SERVER_KEY_FILE = "server-key.pem";
@@ -116,15 +117,15 @@ function readTrustMarker(stateDir: string): string | null {
 
 // Both installation and removal must survive a failed or interrupted distro update.
 function markTrustRefreshPending(stateDir: string): void {
-  const pending = path.join(stateDir, CA_TRUST_REFRESH_PENDING);
-  if (fs.existsSync(pending)) return;
-  fs.writeFileSync(pending, "1\n", { flag: "wx", mode: 0o600 });
-  fixOwnership(pending);
+  withTrustedStateDir(stateDir, (dir) => {
+    if (!dir.hasRegularFile(CA_TRUST_REFRESH_PENDING))
+      dir.writeAtomicFile(CA_TRUST_REFRESH_PENDING, "1\n", 0o600);
+  });
 }
 
 function clearTrustRefreshPending(stateDir: string): void {
   try {
-    fs.unlinkSync(path.join(stateDir, CA_TRUST_REFRESH_PENDING));
+    withTrustedStateDir(stateDir, (dir) => dir.removeFile(CA_TRUST_REFRESH_PENDING));
   } catch {
     // A trust refresh may not be pending; ignore.
   }
@@ -134,14 +135,13 @@ function writeTrustMarker(stateDir: string): void {
   const fp = caFingerprint(stateDir);
   if (fp) {
     const marker = isWSL() ? `wsl:${fp}` : fp;
-    fs.writeFileSync(path.join(stateDir, CA_TRUST_MARKER), marker + "\n");
-    fixOwnership(path.join(stateDir, CA_TRUST_MARKER));
+    withTrustedStateDir(stateDir, (dir) => dir.writeAtomicFile(CA_TRUST_MARKER, marker + "\n"));
   }
 }
 
 function clearTrustMarker(stateDir: string): void {
   try {
-    fs.unlinkSync(path.join(stateDir, CA_TRUST_MARKER));
+    withTrustedStateDir(stateDir, (dir) => dir.removeFile(CA_TRUST_MARKER));
   } catch {
     // Marker may not exist yet; ignore.
   }
@@ -211,94 +211,51 @@ function opensslErrorMessage(): string {
   return "Make sure openssl is installed (ships with macOS and most Linux distributions).";
 }
 
-/**
- * Check whether a PEM certificate file has expired or will expire soon.
- * Returns true if the cert is still valid, false if it needs regeneration.
- */
-function isCertValid(certPath: string): boolean {
+/** Inspect a certificate read through a pinned handle. Malformed, weak and
+ * expired certificates trigger renewal. A failed OpenSSL probe must never
+ * cause an otherwise valid identity to be replaced. */
+function inspectCertificate(
+  pem: Buffer | null
+): { cert: crypto.X509Certificate; text: string } | null {
+  if (!pem) return null;
+  let cert: crypto.X509Certificate;
   try {
-    const pem = fs.readFileSync(certPath, "utf-8");
-    const cert = new crypto.X509Certificate(pem);
-    const expiry = new Date(cert.validTo).getTime();
-    return Date.now() + EXPIRY_BUFFER_MS < expiry;
+    cert = new crypto.X509Certificate(pem);
   } catch {
-    return false;
+    return null;
   }
-}
-
-/**
- * Check whether a certificate includes all expected SANs (*.local).
- * Returns false if the cert is missing SANs that were added in later versions,
- * triggering regeneration so existing users get .local coverage.
- */
-function isCertSansComplete(certPath: string): boolean {
+  if (Date.now() + EXPIRY_BUFFER_MS >= Date.parse(cert.validTo)) return null;
+  let text: string;
   try {
-    const text = openssl(["x509", "-in", certPath, "-noout", "-text"]);
-    return /DNS:\*\.local\b/.test(text);
-  } catch {
-    return false;
+    text = openssl(["x509", "-noout", "-text"], { input: pem.toString("utf8") });
+  } catch (error) {
+    // OpenSSL 4 prints the duplicate extension diagnosis but exits nonzero.
+    // Other errors (including a missing service binary) must propagate.
+    const stdout = (error as { cause?: { stdout?: string } }).cause?.stdout;
+    if (stdout?.includes("Certificate includes more than one instance of a particular extension"))
+      return null;
+    throw error;
   }
-}
-
-/**
- * Check whether a certificate uses a strong signature algorithm.
- * Reject SHA-1 signatures to avoid OpenSSL "ca md too weak" failures.
- *
- * Uses openssl rather than X509Certificate.signatureAlgorithm because that
- * property was only added in Node.js 24.9.0 and is undefined on older releases.
- */
-function isCertSignatureStrong(certPath: string): boolean {
-  try {
-    const text = openssl(["x509", "-in", certPath, "-noout", "-text"]);
-    const match = text.match(/Signature Algorithm:\s*(\S+)/i);
-    if (!match) return false;
-    const algo = match[1].toLowerCase();
-    // SHA-1 variants: sha1WithRSAEncryption, ecdsa-with-SHA1, etc.
-    // SHA-256+ variants do not contain "sha1" as a substring.
-    return !algo.includes("sha1");
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Check whether a certificate lists the same X.509v3 extension more than once.
- * RFC 5280 requires extensions to be unique, and macOS's Security framework
- * rejects every chain through a CA that violates this ("Unknown critical cert
- * extension") regardless of trust settings.
- *
- * Earlier portless releases could emit such a CA when the ambient openssl.cnf
- * set `x509_extensions = v3_ca` for `req` (see #429). An existing CA that trips
- * this check is regenerated so affected users recover on upgrade.
- *
- * Parses the `openssl x509 -text` output: inside the `X509v3 extensions:`
- * block each extension name sits on its own line at a fixed indent, optionally
- * followed by `critical`, while values are indented one level deeper.
- */
-function hasDuplicateExtensions(certPath: string): boolean {
-  try {
-    const text = openssl(["x509", "-in", certPath, "-noout", "-text"]);
-    const block = text.split(/^\s*X509v3 extensions:\s*$/m)[1];
-    if (!block) return false;
-    const body = block.split(/^\s*Signature Algorithm:/m)[0];
-    const names = [...body.matchAll(/^ {12}(\S.*?):(?: critical)?\s*$/gm)].map((m) => m[1]);
-    return new Set(names).size !== names.length;
-  } catch {
-    return false;
-  }
+  const signature = text.match(/Signature Algorithm:\s*(\S+)/i)?.[1];
+  if (!signature || /sha1/i.test(signature)) return null;
+  const block =
+    text.split(/^\s*X509v3 extensions:\s*$/m)[1]?.split(/^\s*Signature Algorithm:/m)[0] ?? "";
+  const names = [...block.matchAll(/^ {12}(\S.*?):(?: critical)?\s*$/gm)].map((match) => match[1]);
+  if (new Set(names).size !== names.length) return null;
+  return { cert, text };
 }
 
 /**
  * Run openssl and return stdout. Throws on non-zero exit.
  */
-function openssl(args: string[], options?: { input?: string }): string {
+function openssl(args: string[], options?: { input?: string; stdinFd?: number }): string {
   try {
     const extraEnv = getOpensslEnv();
     return execFileSync(opensslCommand(), args, {
       encoding: "utf-8",
       timeout: OPENSSL_TIMEOUT_MS,
       input: options?.input,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: [options?.stdinFd ?? "pipe", "pipe", "pipe"],
       windowsHide: true,
       ...(extraEnv && Object.keys(extraEnv).length > 0
         ? { env: { ...process.env, ...extraEnv } }
@@ -435,9 +392,8 @@ function nameConstraints(names: readonly string[]): string {
 
 /** Never silently replace a trusted root to expand its scope. Older
  * unconstrained roots keep their existing behavior until normal renewal. */
-function checkPermittedSuffixes(caPath: string, suffixes: readonly string[]): void {
+function checkPermittedSuffixes(text: string, suffixes: readonly string[]): void {
   if (suffixes.length === 0) return;
-  const text = openssl(["x509", "-in", caPath, "-noout", "-text"]);
   const constraints = text.split("X509v3 Name Constraints:")[1];
   if (!constraints) return;
   const permitted = constraints
@@ -461,10 +417,7 @@ function checkPermittedSuffixes(caPath: string, suffixes: readonly string[]): vo
  * Generate a local CA certificate and private key.
  * The CA is self-signed and used to sign server certificates.
  */
-function generateCA(
-  stateDir: string,
-  names = caDnsNames([])
-): { certPath: string; keyPath: string } {
+function generateCA(stateDir: string, names: readonly string[]): void {
   const keyPath = path.join(stateDir, CA_KEY_FILE);
   const certPath = path.join(stateDir, CA_CERT_FILE);
   const reqConfigPath = path.join(stateDir, `ca-req-${process.pid}-${crypto.randomUUID()}.cnf`);
@@ -528,19 +481,6 @@ function generateCA(
   } finally {
     fs.rmSync(reqConfigPath, { force: true });
   }
-
-  fs.chmodSync(keyPath, 0o600);
-  fs.chmodSync(certPath, 0o644);
-  fixOwnership(keyPath, certPath);
-
-  clearTrustMarker(stateDir);
-
-  // Per-hostname certificates issued by the previous CA no longer chain to
-  // this one, and the SNI callback serves cached certs from disk without
-  // checking their issuer, so drop them to be re-issued on demand.
-  fs.rmSync(path.join(stateDir, HOST_CERTS_DIR), { recursive: true, force: true });
-
-  return { certPath, keyPath };
 }
 
 // ---------------------------------------------------------------------------
@@ -587,8 +527,7 @@ function repairSerial(serial: string): void {
  * Generate a server certificate signed by the local CA.
  * Covers localhost, *.localhost, and *.local via Subject Alternative Names.
  */
-function generateServerCert(stateDir: string): { certPath: string; keyPath: string } {
-  const caKeyPath = path.join(stateDir, CA_KEY_FILE);
+function generateServerCert(stateDir: string, caKeyPath: string, stdinFd?: number): void {
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   const serverKeyPath = path.join(stateDir, SERVER_KEY_FILE);
   const serverCertPath = path.join(stateDir, SERVER_CERT_FILE);
@@ -627,9 +566,8 @@ function generateServerCert(stateDir: string): { certPath: string; keyPath: stri
       crypto.randomUUID().replace(/-/g, "").slice(0, 16).toUpperCase() + "\n"
     );
   }
-  // Publish only after OpenSSL has updated the serial successfully.
-  try {
-    const signed = openssl([
+  const signed = openssl(
+    [
       "x509",
       "-req",
       "-sha256",
@@ -646,26 +584,10 @@ function generateServerCert(stateDir: string): { certPath: string; keyPath: stri
       SERVER_VALIDITY_DAYS.toString(),
       "-extfile",
       extPath,
-    ]);
-    fs.writeFileSync(serverCertPath, signed);
-  } finally {
-    repairSerial(srlPath);
-  }
-
-  // Clean up temporary files (keep ca.srl for serial number tracking)
-  for (const tmp of [csrPath, extPath]) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // Non-fatal
-    }
-  }
-
-  fs.chmodSync(serverKeyPath, 0o600);
-  fs.chmodSync(serverCertPath, 0o644);
-  fixOwnership(serverKeyPath, serverCertPath);
-
-  return { certPath: serverCertPath, keyPath: serverKeyPath };
+    ],
+    { stdinFd }
+  );
+  fs.writeFileSync(serverCertPath, signed);
 }
 
 // ---------------------------------------------------------------------------
@@ -687,52 +609,93 @@ export function ensureCerts(
   caGenerated: boolean;
 } {
   return withTrustedStateDir(stateDir, (dir) =>
-    dir.withLock("ca.lock", () => ensureCertsLocked(dir.canonical, suffixes))
+    dir.withLock("ca.lock", () => ensureCertsLocked(dir, suffixes))
   );
 }
 
-function ensureCertsLocked(stateDir: string, suffixes: readonly string[]) {
-  const caCertPath = path.join(stateDir, CA_CERT_FILE);
-  const caKeyPath = path.join(stateDir, CA_KEY_FILE);
-  const serverCertPath = path.join(stateDir, SERVER_CERT_FILE);
-  const serverKeyPath = path.join(stateDir, SERVER_KEY_FILE);
-
+function ensureCertsLocked(dir: TrustedStateDir, suffixes: readonly string[]) {
   const names = caDnsNames(suffixes);
-  let caGenerated = false;
-  const caMissing =
-    !fileExists(caCertPath) ||
-    !fileExists(caKeyPath) ||
-    !isCertValid(caCertPath) ||
-    !isCertSignatureStrong(caCertPath) ||
-    hasDuplicateExtensions(caCertPath);
-
-  if (caMissing) {
-    generateCA(stateDir, names);
-    caGenerated = true;
-  } else {
-    checkPermittedSuffixes(caCertPath, names.slice(2));
+  const oldCa = dir.readFile(CA_CERT_FILE, CERT_FILE_BYTES);
+  const ca = inspectCertificate(oldCa);
+  const caKey = dir.readFile(CA_KEY_FILE, CERT_FILE_BYTES);
+  const caGenerated = !ca || !caKey;
+  if (ca && caKey) {
+    checkPermittedSuffixes(ca.text, names.slice(2));
+    if (!ca.cert.checkPrivateKey(crypto.createPrivateKey(caKey))) {
+      throw new Error(
+        "The existing portless CA and private key do not match. Restore the matching key or use a separate PORTLESS_STATE_DIR."
+      );
+    }
   }
 
-  if (
-    caGenerated ||
-    !fileExists(serverCertPath) ||
-    !fileExists(serverKeyPath) ||
-    !isCertValid(serverCertPath) ||
-    !isCertSignatureStrong(serverCertPath) ||
-    !isCertSansComplete(serverCertPath)
-  ) {
-    generateServerCert(stateDir);
-  } else {
-    // Repair a serial left root-owned by an older privileged start.
-    repairSerial(path.join(stateDir, "ca.srl"));
-  }
-
-  return {
-    certPath: serverCertPath,
-    keyPath: serverKeyPath,
-    caPath: caCertPath,
+  const paths = {
+    certPath: path.join(dir.canonical, SERVER_CERT_FILE),
+    keyPath: path.join(dir.canonical, SERVER_KEY_FILE),
+    caPath: path.join(dir.canonical, CA_CERT_FILE),
     caGenerated,
   };
+  const cert = inspectCertificate(dir.readFile(SERVER_CERT_FILE, CERT_FILE_BYTES));
+  const key = dir.readFile(SERVER_KEY_FILE, CERT_FILE_BYTES);
+  repairSerial(dir.entryPath("ca.srl"));
+  if (
+    !caGenerated &&
+    ca &&
+    cert &&
+    key &&
+    /DNS:\*\.local(?:,|$)/.test(cert.cert.subjectAltName ?? "") &&
+    cert.cert.verify(ca.cert.publicKey)
+  ) {
+    try {
+      if (cert.cert.checkPrivateKey(crypto.createPrivateKey(key))) return paths;
+    } catch {
+      // A damaged server key can be replaced without changing the root.
+    }
+  }
+
+  // OpenSSL creates files only inside a private staging directory. Publish
+  // completed pairs through the pinned state handle after signing succeeds.
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), "portless-certs-"));
+  try {
+    let signer = path.join(stage, CA_KEY_FILE);
+    let fd: number | undefined;
+    if (caGenerated || !oldCa) {
+      generateCA(stage, names);
+    } else {
+      fs.writeFileSync(path.join(stage, CA_CERT_FILE), oldCa);
+      const serial = dir.readFile("ca.srl", 1024);
+      if (serial) fs.writeFileSync(path.join(stage, "ca.srl"), serial);
+      if (process.platform === "win32") signer = dir.entryPath(CA_KEY_FILE);
+      else {
+        const opened = dir.openReadFile(CA_KEY_FILE, CERT_FILE_BYTES);
+        if (opened === null) throw new Error("Missing CA private key");
+        fd = opened;
+        signer = "/dev/stdin";
+      }
+    }
+    try {
+      generateServerCert(stage, signer, fd);
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+    const staged = (name: string) => fs.readFileSync(path.join(stage, name));
+    const root = staged(CA_CERT_FILE);
+    const server = staged(SERVER_CERT_FILE);
+    if (!new crypto.X509Certificate(server).verify(new crypto.X509Certificate(root).publicKey)) {
+      throw new Error("The new server certificate does not match the signing CA.");
+    }
+    if (caGenerated) {
+      dir.writeAtomicFile(CA_KEY_FILE, staged(CA_KEY_FILE), 0o600);
+      dir.writeAtomicFile(CA_CERT_FILE, root);
+      dir.removeFile(CA_TRUST_MARKER);
+      dir.removeEntryRecursive(HOST_CERTS_DIR);
+    }
+    dir.writeAtomicFile("ca.srl", staged("ca.srl"));
+    dir.writeAtomicFile(SERVER_KEY_FILE, staged(SERVER_KEY_FILE), 0o600);
+    dir.writeAtomicFile(SERVER_CERT_FILE, server);
+    return paths;
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 export type IsCATrustedOptions = {
@@ -1013,7 +976,7 @@ function installLinuxCA(stateDir: string, config: LinuxCATrustConfig): void {
       `The active CA bundle does not contain the portless CA after ${updateCommand}. Check the system trust configuration and retry portless trust.`
     );
   }
-  fs.unlinkSync(path.join(stateDir, CA_TRUST_REFRESH_PENDING));
+  withTrustedStateDir(stateDir, (dir) => dir.removeFile(CA_TRUST_REFRESH_PENDING));
 }
 
 /** Removal must check the actual source even while a refresh is pending. */
@@ -1240,7 +1203,6 @@ const MAX_PENDING_CERTIFICATES = 32;
 const MAX_DYNAMIC_CONTEXTS = 8;
 const DYNAMIC_BURST = 4;
 const DYNAMIC_REFILL_MS = 15_000;
-const CERT_FILE_BYTES = 64 * 1024;
 
 type CertificatePair = { cert: Buffer; key: Buffer };
 
@@ -1532,7 +1494,7 @@ export function trustCA(stateDir: string): TrustCAResult {
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   if (!fileExists(caCertPath)) {
     try {
-      generateCA(stateDir);
+      ensureCerts(stateDir);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

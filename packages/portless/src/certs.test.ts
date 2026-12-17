@@ -338,6 +338,8 @@ describe("ensureCerts", () => {
       ],
       { stdio: "pipe" }
     );
+    fs.chmodSync(cert, 0o644);
+    fs.chmodSync(key, 0o600);
     const previous = fs.readFileSync(cert);
     expect(ensureCerts(tmpDir, ["custom.test"]).caGenerated).toBe(false);
     expect(fs.readFileSync(cert)).toEqual(previous);
@@ -506,36 +508,48 @@ describe("ensureCerts", () => {
       vi.stubEnv("SUDO_UID", String(owner));
       vi.stubEnv("SUDO_GID", "5678");
       const uid = vi.spyOn(process, "getuid").mockReturnValue(0);
-      const seen: string[] = [];
+      const seen: number[] = [];
       const fchown = vi.spyOn(fs, "fchownSync").mockImplementation((fd, uid, gid) => {
-        if (uid === owner && gid === 5678 && fs.fstatSync(fd).isFile()) {
-          const data = Buffer.alloc(64);
-          let n;
-          try {
-            n = fs.readSync(fd, data, 0, data.length, 0);
-          } catch {
-            return;
-          }
-          seen.push(data.toString("utf8", 0, n));
-        }
+        if (uid === owner && gid === 5678 && fs.fstatSync(fd).isFile())
+          seen.push(fs.fstatSync(fd).ino);
       });
       try {
         const serial = path.join(tmpDir, "ca.srl");
         const { certPath, keyPath } = ensureCerts(tmpDir);
-        expect(seen).toContain(fs.readFileSync(serial, "utf8"));
+        expect(seen).toContain(fs.statSync(serial).ino);
         seen.length = 0;
         ensureCerts(tmpDir);
-        expect(seen).toContain(fs.readFileSync(serial, "utf8"));
-        fchown.mockClear();
+        expect(seen).toContain(fs.statSync(serial).ino);
+        seen.length = 0;
         const sni = registeredSNI(tmpDir, fs.readFileSync(certPath), fs.readFileSync(keyPath));
         await handshake(sni, "app.localhost");
-        expect(fchown).toHaveBeenCalledWith(expect.any(Number), owner, 5678);
+        expect(seen).toContain(fs.statSync(serial).ino);
       } finally {
         fchown.mockRestore();
         uid.mockRestore();
       }
     }
   );
+
+  it("keeps a valid identity and server key after failed renewal", () => {
+    const first = ensureCerts(tmpDir);
+    const ca = fs.readFileSync(first.caPath);
+    const key = fs.readFileSync(first.keyPath);
+    fs.rmSync(first.certPath);
+    fs.writeFileSync(path.join(tmpDir, "ca.srl"), "bad serial");
+    expect(() => ensureCerts(tmpDir)).toThrow("openssl failed");
+    expect(fs.readFileSync(first.caPath)).toEqual(ca);
+    expect(fs.readFileSync(first.keyPath)).toEqual(key);
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a linked server key before writing", () => {
+    const external = path.join(tmpDir, "external");
+    fs.writeFileSync(external, "keep");
+    fs.symlinkSync(external, path.join(tmpDir, "server-key.pem"));
+    expect(() => ensureCerts(tmpDir)).toThrow(/symlink/);
+    expect(fs.readFileSync(external, "utf8")).toBe("keep");
+    expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
+  });
 
   it("reuses existing certs on second call", () => {
     const first = ensureCerts(tmpDir);
