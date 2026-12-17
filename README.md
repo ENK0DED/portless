@@ -413,7 +413,11 @@ flowchart TD
 
 By default, outside LAN mode, the proxy and its HTTP redirect listener bind only to the IPv4 and IPv6 loopback addresses, `127.0.0.1` and `::1`. They do not accept connections through LAN, VPN, or other network interfaces.
 
-When portless itself returns an error (404 for an unknown host, 421 for a misdirected request, 502 when the app is unreachable, 508 for a request loop), browsers get a branded HTML page. Any client whose `Accept` header does not include `text/html`, such as curl or `fetch`, gets a small JSON body instead: `{"error":"bad_gateway","upstream":"myapp.localhost","message":"..."}`, where `error` is `not_found`, `misdirected_request`, `bad_gateway`, or `loop_detected` and `message` carries the hint (the target port and `portless list` for a 502, the `portless <name> your-command` registration command for a 404). Both representations send `Vary: Accept`. Responses from your own app are forwarded unchanged.
+When a registered app has a live owner but refuses the connection, Portless returns HTTP 503 with `Retry-After: 1` and the JSON error `starting` for API clients. This is a startup hint. A persistent refusal can also mean the app failed to start. Static aliases still return 502 on refusal.
+
+Portless marks its local unknown-host 404 and starting 503 responses with `X-Portless-Waiting: 1` and `Cache-Control: no-store`. For a browser GET without a body, the page checks the same URL with HEAD every one to five seconds for up to two minutes and reloads when the waiting state changes. Checks pause in hidden tabs. Portless never automatically resubmits a form or retries a POST.
+
+When portless itself returns an error (404 for an unknown host, 421 for a misdirected request, 502 for other upstream failures, 503 while starting, 508 for a request loop), browsers get a branded HTML page. Any client whose `Accept` header does not include `text/html`, such as curl or `fetch`, gets a small JSON body instead: `{"error":"bad_gateway","upstream":"myapp.localhost","message":"..."}`, where `error` is `not_found`, `misdirected_request`, `bad_gateway`, `starting`, or `loop_detected` and `message` carries the hint (the target port and `portless list` for a 502, the `portless <name> your-command` registration command for a 404). Both representations send `Vary: Accept`. Responses from your own app are forwarded unchanged.
 
 A hostname outside every configured suffix, for example a site a DNS blocklist points at 127.0.0.1, gets 421 Misdirected Request with no app list, so a misdirected client cannot read your route names. A public tunnel or Tailscale hostname whose path matches no route gets a plain 404 without the app list as well. Under a configured suffix, an unknown name gets the 404 page listing active apps with their uptime; with more than five apps the page adds a hostname filter and a "Newest first" toggle.
 
@@ -685,6 +689,20 @@ Portless keeps the child app bound to `127.0.0.1` by default, even when NetBird 
 
 Requires the NetBird CLI to be installed and connected, with Peer Expose enabled and allowed for the active peer.
 
+## Docker Compose
+
+Run these commands from a project with Docker Compose v2 and a `web` service that publishes an HTTP port.
+
+```bash
+portless compose -p shop up -d   # https://web.shop.localhost
+portless compose -p shop logs web
+portless compose -p shop down
+```
+
+Put Compose options such as `-f`, `-p`, `--profile` and `--env-file` before the subcommand. Use `portless compose up` each time you create containers. It maps published HTTP ports to stable loopback ports in the 14000 to 14999 range without editing your Compose file. Plain `docker compose up` can undo these mappings. A routed service supports one replica. In the foreground routes last until Compose exits. With `-d` or `--wait` they survive container restarts. Use `portless compose down` to remove them. Other subcommands pass through to Docker Compose. Set `PORTLESS=0` to bypass routing.
+
+The first routed port gets `<service>.<project>.<suffix>`. With several ports, each also gets `<container-port>.<service>.<project>.<suffix>`. Common database and cache ports, UDP and host networking stay unchanged. Set service labels to customize routing. Use `portless.name: site` to rename the service in URLs, `portless.ports: "3000,8080"` to select published container ports or `portless.enable: "0"` to opt out. Use `portless --name compose <cmd>` for an app named `compose`.
+
 ## Background apps
 
 Use `portless bg start` when a dev server should keep running after the shell command returns, such as agent workflows or long-lived local services:
@@ -779,7 +797,9 @@ portless trust                   # Add local CA to system trust store
 portless clean                   # Remove state, CA trust entry, and hosts block
 portless prune                   # Kill orphaned dev servers from crashed sessions
 portless completion <shell>      # Print shell completion script (bash, zsh, fish)
-portless mcp [--tools <profiles>] # Start a stdio MCP server for agents
+portless compose [options] up [args...] # Start a Docker Compose project with local routes
+portless compose [options] down  # Stop the project and remove its routes
+portless mcp [--tools <profiles>] [--elicit <categories>] [--require-elicitation] # Start a stdio MCP server for agents
 portless hosts sync              # Add routes to /etc/hosts (fixes Safari)
 portless hosts clean             # Remove portless entries from /etc/hosts
 
@@ -941,7 +961,7 @@ Command args can use exact placeholders `{PORT}`, `{HOST}`, and `{PORTLESS_URL}`
 
 Prefer `PORTLESS_SUFFIX` for new configuration. It accepts comma-separated single-label and dotted suffixes, preserves order, and removes duplicates. `PORTLESS_TLD` is only a compatibility alias and is ignored when `PORTLESS_SUFFIX` is set.
 
-> **Reserved names:** `run`, `get`, `url`, `alias`, `tunnel`, `hosts`, `list`, `ls`, `status`, `doctor`, `trust`, `clean`, `prune`, `proxy`, `bg`, `service`, `mcp`, and `completion` are subcommands and cannot be used as app names directly. Use `portless run <cmd>` to infer the name from your project, or `portless --name <name> <cmd>` to force any name including reserved ones.
+> **Reserved names:** `run`, `get`, `url`, `alias`, `compose`, `tunnel`, `hosts`, `list`, `ls`, `status`, `doctor`, `trust`, `clean`, `prune`, `proxy`, `bg`, `service`, `mcp`, and `completion` are subcommands and cannot be used as app names directly. Use `portless run <cmd>` to infer the name from your project, or `portless --name <name> <cmd>` to force any name including reserved ones.
 
 ## Shell completion
 
@@ -980,6 +1000,12 @@ Use `wait_for_app` with `name` and optionally `path`, `cwd`, `worktreePrefix` or
 The app port strategy has no typed argument: the CLI each tool runs reads `PORTLESS_APP_PORT_STRATEGY` and `PORTLESS_APP_PORT_RANGE` from the MCP server's environment, `bg_start` saves them, and the `appPortStrategy` and `appPortRange` config keys apply as usual. Tool arguments follow the CLI: `proxy_start` takes `suffix` (repeatable, like `--suffix`), `unprivileged`, `skipTrust`, and `routesCleanupInterval`; `list`, `get`, and the `bg` tools take `json`; `get`, `alias_add`, and the `bg` tools take `path`; `get` and `bg_start` take `worktreePrefix` (same as `--worktree-prefix`) and `noWorktree` (same as `--no-worktree`). `prune` stops the verified process group of an orphaned dev server, and `bg_stop` with `force` kills the recorded group. CLI wrappers also accept `cwd`, `extraArgs` (appended to the command), and `timeoutMs`. `extraArgs` rejects the sharing flags listed below, so an MCP agent cannot open a public URL.
 
 Left out on purpose: foreground dev servers (`run`), commands that may prompt for sudo or a TTY (`trust`, `clean`, `hosts`, `service`), `bg clean`, and every sharing mode (`--tunnel`, `--cloudflare`, `--tailscale`, `--tailscale-http`, `--funnel`, `--ngrok`, `--netbird`, and `tunnel map`). Start shared apps from a shell.
+
+**Confirming changes.** By default, clients that support form prompts ask before removing or forcibly replacing an alias, pruning, stopping the proxy, stopping or restarting a background app, or forcing a background start. Use `portless mcp --tools core,proxy --elicit all --require-elicitation` to include LAN proxy starts and reject gated calls when the client cannot prompt. Without `--require-elicitation`, such clients can still run the call. `--elicit` accepts `destructive` (default), `network`, both separated by a comma, `all` or `none`. The environment settings are `PORTLESS_MCP_ELICIT` and `PORTLESS_MCP_REQUIRE_ELICITATION=1`. Docker Compose is available only in the CLI.
+
+**Reading skills.** Every profile exposes `skill://portless/SKILL.md` and `skill://oauth/SKILL.md` through `resources/list` and `resources/read`. The server bundles both at build time. Clients using MCP `2025-11-25` or `2026-07-28` can discover the skills extension and use `skills/list`, `skills/get` and `resources/directory/read` for manifests, file sizes and SHA-256 digests.
+
+**Watching apps.** On MCP `2026-07-28`, use `server/discover` and `events/list` for the schemas of `route_changed` and `app_readiness_changed`. Call `events/poll` without a cursor to establish the current state, then pass the returned cursor to see changes. Alternatively, start `events/stream` and send `notifications/cancelled` with its request ID to stop it. Readiness takes an app `name` and checks TCP by default. Supply an HTTP `path` and optionally `expectedStatus` to check a response.
 
 ## Programmatic API
 

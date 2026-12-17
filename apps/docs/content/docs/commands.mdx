@@ -265,6 +265,12 @@ Opening the shared hostname in a browser shows a small portless app picker. Your
 
 Portless never modifies your app's HTML or response headers. The selection lives entirely in portless's own picker and redirect responses, so auth flows, cookies, and page content reach the browser untouched. Set `PORTLESS_MULTIPLEX=1` and `PORTLESS_LABEL=<label>` to enable multiplexing without the flags.
 
+## Waiting for an app
+
+When a registered app has a live owner but refuses the connection, Portless returns HTTP 503 with `Retry-After: 1` and the JSON error `starting` for API clients. This is a startup hint. A persistent refusal can also mean the app failed to start. Static aliases still return 502 on refusal.
+
+Portless marks its local unknown-host 404 and starting 503 responses with `X-Portless-Waiting: 1` and `Cache-Control: no-store`. For a browser GET without a body, the page checks the same URL with HEAD every one to five seconds for up to two minutes and reloads when the waiting state changes. Checks pause in hidden tabs. Portless never automatically resubmits a form or retries a POST.
+
 ## Get a service URL
 
 ```bash
@@ -410,6 +416,20 @@ portless prune --force
 Finds and stops orphaned dev server processes left behind by crashed portless sessions. When the CLI is killed with `kill -9` or crashes, the command it started can keep running. Portless records that command's process group and start time on the route, and `prune` (like the next `portless run`) stops the group, and only while its leader still has the recorded start time, so a reused process ID is never targeted. Use `--force` to send SIGKILL instead of SIGTERM. Process groups do not exist on Windows, so this recovery is Unix only.
 
 The proxy's background sweep never kills anything. It keeps such a route on file in the orphan state, and `portless list` and the dashboard show it (`"kind": "orphan"` in `portless list --json`) until you run or prune. The proxy does not serve an orphaned route: it checks route owners about once a second and answers 404 for the hostname as soon as the owner is gone, without writing the routes file. `prune` also removes dead background app entries without stopping live ones.
+
+## Docker Compose
+
+Run these commands from a project with Docker Compose v2 and a `web` service that publishes an HTTP port.
+
+```bash
+portless compose -p shop up -d   # https://web.shop.localhost
+portless compose -p shop logs web
+portless compose -p shop down
+```
+
+Put Compose options such as `-f`, `-p`, `--profile` and `--env-file` before the subcommand. Use `portless compose up` each time you create containers. It maps published HTTP ports to stable loopback ports in the 14000 to 14999 range without editing your Compose file. Plain `docker compose up` can undo these mappings. A routed service supports one replica. In the foreground routes last until Compose exits. With `-d` or `--wait` they survive container restarts. Use `portless compose down` to remove them. Other subcommands pass through to Docker Compose. Set `PORTLESS=0` to bypass routing.
+
+The first routed port gets `<service>.<project>.<suffix>`. With several ports, each also gets `<container-port>.<service>.<project>.<suffix>`. Common database and cache ports, UDP and host networking stay unchanged. Set service labels to customize routing. Use `portless.name: site` to rename the service in URLs, `portless.ports: "3000,8080"` to select published container ports or `portless.enable: "0"` to opt out. Use `portless --name compose <cmd>` for an app named `compose`.
 
 ## Background apps
 
@@ -621,7 +641,7 @@ When a command registers a route, it asks the running proxy to write the entry i
 ## MCP server
 
 ```bash
-portless mcp [--tools <profiles>]
+portless mcp [--tools <profiles>] [--elicit <categories>] [--require-elicitation]
 ```
 
 Starts a stdio MCP server using line-delimited JSON-RPC. The default `core` profile includes route listing, URL lookup, static alias management, read-only background app tools (`bg_list`, `bg_status`, `bg_logs`), proxy status, and profile discovery. Use comma-separated profiles: `background` adds `bg_start`, `bg_stop`, and `bg_restart`, `proxy` adds proxy start, stop, and status tools, `diagnostics` adds doctor, prune, and version tools, and `all` enables every tool. `wait_for_app` in the core profile waits for a registered loopback TCP listener. Supply `name`, an optional route `path` and `timeoutMs` (default 30000). It sends no HTTP requests. `get` accepts `active` and `port`, and `doctor` accepts `json`. Proxy start takes `suffix` (repeatable), `unprivileged`, `skipTrust`, `idleExit` in seconds and `routesCleanupInterval`. `get`, `wait_for_app` and `bg_start` take `worktreePrefix` (use this prefix instead of the detected branch name, in a linked worktree or not) and `noWorktree` (skip the prefix); the two cannot be combined. `prune` stops the verified process group of an orphaned dev server, and `bg_stop` with `force` kills the recorded group. Sharing modes, `tunnel map`, and `bg clean` are not exposed. `default` aliases `core`; `full` aliases `all`.
@@ -633,6 +653,12 @@ CLI tools accept `cwd`, `extraArgs` and `timeoutMs`. The `wait_for_app` tool acc
 ```
 
 If a route hostname will not resolve, the command that registered it warns instead of failing silently and points you to `portless hosts sync`.
+
+**Confirming changes.** By default, clients that support form prompts ask before removing or forcibly replacing an alias, pruning, stopping the proxy, stopping or restarting a background app, or forcing a background start. Use `portless mcp --tools core,proxy --elicit all --require-elicitation` to include LAN proxy starts and reject gated calls when the client cannot prompt. Without `--require-elicitation`, such clients can still run the call. `--elicit` accepts `destructive` (default), `network`, both separated by a comma, `all` or `none`. The environment settings are `PORTLESS_MCP_ELICIT` and `PORTLESS_MCP_REQUIRE_ELICITATION=1`. Docker Compose is available only in the CLI.
+
+**Reading skills.** Every profile exposes `skill://portless/SKILL.md` and `skill://oauth/SKILL.md` through `resources/list` and `resources/read`. The server bundles both at build time. Clients using MCP `2025-11-25` or `2026-07-28` can discover the skills extension and use `skills/list`, `skills/get` and `resources/directory/read` for manifests, file sizes and SHA-256 digests.
+
+**Watching apps.** On MCP `2026-07-28`, use `server/discover` and `events/list` for the schemas of `route_changed` and `app_readiness_changed`. Call `events/poll` without a cursor to establish the current state, then pass the returned cursor to see changes. Alternatively, start `events/stream` and send `notifications/cancelled` with its request ID to stop it. Readiness takes an app `name` and checks TCP by default. Supply an HTTP `path` and optionally `expectedStatus` to check a response.
 
 ## Bypass portless
 
