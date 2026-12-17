@@ -1176,17 +1176,12 @@ describe("trustCA", () => {
   });
 
   it("generates CA before attempting to trust when CA cert is missing", () => {
-    const originalPlatform = process.platform;
-    Object.defineProperty(process, "platform", { value: "freebsd" });
-    try {
-      const result = trustCA(tmpDir);
-      expect(result.trusted).toBe(false);
-      expect(result.error).toContain("Unsupported platform");
-      expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(true);
-      expect(fs.existsSync(path.join(tmpDir, "ca-key.pem"))).toBe(true);
-    } finally {
-      Object.defineProperty(process, "platform", { value: originalPlatform });
-    }
+    // Keep the real platform for filesystem ownership in Linux user namespaces.
+    const result = trustCA(tmpDir, "freebsd");
+    expect(result.trusted).toBe(false);
+    expect(result.error).toContain("Unsupported platform");
+    expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, "ca-key.pem"))).toBe(true);
   });
 
   it.skipIf(process.platform !== "darwin")(

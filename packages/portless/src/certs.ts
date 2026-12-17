@@ -1490,7 +1490,7 @@ function formatTrustError(err: unknown): string {
   return message;
 }
 
-export function trustCA(stateDir: string): TrustCAResult {
+export function trustCA(stateDir: string, platform = process.platform): TrustCAResult {
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   if (!fileExists(caCertPath)) {
     try {
@@ -1504,7 +1504,7 @@ export function trustCA(stateDir: string): TrustCAResult {
     }
   }
 
-  if (process.platform === "linux" && isWSL()) {
+  if (platform === "linux" && isWSL()) {
     const warnings: string[] = [];
     const errors: string[] = [];
     let trustedWindows = false;
@@ -1565,7 +1565,7 @@ export function trustCA(stateDir: string): TrustCAResult {
   }
 
   try {
-    if (process.platform === "darwin") {
+    if (platform === "darwin") {
       const isRoot = (process.getuid?.() ?? -1) === 0;
       if (isRoot) {
         execFileSync(
@@ -1593,7 +1593,7 @@ export function trustCA(stateDir: string): TrustCAResult {
       }
       writeTrustMarker(stateDir);
       return { trusted: true };
-    } else if (process.platform === "linux") {
+    } else if (platform === "linux") {
       const config = getLinuxCATrustConfig();
       if (!config?.certDir || !config.updateCommand) {
         return { trusted: false, error: linuxCATrustErrorMessage(caCertPath, config) };
@@ -1607,7 +1607,7 @@ export function trustCA(stateDir: string): TrustCAResult {
       }
       writeTrustMarker(stateDir);
       return warning ? { trusted: true, warning } : { trusted: true };
-    } else if (process.platform === "win32") {
+    } else if (platform === "win32") {
       trustWindowsCA(caCertPath);
       if (!isWindowsCATrusted(caCertPath))
         return {
@@ -1617,7 +1617,7 @@ export function trustCA(stateDir: string): TrustCAResult {
       writeTrustMarker(stateDir);
       return { trusted: true };
     }
-    return { trusted: false, error: `Unsupported platform: ${process.platform}` };
+    return { trusted: false, error: `Unsupported platform: ${platform}` };
   } catch (err: unknown) {
     return { trusted: false, error: formatTrustError(err) };
   }

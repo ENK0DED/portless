@@ -11,15 +11,15 @@ function writeStateMarkers(
   dir: string,
   options: { port?: number; tls?: boolean; tld?: string } = {}
 ): void {
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (options.port !== undefined) {
-    fs.writeFileSync(path.join(dir, "proxy.port"), String(options.port));
+    fs.writeFileSync(path.join(dir, "proxy.port"), String(options.port), { mode: 0o600 });
   }
   if (options.tls) {
-    fs.writeFileSync(path.join(dir, "proxy.tls"), "1");
+    fs.writeFileSync(path.join(dir, "proxy.tls"), "1", { mode: 0o600 });
   }
   if (options.tld !== undefined) {
-    fs.writeFileSync(path.join(dir, "proxy.tld"), options.tld);
+    fs.writeFileSync(path.join(dir, "proxy.tld"), options.tld, { mode: 0o600 });
   }
 }
 

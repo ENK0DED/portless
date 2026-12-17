@@ -133,8 +133,8 @@ async function stopChild(child: ReturnType<typeof spawn>): Promise<void> {
 }
 
 function writeJson(filePath: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n");
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
 }
 
 function nodePrintScript(text: string): string {
@@ -837,13 +837,14 @@ describe("CLI", () => {
     );
 
     it("outputs active routes as JSON", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
           { hostname: "myapp.localhost", port: 4100, pid: process.pid },
           { hostname: "redis.localhost", port: 6379, pid: 0 },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list", "--json"], {
@@ -875,13 +876,14 @@ describe("CLI", () => {
 
     it("includes registered_at in JSON only for routes that recorded it", () => {
       const registeredAt = Date.now() - 5 * 60_000;
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
           { hostname: "new.localhost", port: 4100, pid: process.pid, registeredAt },
           { hostname: "old.localhost", port: 4101, pid: process.pid },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list", "--json"], {
@@ -895,7 +897,7 @@ describe("CLI", () => {
     });
 
     it("shows uptime for apps in the human-readable list but not for aliases", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
@@ -907,7 +909,8 @@ describe("CLI", () => {
           },
           { hostname: "redis.localhost", port: 6379, pid: 0, registeredAt: Date.now() - 60_000 },
           { hostname: "legacy.localhost", port: 4102, pid: process.pid },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list"], { env: { PORTLESS_STATE_DIR: tmpDir } });
@@ -920,10 +923,11 @@ describe("CLI", () => {
     });
 
     it.each(["ls", "status"])("outputs JSON through the %s alias", (cmd) => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
-        JSON.stringify([{ hostname: "myapp.localhost", port: 4100, pid: process.pid }])
+        JSON.stringify([{ hostname: "myapp.localhost", port: 4100, pid: process.pid }]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run([cmd, "--json"], {
@@ -939,10 +943,11 @@ describe("CLI", () => {
     });
 
     it("outputs h2c protocol metadata in JSON", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
-        JSON.stringify([{ hostname: "grpc.localhost", port: 50051, pid: 0, protocol: "h2c" }])
+        JSON.stringify([{ hostname: "grpc.localhost", port: 50051, pid: 0, protocol: "h2c" }]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list", "--json"], {
@@ -964,12 +969,13 @@ describe("CLI", () => {
     });
 
     it("outputs path prefixes in JSON URLs", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
           { hostname: "api.localhost", port: 4100, pid: process.pid, pathPrefix: "/v1" },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list", "--json"], {
@@ -1003,7 +1009,7 @@ describe("CLI", () => {
               encoding: "utf-8",
             }
           );
-          fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
           fs.writeFileSync(
             path.join(tmpDir, "routes.json"),
             JSON.stringify([
@@ -1014,7 +1020,8 @@ describe("CLI", () => {
                 childPgid: pgid,
                 childStartTime: getProcessStartTime(pgid),
               },
-            ])
+            ]),
+            { mode: 0o600 }
           );
 
           const json = run(["list", "--json"], { env: { PORTLESS_STATE_DIR: tmpDir } });
@@ -1038,7 +1045,7 @@ describe("CLI", () => {
     );
 
     it("appends path prefixes to every sharing URL in text and JSON output", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
@@ -1054,7 +1061,8 @@ describe("CLI", () => {
             tunnelProvider: "cloudflare",
             netbirdUrl: "https://api.netbird.cloud",
           },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const textResult = run(["list"], { env: { PORTLESS_STATE_DIR: tmpDir } });
@@ -1083,7 +1091,7 @@ describe("CLI", () => {
     });
 
     it("prints path-qualified labels while pruning stale routes", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
@@ -1093,7 +1101,8 @@ describe("CLI", () => {
             pid: 999999,
             pathPrefix: "/v1",
           },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["prune"], {
@@ -1156,7 +1165,7 @@ describe("CLI", () => {
 
         try {
           writeMdnsShim(shimDir);
-          fs.writeFileSync(routesPath, JSON.stringify(routes(4101, 4102)));
+          fs.writeFileSync(routesPath, JSON.stringify(routes(4101, 4102)), { mode: 0o600 });
 
           const childEnv: Record<string, string | undefined> = { ...process.env };
           for (const key of Object.keys(childEnv)) {
@@ -1202,7 +1211,7 @@ describe("CLI", () => {
           }
           expect(countFileLines(mdnsLog, "start")).toBe(1);
 
-          fs.writeFileSync(routesPath, JSON.stringify(routes(4201, 4202)));
+          fs.writeFileSync(routesPath, JSON.stringify(routes(4201, 4202)), { mode: 0o600 });
           await new Promise((resolve) => setTimeout(resolve, 500));
 
           expect(countFileLines(mdnsLog, "start")).toBe(1);
@@ -3217,12 +3226,14 @@ describe("CLI", () => {
       it("reports a running proxy from its state files", async () => {
         const proxy = await startMockProxy();
         try {
-          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString());
-          fs.writeFileSync(path.join(tmpDir, "proxy.pid"), proxy.child.pid!.toString());
-          fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1");
-          fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "localhost\ntest\n");
-          fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1");
-          fs.writeFileSync(path.join(tmpDir, "proxy.wildcard"), "1");
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString(), { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.pid"), proxy.child.pid!.toString(), {
+            mode: 0o600,
+          });
+          fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1", { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "localhost\ntest\n", { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1", { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.wildcard"), "1", { mode: 0o600 });
           const env = statusEnv();
 
           expect(JSON.parse(run(["proxy", "status", "--json"], { env }).stdout)).toEqual({
@@ -3256,8 +3267,8 @@ describe("CLI", () => {
       it("reports LAN mode and the LAN IP from the persisted marker", async () => {
         const proxy = await startMockProxy();
         try {
-          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString());
-          fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString(), { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
           const status = JSON.parse(
             run(["proxy", "status", "--json"], { env: statusEnv() }).stdout
           );
@@ -3285,7 +3296,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         const { status, stderr } = run(["proxy", "start", "--lan"], {
           env: { PORTLESS_STATE_DIR: tmpDir },
@@ -3324,7 +3335,7 @@ describe("CLI", () => {
         PORTLESS_HTTPS: "0",
         PORTLESS_UNPRIVILEGED: envValue,
       };
-      fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1");
+      fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1", { mode: 0o600 });
 
       try {
         const start = run(["proxy", "start"], { env });
@@ -3353,7 +3364,7 @@ describe("CLI", () => {
         const proxyPort = await getFreePort();
         const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), "portless-empty-path-"));
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+        fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
 
         try {
           const { status, stderr } = run(["proxy", "start"], {
@@ -3381,7 +3392,7 @@ describe("CLI", () => {
         PORTLESS_HTTPS: "0",
       };
 
-      fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+      fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
 
       try {
         const { status, stdout } = run(["myapp", "node", "-e", "process.exit(0)"], { env });
@@ -3478,9 +3489,9 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
-        fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "local");
-        fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
+        fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "local", { mode: 0o600 });
+        fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
         writeExpoShim(shimDir);
 
         const { status } = run(["run", "--name", "mobile", "--app-port", "4567", "expo", "start"], {
@@ -3576,7 +3587,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         writeRsbuildShim(shimDir);
 
@@ -3640,12 +3651,12 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
         if (opts.tls !== false) {
-          fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1");
+          fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1", { mode: 0o600 });
         }
         if (opts.writeCaPem !== false) {
-          fs.writeFileSync(path.join(tmpDir, "ca.pem"), TEST_CA_PEM);
+          fs.writeFileSync(path.join(tmpDir, "ca.pem"), TEST_CA_PEM, { mode: 0o600 });
         }
 
         const capturePath = path.join(tmpDir, "capture.json");
@@ -3724,7 +3735,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         const { status, stdout, stderr } = run(
           [
@@ -3825,8 +3836,8 @@ describe("CLI", () => {
     });
 
     it("prints service info as JSON", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "443");
-      fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "443", { mode: 0o600 });
+      fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1", { mode: 0o600 });
 
       const { status, stdout } = run(["get", "backend", "--json"], { env: getEnv() });
 
@@ -3843,7 +3854,7 @@ describe("CLI", () => {
     });
 
     it("prints service URL with a path prefix", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
 
       const { status, stdout } = run(["get", "backend", "--path", "/api"], { env: getEnv() });
 
@@ -3852,7 +3863,7 @@ describe("CLI", () => {
     });
 
     it("prints service JSON with a path prefix from PORTLESS_PATH", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
 
       const { status, stdout } = run(["get", "backend", "--json"], {
         env: { ...getEnv(), PORTLESS_PATH: "/api" },
@@ -3867,7 +3878,7 @@ describe("CLI", () => {
     });
 
     it("prints service info as JSON through the url alias", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
 
       const { status, stdout } = run(["url", "backend", "--json"], { env: getEnv() });
 
@@ -4064,8 +4075,8 @@ describe("CLI", () => {
         const start2 = run(["proxy", "start"], { env: otherEnv });
         expect(start2.status).toBe(0);
         const otherPid = fs.readFileSync(path.join(otherDir, "proxy.pid"), "utf-8").trim();
-        fs.writeFileSync(path.join(tmpDir, "proxy.pid"), otherPid);
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(otherPort));
+        fs.writeFileSync(path.join(tmpDir, "proxy.pid"), otherPid, { mode: 0o600 });
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(otherPort), { mode: 0o600 });
 
         const stop = run(["proxy", "stop", "-p", String(testPort)], { env: proxyEnv() });
         expect(stop.status).toBe(0);
@@ -4088,8 +4099,8 @@ describe("CLI", () => {
     it("clears a dead proxy's state when stopping another port", async () => {
       const deadPort = await getFreePort();
       const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
-      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), String(deadPid));
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(deadPort));
+      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), String(deadPid), { mode: 0o600 });
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(deadPort), { mode: 0o600 });
 
       const stop = run(["proxy", "stop", "-p", String(testPort)], { env: proxyEnv() });
       expect(stop.status).toBe(0);
@@ -4458,7 +4469,8 @@ describe("CLI", () => {
 
         fs.writeFileSync(
           new RouteStore(tmpDir).getRoutesPath(),
-          JSON.stringify([{ hostname: "foreign.localhost", port: backendPort, pid: 1 }])
+          JSON.stringify([{ hostname: "foreign.localhost", port: backendPort, pid: 1 }]),
+          { mode: 0o600 }
         );
         expect(await waitFor(async () => (await status("foreign.localhost")) === 200, 3000)).toBe(
           true
@@ -4697,7 +4709,7 @@ describe("CLI", () => {
       const atomicWrite = (routes: unknown[]): void => {
         const routesPath = path.join(tmpDir, "routes.json");
         const tempPath = path.join(tmpDir, `routes.json.tmp-test-${Date.now()}`);
-        fs.writeFileSync(tempPath, JSON.stringify(routes));
+        fs.writeFileSync(tempPath, JSON.stringify(routes), { mode: 0o600 });
         fs.renameSync(tempPath, routesPath);
       };
 
@@ -5068,8 +5080,9 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
-        if (options.lan) fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
+        if (options.lan)
+          fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
         fs.writeFileSync(
           path.join(tmpDir, "package.json"),
           JSON.stringify({
@@ -5253,7 +5266,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
         fs.writeFileSync(
           path.join(tmpDir, "package.json"),
           JSON.stringify({
@@ -5343,7 +5356,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         const captureScriptPath = path.join(shimDir, "capture-vite.js");
         fs.writeFileSync(
@@ -5441,7 +5454,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         const captureScriptPath = path.join(shimDir, "capture-bun-native.js");
         fs.writeFileSync(
@@ -5559,8 +5572,10 @@ describe("CLI", () => {
               }
             });
           });
-          fs.mkdirSync(stateDir, { recursive: true });
-          fs.writeFileSync(path.join(stateDir, "proxy.port"), proxyPort.toString());
+          fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+          fs.writeFileSync(path.join(stateDir, "proxy.port"), proxyPort.toString(), {
+            mode: 0o600,
+          });
 
           if (process.platform === "win32") {
             fs.writeFileSync(path.join(shimDir, "pnpm.cmd"), "@echo off\r\nexit /b 0\r\n");
@@ -6103,7 +6118,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
             if (addr && typeof addr !== "string") resolve(addr.port);
           });
         });
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
         writeNgrokShim(binDir);
 
         const { status, stdout, stderr } = run(
@@ -6155,7 +6170,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
             }
           });
         });
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
         writeCloudflaredShim(binDir);
 
         const capturePath = path.join(tmpDir, "capture.json");
@@ -6244,8 +6259,8 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
             if (addr && typeof addr !== "string") resolve(addr.port);
           });
         });
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
-        fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "localhost\ntest\n");
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
+        fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "localhost\ntest\n", { mode: 0o600 });
         writeCloudflaredShim(binDir, "https://tunnel.trycloudflare.com");
 
         const viteDir = path.join(appDir, "node_modules", "vite");
@@ -6745,7 +6760,7 @@ describe("worktree prefix surface", { timeout: 30_000 }, () => {
     });
 
     beforeEach(() => {
-      fs.writeFileSync(path.join(stateDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(stateDir, "proxy.port"), "1355", { mode: 0o600 });
     });
 
     it("applies --worktree-prefix outside a git checkout", () => {
