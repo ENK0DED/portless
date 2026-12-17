@@ -14,6 +14,7 @@
 /** Commands in `portless --help` that deliberately have no MCP tool. */
 export const OMITTED_COMMANDS: Record<string, string> = {
   portless: "zero-arg and named mode run foreground dev servers",
+  "portless compose": "manages Docker Compose services from a shell",
   "portless run": "runs a foreground dev server",
   "portless mcp": "the MCP server itself",
   "portless service install": "may prompt for sudo",
@@ -58,6 +59,31 @@ export const OMITTED_FLAGS: Record<string, Record<string, string>> = {
 
 declare const __VERSION__: string;
 
+import { randomUUID } from "node:crypto";
+import { SKILLS_EXTENSION, skillResponse } from "./mcp-skills.js";
+import {
+  buildElicitationDecisionRefusal,
+  buildElicitationRefusal,
+  buildModernInputRequiredResult,
+  createRequestStateSigner,
+  decideElicitationGate,
+  DEFAULT_ELICIT_CATEGORIES,
+  ELICIT_CATEGORY_VALUES,
+  ElicitationProtocolError,
+  hasForbiddenInternalFlag,
+  missingElicitationCapabilityData,
+  parseElicitCategories,
+  parseElicitDecision,
+  type ConfirmationPrompt,
+  type ElicitationCategory,
+} from "./mcp-elicitation.js";
+import {
+  createEventManager,
+  ERROR_EVENT_UNSUPPORTED,
+  EVENTS_EXTENSION_CAPABILITY,
+  EVENTS_EXTENSION_ID,
+  EventProtocolError,
+} from "./mcp-events.js";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import * as net from "node:net";
@@ -70,7 +96,22 @@ import { isWindows, killTree } from "./cli-utils.js";
 
 const VERSION = typeof __VERSION__ === "string" ? __VERSION__ : "0.0.0";
 
-const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MODERN_PROTOCOL_VERSIONS = ["2026-07-28"] as const;
+const LEGACY_PROTOCOL_VERSIONS: readonly string[] = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
+const META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
+const META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
+const META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+const ERROR_UNSUPPORTED_PROTOCOL_VERSION = -32022;
+const DISCOVER_CACHE_TTL_MS = 3_600_000;
+const TOOLS_CACHE_TTL_MS = 300_000;
+const SERVER_INFO = { name: "portless", title: "Portless", version: VERSION };
+const ERROR_MISSING_CLIENT_CAPABILITY = -32021;
 const DEFAULT_TIMEOUT_MS = 120000;
 const PAGE_SIZE = 64;
 
@@ -735,6 +776,10 @@ function pushBgWait(argv: string[], args: Record<string, unknown>): void {
 /** Build the CLI argv (without node/script path, without cwd/timeoutMs) for a child-run tool. */
 export function buildArgv(toolName: string, args: Record<string, unknown>): string[] {
   const extraArgs = validateShared(args);
+  const forbiddenFlag = hasForbiddenInternalFlag(extraArgs);
+  if (forbiddenFlag) {
+    fail(`extraArgs must not include internal CLI flag ${forbiddenFlag}`);
+  }
   const argv: string[] = [];
 
   switch (toolName) {
@@ -802,6 +847,17 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       break;
     }
     case "proxy_stop": {
+      if (
+        extraArgs.some(
+          (token) =>
+            token === "--port" ||
+            token === "-p" ||
+            token.startsWith("--port=") ||
+            token.startsWith("-p=")
+        )
+      ) {
+        fail("extraArgs must not include --port or -p. Use the port argument");
+      }
       const port = readPort(args, "port", false);
       argv.push("proxy", "stop");
       if (port !== undefined) argv.push("-p", String(port));
@@ -979,12 +1035,135 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function errorResponse(id: unknown, code: number, message: string): Record<string, unknown> {
-  return { jsonrpc: "2.0", id, error: { code, message } };
+function errorResponse(
+  id: unknown,
+  code: number,
+  message: string,
+  data?: unknown
+): Record<string, unknown> {
+  return { jsonrpc: "2.0", id, error: { code, message, ...(data !== undefined ? { data } : {}) } };
 }
 
 function resultResponse(id: unknown, result: Record<string, unknown>): Record<string, unknown> {
   return { jsonrpc: "2.0", id, result };
+}
+
+type RequestEra =
+  | { kind: "modern"; version: string; clientCapabilities: Record<string, unknown> }
+  | { kind: "legacy"; clientCapabilities: Record<string, unknown> }
+  | { kind: "error"; response: Record<string, unknown> };
+
+type ValidRequestEra = Exclude<RequestEra, { kind: "error" }>;
+
+function isModernMessage(message: Record<string, unknown>): boolean {
+  if (message.method === "server/discover") return true;
+  const params = message.params;
+  if (!isObject(params)) return false;
+  const meta = params._meta;
+  if (!isObject(meta)) return false;
+  return (
+    Object.prototype.hasOwnProperty.call(meta, META_PROTOCOL_VERSION) ||
+    Object.prototype.hasOwnProperty.call(meta, META_CLIENT_CAPABILITIES)
+  );
+}
+
+function isRequestId(value: unknown): value is string | number {
+  return typeof value === "string" || (typeof value === "number" && Number.isInteger(value));
+}
+
+function resolveRequestEra(
+  message: Record<string, unknown>,
+  id: unknown,
+  params: unknown,
+  legacyClientCapabilities: Record<string, unknown>
+): RequestEra {
+  if (params !== undefined && !isObject(params)) {
+    return { kind: "error", response: errorResponse(id, -32602, "params must be an object") };
+  }
+  const meta = params?._meta;
+  if (meta !== undefined && !isObject(meta)) {
+    return { kind: "error", response: errorResponse(id, -32602, "_meta must be an object") };
+  }
+  if (isModernMessage(message)) {
+    if (message.jsonrpc !== "2.0") {
+      return {
+        kind: "error",
+        response: errorResponse(null, -32600, 'Invalid Request: jsonrpc must be "2.0"'),
+      };
+    }
+    if (!isRequestId(id)) {
+      return {
+        kind: "error",
+        response: errorResponse(null, -32600, "Invalid Request: id must be a string or integer"),
+      };
+    }
+    const requested = meta?.[META_PROTOCOL_VERSION];
+    if (typeof requested !== "string" || requested.length === 0) {
+      return {
+        kind: "error",
+        response: errorResponse(
+          id,
+          -32602,
+          "Missing or invalid _meta['io.modelcontextprotocol/protocolVersion']"
+        ),
+      };
+    }
+    if (!isObject(meta?.[META_CLIENT_CAPABILITIES])) {
+      return {
+        kind: "error",
+        response: errorResponse(
+          id,
+          -32602,
+          "Missing or invalid _meta['io.modelcontextprotocol/clientCapabilities']"
+        ),
+      };
+    }
+    const clientInfo = meta?.[META_CLIENT_INFO];
+    if (
+      clientInfo !== undefined &&
+      (!isObject(clientInfo) ||
+        typeof clientInfo.name !== "string" ||
+        typeof clientInfo.version !== "string")
+    ) {
+      return {
+        kind: "error",
+        response: errorResponse(id, -32602, "Invalid _meta['io.modelcontextprotocol/clientInfo']"),
+      };
+    }
+    if (!(MODERN_PROTOCOL_VERSIONS as readonly string[]).includes(requested)) {
+      return {
+        kind: "error",
+        response: errorResponse(
+          id,
+          ERROR_UNSUPPORTED_PROTOCOL_VERSION,
+          "Unsupported protocol version",
+          {
+            supported: [...MODERN_PROTOCOL_VERSIONS],
+            requested,
+          }
+        ),
+      };
+    }
+    return {
+      kind: "modern",
+      version: requested,
+      clientCapabilities: meta[META_CLIENT_CAPABILITIES] as Record<string, unknown>,
+    };
+  }
+  return { kind: "legacy", clientCapabilities: legacyClientCapabilities };
+}
+
+function formatResult(
+  era: ValidRequestEra,
+  payload: Record<string, unknown>
+): Record<string, unknown> {
+  if (era.kind !== "modern") return payload;
+  const existingMeta = isObject(payload._meta) ? payload._meta : {};
+  return {
+    resultType: "complete",
+    ...payload,
+    _meta: { ...existingMeta, [META_SERVER_INFO]: SERVER_INFO },
+  };
 }
 
 function probeLoopback(port: number, signal: AbortSignal): Promise<boolean> {
@@ -1046,19 +1225,75 @@ async function waitForApp(
 export function createServer(
   profiles: string[],
   run: Runner = runChild,
-  probe: Probe = probeLoopback
+  probe: Probe = probeLoopback,
+  options: {
+    emit?: (message: Record<string, unknown>) => void;
+    elicitCategories?: ReadonlySet<ElicitationCategory>;
+    requireElicitation?: boolean;
+    elicitationTimeoutMs?: number;
+  } = {}
 ): {
   handleLine(line: string): Promise<Record<string, unknown> | Record<string, unknown>[] | null>;
   readonly shutdown: boolean;
+  endInput(): void;
   abort(): void;
 } {
   let shutdown = false;
+  let inputClosed = false;
+  const emit = options.emit ?? (() => {});
+  const elicitCategories = options.elicitCategories ?? new Set(DEFAULT_ELICIT_CATEGORIES);
+  const requireElicitation = options.requireElicitation === true;
+  const elicitationTimeoutMs = options.elicitationTimeoutMs ?? 60_000;
+  const requestStateSigner = createRequestStateSigner(elicitationTimeoutMs);
+  const events = createEventManager({ emit });
+  let legacyProtocolVersion = LEGACY_PROTOCOL_VERSIONS[0];
+  let legacyClientCapabilities: Record<string, unknown> = {};
+  const prompts = new Map<string, (result?: unknown) => void>();
+
+  function endInput() {
+    inputClosed = true;
+    for (const cancel of prompts.values()) cancel();
+  }
+
+  function requestLegacyElicitation(
+    prompt: ConfirmationPrompt,
+    signal: AbortSignal
+  ): Promise<"approve" | "decline" | "cancel"> {
+    if (signal.aborted || inputClosed) return Promise.resolve("cancel");
+    const id = `srv-${randomUUID()}`;
+    return new Promise((resolve) => {
+      const cancel = () => finish();
+      const timer = setTimeout(cancel, elicitationTimeoutMs);
+      function finish(result?: unknown) {
+        clearTimeout(timer);
+        prompts.delete(id);
+        signal.removeEventListener("abort", cancel);
+        try {
+          resolve(parseElicitDecision(result));
+        } catch {
+          resolve("cancel");
+        }
+      }
+      prompts.set(id, finish);
+      signal.addEventListener("abort", cancel, { once: true });
+      emit({
+        jsonrpc: "2.0",
+        id,
+        method: "elicitation/create",
+        params: { ...(legacyProtocolVersion === "2025-11-25" ? { mode: "form" } : {}), ...prompt },
+      });
+    });
+  }
+
   const active = new Map<unknown, { controller: AbortController; tool: string }>();
   let mutations = Promise.resolve();
   let reads = 0;
   const abort = (onlyWaits = false) => {
+    endInput();
+    events.shutdown();
     for (const request of active.values()) {
-      if (!onlyWaits || request.tool === "wait_for_app") request.controller.abort();
+      if (!onlyWaits || request.tool === "wait_for_app" || request.tool.startsWith("events/"))
+        request.controller.abort();
     }
   };
   const enabled = new Set<string>();
@@ -1072,28 +1307,117 @@ export function createServer(
     }
   }
 
+  const lookup: string[] = [];
+  if (enabled.has("get")) lookup.push("the get tool to find an app's URL");
+  if (enabled.has("wait_for_app")) lookup.push("wait_for_app to wait for a registered listener");
+  if (enabled.has("list")) lookup.push("the list tool to see active routes");
+  const instructions = [
+    "Read the bundled portless and oauth skills via skills/list or resources/list.",
+    `Portless MCP server. Active profiles: ${profiles.join(", ")}.`,
+    lookup.length > 0 ? `Use ${lookup.join(", ")}.` : "",
+    enabled.has("bg_start")
+      ? "Use the bg_start tool for long-lived servers; foreground dev servers still start with `portless run <cmd>` in a shell."
+      : "Start dev servers with `portless run <cmd>` in a shell; MCP does not run them.",
+    enabled.has("tools_profiles")
+      ? "Call the tools_profiles tool to see other tool profiles, such as background for starting and stopping background apps."
+      : "",
+  ]
+    .filter((part) => part.length > 0)
+    .join(" ");
   async function handleRequest(
     message: Record<string, unknown>
   ): Promise<Record<string, unknown> | null> {
     const id = message.id;
     const hasId = Object.prototype.hasOwnProperty.call(message, "id");
     const method = message.method;
+    if (method === undefined && hasId && ("result" in message || "error" in message)) {
+      if (typeof id === "string")
+        prompts.get(id)?.("error" in message ? undefined : message.result);
+      return null;
+    }
     if (typeof method !== "string") {
       return hasId ? errorResponse(id, -32600, "Invalid request: missing method") : null;
     }
     if (!hasId) {
       if (method === "notifications/cancelled" && isObject(message.params)) {
         const requestId = message.params.requestId;
-        if (typeof requestId === "string" || typeof requestId === "number")
+        if (typeof requestId === "string") prompts.get(requestId)?.();
+        if (isRequestId(requestId)) {
           active.get(requestId)?.controller.abort();
+          events.cancelStream(requestId);
+        }
       }
       return null;
     }
 
     const params = message.params;
-
+    const era = resolveRequestEra(message, id, params, legacyClientCapabilities);
+    if (era.kind === "error") return era.response;
+    const modern = era.kind === "modern";
+    const reply = (payload: Record<string, unknown>) =>
+      resultResponse(id, formatResult(era, payload));
+    const catalog = (payload: Record<string, unknown>, extension = false) =>
+      reply(
+        modern || extension
+          ? { ...payload, resultType: "complete", ttlMs: TOOLS_CACHE_TTL_MS, cacheScope: "public" }
+          : payload
+      );
+    if (isRequestId(id) && (active.has(id) || events.hasStream(id)))
+      return errorResponse(id, -32600, "Duplicate active request ID");
+    if (method.startsWith("events/") && modern && isRequestId(id)) {
+      const controller = new AbortController();
+      active.set(id, { controller, tool: method });
+      try {
+        switch (method) {
+          case "events/list":
+            return reply(events.listEvents(isObject(params) ? params.cursor : undefined));
+          case "events/poll": {
+            const result = await events.pollEvents(params);
+            return controller.signal.aborted ? null : reply(result);
+          }
+          case "events/stream":
+            await events.streamEvents(id, params, controller.signal);
+            return null;
+          case "events/subscribe":
+          case "events/unsubscribe":
+            return errorResponse(
+              id,
+              ERROR_EVENT_UNSUPPORTED,
+              "Webhook delivery is not supported over stdio. Use poll or push delivery.",
+              { deliveryMode: "webhook" }
+            );
+          default:
+            return errorResponse(id, -32601, `Method not found: ${method}`);
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return null;
+        if (error instanceof EventProtocolError)
+          return errorResponse(id, error.code, error.message, error.data);
+        return errorResponse(id, -32603, `Failed to read events: ${(error as Error).message}`);
+      } finally {
+        active.delete(id);
+      }
+    }
+    const skill = skillResponse(method, params);
+    if (skill)
+      return "error" in skill
+        ? errorResponse(id, -32602, skill.error)
+        : catalog(skill.payload, skill.extension);
     switch (method) {
+      case "server/discover":
+        return reply({
+          supportedVersions: [...MODERN_PROTOCOL_VERSIONS],
+          capabilities: {
+            tools: {},
+            resources: {},
+            extensions: { ...SKILLS_EXTENSION, [EVENTS_EXTENSION_ID]: EVENTS_EXTENSION_CAPABILITY },
+          },
+          instructions,
+          ttlMs: DISCOVER_CACHE_TTL_MS,
+          cacheScope: "public",
+        });
       case "initialize": {
+        if (modern) return errorResponse(id, -32601, "Method not found: initialize");
         if (params !== undefined && !isObject(params)) {
           return errorResponse(id, -32602, "params must be an object");
         }
@@ -1102,35 +1426,24 @@ export function createServer(
           return errorResponse(id, -32602, "protocolVersion must be a string");
         }
         const version =
-          typeof requested === "string" && PROTOCOL_VERSIONS.includes(requested)
+          typeof requested === "string" && LEGACY_PROTOCOL_VERSIONS.includes(requested)
             ? requested
-            : PROTOCOL_VERSIONS[0];
-        const lookup: string[] = [];
-        if (enabled.has("get")) lookup.push("the get tool to find an app's URL");
-        if (enabled.has("wait_for_app"))
-          lookup.push("wait_for_app to wait for a registered listener");
-        if (enabled.has("list")) lookup.push("the list tool to see active routes");
-        const instructions = [
-          `Portless MCP server. Active profiles: ${profiles.join(", ")}.`,
-          lookup.length > 0 ? `Use ${lookup.join(", ")}.` : "",
-          enabled.has("bg_start")
-            ? "Use the bg_start tool for long-lived servers; foreground dev servers still start with `portless run <cmd>` in a shell."
-            : "Start dev servers with `portless run <cmd>` in a shell; MCP does not run them.",
-          enabled.has("tools_profiles")
-            ? "Call the tools_profiles tool to see other tool profiles, such as background for starting and stopping background apps."
-            : "",
-        ]
-          .filter((part) => part.length > 0)
-          .join(" ");
+            : LEGACY_PROTOCOL_VERSIONS[0];
+        legacyProtocolVersion = version;
+        legacyClientCapabilities = isObject(params?.capabilities) ? params.capabilities : {};
         return resultResponse(id, {
           protocolVersion: version,
-          capabilities: { tools: {} },
-          serverInfo: { name: "portless", title: "Portless", version: VERSION },
+          capabilities: {
+            tools: {},
+            resources: {},
+            ...(version === "2025-11-25" ? { extensions: SKILLS_EXTENSION } : {}),
+          },
+          serverInfo: SERVER_INFO,
           instructions,
         });
       }
       case "ping":
-        return resultResponse(id, {});
+        return modern ? errorResponse(id, -32601, "Method not found: ping") : reply({});
       case "tools/list": {
         if (params !== undefined && !isObject(params)) {
           return errorResponse(id, -32602, "params must be an object");
@@ -1150,7 +1463,7 @@ export function createServer(
         const slice = page.slice(start, start + PAGE_SIZE);
         const result: Record<string, unknown> = { tools: slice };
         if (start + PAGE_SIZE < page.length) result.nextCursor = String(start + PAGE_SIZE);
-        return resultResponse(id, result);
+        return catalog(result);
       }
       case "tools/call": {
         if (!isObject(params)) {
@@ -1168,8 +1481,7 @@ export function createServer(
         const def = TOOLS.find((tool) => tool.name === toolName);
         if (!def) return errorResponse(id, -32602, `Unknown tool: ${toolName}`);
         if (!enabled.has(toolName)) {
-          return resultResponse(
-            id,
+          return reply(
             toolErrorResult(
               `Tool ${toolName} is not enabled. Restart with portless mcp --tools all or add a profile that includes it.`
             )
@@ -1182,8 +1494,7 @@ export function createServer(
           .sort();
         if (unknown.length > 0) {
           const own = accepted.filter((key) => !SHARED_FIELDS.includes(key)).join(", ") || "none";
-          return resultResponse(
-            id,
+          return reply(
             toolErrorResult(
               `Unknown argument(s) for ${toolName}: ${unknown.join(", ")}. Tool arguments: ${own}.`
             )
@@ -1205,7 +1516,7 @@ export function createServer(
                   `${profile.name}: ${profile.description} (${profile.toolCount} tools), ${profile.usage}`
               ),
             ].join("\n");
-            return resultResponse(id, {
+            return reply({
               content: [{ type: "text", text }],
               structuredContent: { activeProfiles: profiles, profiles: summaries },
               isError: false,
@@ -1215,13 +1526,53 @@ export function createServer(
           const cwd = typeof args.cwd === "string" ? args.cwd : process.cwd();
           const timeoutMs =
             typeof args.timeoutMs === "number" ? args.timeoutMs : DEFAULT_TIMEOUT_MS;
-          if (active.has(id)) return errorResponse(id, -32600, "Duplicate active request ID");
+
           const readOnly = def.annotations.readOnlyHint;
           if (active.size >= 40 || (readOnly && reads >= 8)) {
-            return resultResponse(
-              id,
+            return reply(
               toolErrorResult("Too many pending calls. Retry after an active call completes.")
             );
+          }
+          const gate = decideElicitationGate({
+            toolName,
+            args,
+            argv,
+            categories: elicitCategories,
+            requireElicitation,
+            clientCapabilities:
+              modern || ["2025-11-25", "2025-06-18"].includes(legacyProtocolVersion)
+                ? era.clientCapabilities
+                : {},
+          });
+          if (gate.kind === "unsupported_blocked") {
+            if (modern)
+              return errorResponse(
+                id,
+                ERROR_MISSING_CLIENT_CAPABILITY,
+                "Missing required client capability",
+                missingElicitationCapabilityData()
+              );
+            return reply(buildElicitationRefusal("unsupported", gate.message));
+          }
+          if (modern && params.requestState !== undefined && gate.kind !== "needs_confirmation")
+            return errorResponse(id, -32602, "Unexpected requestState for this tool call");
+          if (gate.kind === "needs_confirmation" && modern) {
+            const ask = () => {
+              const key = `confirm_${randomUUID()}`;
+              const state = requestStateSigner.issue({ key, toolName, args });
+              return reply(buildModernInputRequiredResult(key, gate, state));
+            };
+            if (params.requestState === undefined) return ask();
+            if (typeof params.requestState !== "string")
+              return errorResponse(id, -32602, "params.requestState must be a string");
+            const { key } = requestStateSigner.verifyAndConsume(params.requestState, {
+              toolName,
+              args,
+            });
+            if (!isObject(params.inputResponses) || !(key in params.inputResponses)) return ask();
+            const decision = parseElicitDecision(params.inputResponses[key]);
+            if (decision !== "approve")
+              return reply(buildElicitationDecisionRefusal(decision, gate.message));
           }
           const controller = new AbortController();
           const signal = controller.signal;
@@ -1229,6 +1580,12 @@ export function createServer(
           if (readOnly) reads++;
           const execute = async () => {
             if (signal.aborted) return null;
+            if (gate.kind === "needs_confirmation" && !modern) {
+              const { message, requestedSchema } = gate;
+              const decision = await requestLegacyElicitation({ message, requestedSchema }, signal);
+              if (signal.aborted) return null;
+              if (decision !== "approve") return buildElicitationDecisionRefusal(decision, message);
+            }
             if (toolName === "wait_for_app") {
               const timeout = typeof args.timeoutMs === "number" ? args.timeoutMs : 30000;
               return waitForApp(argv, cwd, timeout, signal, run, probe);
@@ -1246,7 +1603,7 @@ export function createServer(
                 () => undefined
               );
             const result = await pending;
-            return !result || signal.aborted ? null : resultResponse(id, result);
+            return !result || signal.aborted ? null : reply(result);
           } catch (error) {
             if (signal.aborted) return null;
             throw error;
@@ -1255,8 +1612,10 @@ export function createServer(
             if (readOnly) reads--;
           }
         } catch (error) {
+          if (error instanceof ElicitationProtocolError)
+            return errorResponse(id, error.code, error.message);
           if (error instanceof McpError && error.code === -32602) {
-            return resultResponse(id, toolErrorResult(error.message));
+            return reply(toolErrorResult(error.message));
           }
           if (error instanceof McpError) {
             return errorResponse(id, error.code, error.message);
@@ -1267,7 +1626,7 @@ export function createServer(
       case "shutdown": {
         shutdown = true;
         abort(true);
-        return resultResponse(id, {});
+        return reply({});
       }
       default:
         return errorResponse(id, -32601, `Method not found: ${method}`);
@@ -1289,6 +1648,12 @@ export function createServer(
         if (message.length === 0) {
           return errorResponse(null, -32600, "Invalid Request");
         }
+        if (message.some((item) => isObject(item) && isModernMessage(item)))
+          return errorResponse(
+            null,
+            -32600,
+            "JSON-RPC batches are not supported in MCP 2026-07-28"
+          );
         const responses: Record<string, unknown>[] = [];
         for (const item of message) {
           if (!isObject(item)) {
@@ -1305,6 +1670,7 @@ export function createServer(
       }
       return handleRequest(message);
     },
+    endInput,
     abort: () => abort(),
     get shutdown() {
       return shutdown;
@@ -1315,11 +1681,21 @@ export function createServer(
 export function printMcpHelp(): void {
   process.stdout.write(
     [
-      "Usage: portless mcp [--tools <profiles>]",
+      "Usage: portless mcp [--tools <profiles>] [--elicit <categories>] [--require-elicitation]",
       "",
       "Start a Model Context Protocol server over stdio. The client launches this",
       "process and exchanges newline-delimited JSON-RPC messages on stdin/stdout;",
       "stdout carries only protocol messages and diagnostics go to stderr.",
+      "",
+      "MCP 2026-07-28 supports server/discover, per-request _meta, form confirmation",
+      "and events/list, events/poll and events/stream for route_changed and",
+      "app_readiness_changed. Legacy initialize is supported from 2024-11-05.",
+      "Read the bundled portless and oauth skills via skills/list or resources/list.",
+      "",
+      `  --elicit <categories>   Confirmation categories: ${ELICIT_CATEGORY_VALUES} (default: destructive).`,
+      "  --require-elicitation   Refuse gated calls if the client lacks form elicitation.",
+      "Destructive calls stop the proxy, prune routes, remove or replace aliases, or",
+      "stop, restart or forcibly replace background apps. Network covers starting a LAN proxy.",
       "",
       "Profiles:",
       ...Object.entries(PROFILES).map(
@@ -1338,6 +1714,7 @@ export function printMcpHelp(): void {
       "  bg_start        Start a background app (background profile; also bg_stop, bg_restart).",
       "  tools_profiles  Show active and available profiles.",
       "",
+      "Local 404 and starting 503 browser pages reload on readiness. wait_for_app checks TCP.",
       "Backend pooling: 16 concurrent dials per app, 64 idle sockets, 10-second connect",
       "deadline, no timeout on established streams; shutdown rejects queued requests with 503.",
       "",
@@ -1347,9 +1724,11 @@ export function printMcpHelp(): void {
       "into any tool; start shared apps from a shell.",
       "Aliases: default = core, full = all. Child commands support extraArgs.",
       "Read-only calls can overlap. Mutations run in order. Send notifications/cancelled",
-      "with requestId to cancel a pending call. Batch responses retain request order.",
+      "with requestId to cancel a pending call. Legacy batch responses retain request order.",
       "",
       "Environment:",
+      "  PORTLESS_MCP_ELICIT  Default categories for --elicit.",
+      "  PORTLESS_MCP_REQUIRE_ELICITATION  Require form support for gated calls (0 or 1).",
       "  PORTLESS_STATE_DIR  Directory for portless state.",
       "  PORTLESS_PORT       Default proxy port.",
       "  PORTLESS_IDLE_EXIT  Idle delay in seconds (0 disables).",
@@ -1372,10 +1751,14 @@ export function printMcpHelp(): void {
 
 export async function runMcp(args: string[]): Promise<void> {
   let toolsValue: string | undefined;
+  let elicitValue: string | undefined;
+  let requireElicitationFlag = false;
 
   const usageError = (message: string): void => {
     console.error(colors.red(`Error: ${message}`));
-    console.error("Usage: portless mcp [--tools <profiles>]");
+    console.error(
+      "Usage: portless mcp [--tools <profiles>] [--elicit <categories>] [--require-elicitation]"
+    );
     process.exit(1);
   };
 
@@ -1395,18 +1778,48 @@ export async function runMcp(args: string[]): Promise<void> {
       toolsValue = arg.slice("--tools=".length);
       continue;
     }
+    if (arg === "--elicit") {
+      if (index + 1 >= args.length) usageError("--elicit requires a value");
+      elicitValue = args[index + 1];
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--elicit=")) {
+      elicitValue = arg.slice("--elicit=".length);
+      continue;
+    }
+    if (arg === "--require-elicitation") {
+      requireElicitationFlag = true;
+      continue;
+    }
     usageError(`Unknown argument: ${arg}`);
   }
 
   let profiles: string[];
+  let elicitCategories: Set<ElicitationCategory>;
   try {
+    const envElicit = process.env.PORTLESS_MCP_ELICIT;
+    elicitCategories =
+      elicitValue !== undefined
+        ? parseElicitCategories(elicitValue, "--elicit")
+        : envElicit !== undefined && envElicit.trim().length > 0
+          ? parseElicitCategories(envElicit, "PORTLESS_MCP_ELICIT")
+          : parseElicitCategories(undefined);
+
     profiles = toolsValue === undefined ? ["core"] : parseToolsFlag(toolsValue);
   } catch (error) {
     usageError((error as Error).message);
     return;
   }
 
-  const server = createServer(profiles);
+  const rawRequireEnv = process.env.PORTLESS_MCP_REQUIRE_ELICITATION;
+  const requireElicitation =
+    requireElicitationFlag || rawRequireEnv === "1" || rawRequireEnv === "true";
+  const server = createServer(profiles, runChild, probeLoopback, {
+    emit: write,
+    elicitCategories,
+    requireElicitation,
+  });
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const pending = new Set<Promise<void>>();
   const onStreamError = () => {
@@ -1414,9 +1827,9 @@ export async function runMcp(args: string[]): Promise<void> {
     rl.close();
   };
   process.stdout.on("error", onStreamError);
-  const write = (response: unknown) => {
+  function write(response: unknown) {
     if (response !== null) process.stdout.write(`${JSON.stringify(response)}\n`);
-  };
+  }
   try {
     for await (const line of rl) {
       const result = server.handleLine(line);
@@ -1431,8 +1844,10 @@ export async function runMcp(args: string[]): Promise<void> {
         .finally(() => pending.delete(task));
       pending.add(task);
     }
+    server.endInput();
     await Promise.all(pending);
   } finally {
+    server.abort();
     rl.close();
     process.stdout.off("error", onStreamError);
   }

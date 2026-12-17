@@ -32,6 +32,8 @@ async function call(profiles: string[], method: string, params?: unknown) {
       protocolVersion: string;
       serverInfo: { name: string };
       capabilities: unknown;
+      ttlMs?: number;
+      instructions?: string;
     };
     error?: { code: number; message: string };
   };
@@ -604,7 +606,7 @@ describe("initialize and tools/list", () => {
     const res = await call(["core"], "initialize", { protocolVersion: "1999-01-01" });
     expect(res.result.protocolVersion).toBe("2025-11-25");
     expect(res.result.serverInfo.name).toBe("portless");
-    expect(res.result.capabilities).toEqual({ tools: {} });
+    expect(res.result.capabilities).toMatchObject({ tools: {}, resources: {} });
   });
 
   it("rejects a bad cursor with -32602", async () => {
@@ -613,6 +615,188 @@ describe("initialize and tools/list", () => {
       expect(res.error?.code).toBe(-32602);
       expect(res.error?.message).toContain("Invalid tools/list cursor");
     }
+  });
+});
+
+describe("modern protocol", () => {
+  const protocol = "io.modelcontextprotocol/protocolVersion";
+  const capabilities = "io.modelcontextprotocol/clientCapabilities";
+  const clientInfo = "io.modelcontextprotocol/clientInfo";
+  const serverInfo = "io.modelcontextprotocol/serverInfo";
+  const meta = { [protocol]: "2026-07-28", [capabilities]: {} };
+  const server = { name: "portless", title: "Portless", version: expect.any(String) };
+
+  it("discovers the server with shared instructions and public caching", async () => {
+    const discovered = await call(["core"], "server/discover", { _meta: meta });
+    expect(discovered.result).toMatchObject({
+      resultType: "complete",
+      supportedVersions: ["2026-07-28"],
+      capabilities: {
+        tools: {},
+        resources: {},
+        extensions: {
+          "io.modelcontextprotocol/skills": { directoryRead: true },
+          "io.modelcontextprotocol/events": { listChanged: false },
+        },
+      },
+      cacheScope: "public",
+      _meta: { [serverInfo]: server },
+    });
+    expect(discovered.result.ttlMs).toBe(3_600_000);
+    expect(discovered.result.instructions).toContain("Portless MCP server.");
+    expect(discovered.result.instructions).toBe(
+      (await call(["core"], "initialize")).result.instructions
+    );
+  });
+
+  it("lists deterministic tools without initialization", async () => {
+    const first = await call(["core"], "tools/list", { _meta: meta });
+    const second = await call(["core"], "tools/list", { _meta: meta });
+    const legacy = await call(["core"], "tools/list");
+    expect(first.result).toMatchObject({
+      resultType: "complete",
+      cacheScope: "public",
+      _meta: { [serverInfo]: server },
+    });
+    expect(first.result.ttlMs).toBe(300_000);
+    expect(first.result.tools).toEqual(second.result.tools);
+    expect(first.result.tools.map((tool) => tool.name)).toEqual(
+      legacy.result.tools.map((tool) => tool.name)
+    );
+    expect(legacy.result).not.toHaveProperty("resultType");
+    expect(legacy.result).not.toHaveProperty("ttlMs");
+  });
+
+  it.each([
+    [{ name: "tools_profiles" }, false, "Active profiles"],
+    [{ name: "get", arguments: { bogus: 1 } }, true, "Unknown argument"],
+    [{ name: "proxy_start" }, true, "not enabled"],
+    [{ name: "get", arguments: {} }, true, "name"],
+    [
+      { name: "list", arguments: { cwd: "/definitely/not/a/real/dir-portless-mcp" } },
+      true,
+      "Failed to run",
+    ],
+  ])("formats a stateless tool call result", async (params, isError, text) => {
+    const res = await call(["core"], "tools/call", { ...params, _meta: meta });
+    expect(res.result).toMatchObject({
+      resultType: "complete",
+      isError,
+      _meta: { [serverInfo]: server },
+    });
+    expect(res.result.content[0].text).toContain(text);
+  });
+
+  it.each(["2027-01-01", "2025-11-25"])(
+    "reports unsupported version %s with -32022",
+    async (requested) => {
+      const res = await call(["core"], "tools/list", {
+        _meta: { [protocol]: requested, [capabilities]: {} },
+      });
+      expect(res.error).toEqual({
+        code: -32022,
+        message: "Unsupported protocol version",
+        data: { supported: ["2026-07-28"], requested },
+      });
+    }
+  );
+
+  it.each([
+    [null, "params must be an object"],
+    [{}, "protocolVersion"],
+    [{ _meta: {} }, "protocolVersion"],
+    [{ _meta: null }, "_meta must be an object"],
+    [{ _meta: [] }, "_meta must be an object"],
+    [{ _meta: { [capabilities]: {} } }, "protocolVersion"],
+    [{ _meta: { [protocol]: "", [capabilities]: {} } }, "protocolVersion"],
+    [{ _meta: { [protocol]: 1, [capabilities]: {} } }, "protocolVersion"],
+    [{ _meta: { [protocol]: "2026-07-28" } }, "clientCapabilities"],
+    [{ _meta: { [protocol]: "2027-01-01" } }, "clientCapabilities"],
+    [{ _meta: { [protocol]: "2026-07-28", [capabilities]: [] } }, "clientCapabilities"],
+    [{ _meta: { ...meta, [clientInfo]: "bad" } }, "clientInfo"],
+    [{ _meta: { ...meta, [clientInfo]: { name: "only-name" } } }, "clientInfo"],
+  ])("rejects invalid modern parameters", async (params, message) => {
+    const res = await call(["core"], "server/discover", params);
+    expect(res.error?.code).toBe(-32602);
+    expect(res.error?.message).toContain(message);
+  });
+
+  it("rejects modern requests without jsonrpc 2.0 and modern JSON-RPC batches", async () => {
+    const serverInstance = createServer(["core"]);
+    const badJsonRpc = await serverInstance.handleLine(
+      JSON.stringify({ jsonrpc: "1.0", id: 1, method: "server/discover", params: { _meta: meta } })
+    );
+    expect(badJsonRpc).toMatchObject({ error: { code: -32600 } });
+
+    const modernBatch = await serverInstance.handleLine(
+      JSON.stringify([
+        { jsonrpc: "2.0", id: 1, method: "shutdown" },
+        { jsonrpc: "2.0", id: 2, method: "server/discover", params: { _meta: meta } },
+      ])
+    );
+    expect(modernBatch).toEqual({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "JSON-RPC batches are not supported in MCP 2026-07-28" },
+    });
+    expect(serverInstance.shutdown).toBe(false);
+  });
+
+  it.each([null, 1.5, true])("rejects invalid modern request IDs", async (id) => {
+    const reply = await createServer(["core"]).handleLine(
+      JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list", params: { _meta: meta } })
+    );
+    expect(reply).toEqual({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request: id must be a string or integer" },
+    });
+  });
+
+  it.each(["initialize", "ping"])("rejects removed modern method %s", async (method) => {
+    const res = await call(["core"], method, { _meta: meta });
+    expect(res.error).toEqual({ code: -32601, message: `Method not found: ${method}` });
+  });
+
+  it("keeps modern notifications silent", async () => {
+    const instance = createServer(["core"]);
+    expect(
+      await instance.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { _meta: meta },
+        })
+      )
+    ).toBeNull();
+    expect(
+      await instance.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: "non-object",
+        })
+      )
+    ).toBeNull();
+  });
+
+  it("formats shutdown and changes server state", async () => {
+    const instance = createServer(["core"]);
+    const reply = await instance.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "shutdown",
+        method: "shutdown",
+        params: { _meta: meta },
+      })
+    );
+    expect(reply).toMatchObject({
+      result: {
+        resultType: "complete",
+        _meta: { [serverInfo]: server },
+      },
+    });
+    expect(instance.shutdown).toBe(true);
   });
 });
 
@@ -971,4 +1155,260 @@ describe("portless mcp end to end", () => {
     expect(responses[2].id).toBe(4);
     expect(out.code).toBe(0);
   }, 40_000);
+});
+
+describe("MCP form confirmations", () => {
+  const capabilities = { elicitation: { form: {} } };
+  const meta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": capabilities,
+  };
+  const params = { name: "alias_remove", arguments: { name: "db" } };
+  const approve = { action: "accept", content: { approve: true } };
+  const request = (
+    server: ReturnType<typeof createServer>,
+    method: string,
+    params: unknown,
+    id?: number | string
+  ) => server.handleLine(JSON.stringify({ jsonrpc: "2.0", method, id, params }));
+  function fixture(options: Parameters<typeof createServer>[3] = {}) {
+    const run = vi.fn(async () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
+    const messages: Record<string, unknown>[] = [];
+    const server = createServer(["all"], run, undefined, {
+      emit: (message) => messages.push(message),
+      ...options,
+    });
+    return { server, run, messages };
+  }
+
+  it("binds approvals to a single call, reissues missing input and blocks replays", async () => {
+    const { server, run } = fixture();
+    const invoke = async (extra: Record<string, unknown> = {}) =>
+      (await request(server, "tools/call", { ...params, _meta: meta, ...extra }, 1)) as {
+        result: { requestState: string; inputRequests: Record<string, unknown> };
+        error?: { code: number };
+      };
+    const first = (await invoke()).result;
+    expect(first).toMatchObject({ resultType: "input_required" });
+    expect(Object.values(first.inputRequests)).toMatchObject([
+      { method: "elicitation/create", params: { mode: "form" } },
+    ]);
+    expect(
+      (await invoke({ requestState: first.requestState, arguments: { name: "other" } })).error?.code
+    ).toBe(-32602);
+    const second = (await invoke({ requestState: first.requestState })).result;
+    expect(second.requestState).not.toBe(first.requestState);
+    const answer = {
+      requestState: second.requestState,
+      inputResponses: { [Object.keys(second.inputRequests)[0]]: approve },
+    };
+    expect(run).not.toHaveBeenCalled();
+    expect((await invoke(answer)).result).toMatchObject({ resultType: "complete", isError: false });
+    expect((await invoke(answer)).error?.code).toBe(-32602);
+    expect(run).toHaveBeenCalledExactlyOnceWith(
+      ["alias", "--remove", "db"],
+      process.cwd(),
+      120000,
+      expect.any(AbortSignal)
+    );
+  });
+
+  it.each(["decline", "cancel"])("returns a structured %s without spawning", async (action) => {
+    const { server, run } = fixture();
+    const invoke = (extra: Record<string, unknown> = {}) =>
+      request(server, "tools/call", { ...params, _meta: meta, ...extra }, 1);
+    const { result } = (await invoke()) as {
+      result: { requestState: string; inputRequests: Record<string, unknown> };
+    };
+    expect(
+      await invoke({
+        requestState: result.requestState,
+        inputResponses: { [Object.keys(result.inputRequests)[0]]: { action } },
+      })
+    ).toMatchObject({
+      result: { isError: true, structuredContent: { elicitation: { decision: action } } },
+    });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it.each(["2025-11-25", "2025-06-18"])(
+    "handles interactive %s approvals and ignores late replies",
+    async (protocolVersion) => {
+      const { server, messages, run } = fixture();
+      await request(server, "initialize", { protocolVersion, capabilities }, 1);
+      const pending = request(server, "tools/call", params, 2);
+      await vi.waitFor(() => expect(messages).toHaveLength(1));
+      expect(messages[0].method).toBe("elicitation/create");
+      expect((messages[0].params as { mode?: string }).mode).toBe(
+        protocolVersion === "2025-11-25" ? "form" : undefined
+      );
+      expect(run).not.toHaveBeenCalled();
+      const reply = JSON.stringify({ jsonrpc: "2.0", id: messages[0].id, result: approve });
+      expect(await server.handleLine(reply)).toBeNull();
+      expect(await pending).toMatchObject({ result: { isError: false } });
+      expect(await server.handleLine(reply)).toBeNull();
+      expect(run).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each(["call", "prompt", "shutdown", "EOF"])("cancels a legacy form on %s", async (source) => {
+    const { server, run, messages } = fixture();
+    await request(server, "initialize", { protocolVersion: "2025-11-25", capabilities }, 1);
+    const pending = request(server, "tools/call", params, 2);
+    await vi.waitFor(() => expect(messages).toHaveLength(1));
+    if (source === "shutdown") await request(server, "shutdown", {}, 3);
+    else if (source === "EOF") server.endInput();
+    else
+      await request(server, "notifications/cancelled", {
+        requestId: source === "call" ? 2 : messages[0].id,
+      });
+    if (source === "call") expect(await pending).toBeNull();
+    else
+      expect(await pending).toMatchObject({
+        result: { isError: true, structuredContent: { elicitation: { decision: "cancel" } } },
+      });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("blocks unsupported clients only for gated categories", async () => {
+    const { server, run } = fixture({
+      requireElicitation: true,
+      elicitCategories: new Set(["network"]),
+    });
+    await request(server, "initialize", { protocolVersion: "2025-03-26", capabilities }, 1);
+    const start = { name: "proxy_start", arguments: { extraArgs: ["--lan"] } };
+    expect(await request(server, "tools/call", start, 2)).toMatchObject({
+      result: { structuredContent: { elicitation: { decision: "unsupported" } } },
+    });
+    const modern = { ...meta, "io.modelcontextprotocol/clientCapabilities": {} };
+    expect(await request(server, "tools/call", { ...start, _meta: modern }, 3)).toMatchObject({
+      error: { code: -32021, data: { requiredCapabilities: capabilities } },
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(await request(server, "tools/call", params, 4)).toMatchObject({
+      result: { isError: false },
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+  it("rejects internal flags and proxy port overrides before confirmation", () => {
+    expect(() =>
+      buildArgv("proxy_start", { extraArgs: ["--", "--lan-ip-auto=127.0.0.1"] })
+    ).toThrow("--lan-ip-auto");
+    expect(() => buildArgv("proxy_stop", { port: 8080, extraArgs: ["--port", "80"] })).toThrow(
+      "--port"
+    );
+  });
+  it("applies flags before environment defaults over stdio", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-mcp-flags-"));
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [CLI_PATH, "mcp", "--elicit=network", "--require-elicitation", "--tools", "proxy"],
+        {
+          encoding: "utf8",
+          timeout: 5000,
+          env: { ...process.env, PORTLESS_MCP_ELICIT: "bogus", PORTLESS_STATE_DIR: stateDir },
+          input:
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: {
+                name: "proxy_start",
+                arguments: { lan: true, cwd: path.join(stateDir, "missing") },
+              },
+            }) + "\n",
+        }
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        result: { isError: true, structuredContent: { elicitation: { decision: "unsupported" } } },
+      });
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("MCP events transport", () => {
+  const _meta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+  };
+  it("lists poll and push, rejects webhooks, unknown events and legacy event requests", async () => {
+    expect((await call(["core"], "events/list", { _meta })).result).toMatchObject({
+      resultType: "complete",
+      events: [
+        { name: "route_changed", delivery: ["poll", "push"] },
+        { name: "app_readiness_changed", delivery: ["poll", "push"] },
+      ],
+    });
+    expect((await call(["core"], "events/list")).error?.code).toBe(-32601);
+    expect((await call(["core"], "events/subscribe", { _meta })).error?.code).toBe(-32026);
+    expect((await call(["core"], "events/poll", { _meta, name: "missing" })).error?.code).toBe(
+      -32023
+    );
+  });
+  it("keeps active stream IDs unique and completes only live subscriptions at shutdown", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-mcp-events-"));
+    vi.stubEnv("PORTLESS_STATE_DIR", stateDir);
+    const messages: Record<string, unknown>[] = [];
+    const server = createServer(["core"], undefined, undefined, { emit: (m) => messages.push(m) });
+    const request = (id: string | number, method: string) =>
+      server.handleLine(
+        JSON.stringify({ jsonrpc: "2.0", id, method, params: { _meta, name: "route_changed" } })
+      );
+    try {
+      expect(await request(1, "events/stream")).toBeNull();
+      expect(await request("1", "events/stream")).toBeNull();
+      expect(await request(1, "events/poll")).toMatchObject({ error: { code: -32600 } });
+      expect(messages).toMatchObject([
+        { method: "notifications/events/active" },
+        { method: "notifications/events/active" },
+      ]);
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 1 },
+        })
+      );
+      expect(await request(1, "events/poll")).toMatchObject({
+        result: { resultType: "complete", events: [] },
+      });
+      await request(2, "shutdown");
+      expect(messages).toHaveLength(3);
+      expect(messages[2]).toMatchObject({ id: "1", result: { resultType: "complete" } });
+    } finally {
+      server.abort();
+      vi.unstubAllEnvs();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+});
+
+it("clears a timed out form and continues with the next mutation", async () => {
+  const run = vi.fn(async () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
+  const server = createServer(["core"], run, undefined, { elicitationTimeoutMs: 5 });
+  const send = (id: number, method: string, params: unknown) =>
+    server.handleLine(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+  await send(1, "initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: { elicitation: { form: {} } },
+  });
+  const first = send(2, "tools/call", { name: "alias_remove", arguments: { name: "db" } });
+  const second = send(3, "tools/call", {
+    name: "alias_add",
+    arguments: { name: "web", port: 8080 },
+  });
+  expect(await first).toMatchObject({
+    result: { isError: true, structuredContent: { elicitation: { decision: "cancel" } } },
+  });
+  expect(await second).toMatchObject({ result: { isError: false } });
+  expect(run).toHaveBeenCalledExactlyOnceWith(
+    ["alias", "web", "8080"],
+    process.cwd(),
+    120000,
+    expect.any(AbortSignal)
+  );
 });
