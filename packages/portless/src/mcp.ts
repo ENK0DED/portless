@@ -17,7 +17,7 @@ export const OMITTED_COMMANDS: Record<string, string> = {
   "portless mcp": "the MCP server itself",
   "portless service install": "may prompt for sudo",
   "portless trust": "may prompt for sudo",
-  "portless clean": "may prompt for sudo",
+  "portless clean": "may prompt for sudo and removes local CAs by fingerprint on macOS",
   "portless hosts sync": "may prompt for sudo",
   "portless hosts clean": "may prompt for sudo",
   "portless bg clean": "deletes background app entries and their private logs; run it from a shell",

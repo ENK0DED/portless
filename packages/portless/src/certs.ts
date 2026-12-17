@@ -1469,16 +1469,15 @@ function untrustCAMacOS(caCertPath: string): { removed: boolean; error?: string 
     }
   };
 
+  // Every state directory uses the same common name. Resolve the exact
+  // certificate before changing any trust settings and never fall back to a name.
+  const hash = new crypto.X509Certificate(fs.readFileSync(caCertPath)).fingerprint256.replaceAll(
+    ":",
+    ""
+  );
   tryExec(["remove-trusted-cert", caCertPath]);
-
-  // delete-certificate -c fails when multiple certs share the same CN
-  // ("is ambiguous, matches more than one certificate"). Loop until all
-  // matching certs are removed from each keychain.
-  const keychains = [loginKeychainPath(), "/Library/Keychains/System.keychain"];
-  for (const kc of keychains) {
-    for (let i = 0; i < 20; i++) {
-      if (!tryExec(["delete-certificate", "-c", CA_COMMON_NAME, kc])) break;
-    }
+  for (const keychain of new Set([loginKeychainPath(), "/Library/Keychains/System.keychain"])) {
+    tryExec(["delete-certificate", "-Z", hash, keychain]);
   }
 
   return isCATrustedMacOSAfterAttempt(caCertPath)

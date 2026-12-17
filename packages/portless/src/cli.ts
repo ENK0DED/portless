@@ -4371,6 +4371,7 @@ from ${HOSTS_DISPLAY}.
 Only allowlisted filenames under each state directory are deleted. Custom
 certificate paths from --cert and --key are never removed. If trust removal
 fails, the CA certificate and key are retained so clean can safely retry.
+On macOS, clean selects each local CA by its SHA-256 fingerprint.
 
 macOS/Linux may prompt for sudo when the proxy, trust store, or ${HOSTS_DISPLAY}
 require elevated privileges. On Windows, run as Administrator if needed.

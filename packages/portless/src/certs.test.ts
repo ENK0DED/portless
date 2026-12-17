@@ -17,6 +17,11 @@ import {
 } from "./certs.js";
 import { resolveOpensslBinary, SERVICE_OPENSSL_ENV } from "./openssl-path.js";
 
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
+});
+
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
@@ -1018,6 +1023,39 @@ describe("untrustCA", () => {
 
   it("returns removed when ca.pem is missing", () => {
     expect(untrustCA(tmpDir)).toEqual({ removed: true });
+  });
+
+  it("targets only this state directory's CA in both macOS keychains", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const hash = new crypto.X509Certificate(fs.readFileSync(caPath)).fingerprint256.replaceAll(
+      ":",
+      ""
+    );
+    const login = path.join(tmpDir, "login.keychain-db");
+    const platform = process.platform;
+    const exec = vi.mocked(execFileSync);
+    const original = exec.getMockImplementation()!;
+    const deletes: string[][] = [];
+    exec.mockImplementation((_command, args) => {
+      if (args?.[0] === "default-keychain") return JSON.stringify(login);
+      if (args?.[0] === "delete-certificate") deletes.push([...args]);
+      if (args?.[0] === "verify-cert") throw new Error("no longer trusted");
+      return "";
+    });
+    try {
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      expect(untrustCA(tmpDir)).toEqual({ removed: true });
+      expect(deletes).toEqual([
+        ["delete-certificate", "-Z", hash, login],
+        ["delete-certificate", "-Z", hash, "/Library/Keychains/System.keychain"],
+      ]);
+      fs.writeFileSync(caPath, "invalid");
+      expect(untrustCA(tmpDir).removed).toBe(false);
+      expect(deletes).toHaveLength(2);
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+      exec.mockImplementation(original);
+    }
   });
 
   it("retries a failed Linux trust refresh after the source certificate is gone", () => {
