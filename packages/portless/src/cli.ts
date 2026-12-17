@@ -135,6 +135,7 @@ import {
   isExplicitStateDirEmpty,
   isWindows,
   killTree,
+  SIGNAL_CODES,
   listenOnProxyInterface,
   hasLanMarker,
   readPersistedProxyState,
@@ -6348,8 +6349,8 @@ async function spawnProxiedApp(
   const capturedHostnames = hostnames;
   const capturedPathPrefix = routePathPrefix;
   const settled = new Promise<void>((resolve) => {
-    child.once("close", (code, signal) => {
-      exitCodes.set(app.name, code);
+    child.once(child.pid ? "exit" : "close", (code, signal) => {
+      exitCodes.set(app.name, signal ? 128 + (SIGNAL_CODES[signal] ?? 15) : code);
       if (code !== 0 && code !== null) {
         console.error(colors.red(`[${app.name}] exited with code ${code}`));
       } else if (signal) {
@@ -6398,23 +6399,26 @@ async function spawnProxiedApp(
 function spawnTaskApp(
   app: MultiAppEntry,
   exitCodes: Map<string, number | null>
-): ReturnType<typeof spawn> {
+): { child: ReturnType<typeof spawn>; settled: Promise<void> } {
   const pkgEnv: Record<string, string | undefined> = { ...process.env };
   pkgEnv.PATH = augmentedPath(pkgEnv, app.pkg.dir);
 
   const child = spawnChildProcess(app.commandArgs, pkgEnv, app.pkg.dir);
   pipeOutput(child, chalk.gray(`[${app.name}]`));
 
-  child.once("close", (code, signal) => {
-    exitCodes.set(app.name, code);
-    if (code !== 0 && code !== null) {
-      console.error(colors.red(`[${app.name}] exited with code ${code}`));
-    } else if (signal) {
-      console.error(colors.yellow(`[${app.name}] killed by ${signal}`));
-    }
-  });
+  const settled = new Promise<void>((resolve) =>
+    child.once(child.pid ? "exit" : "close", (code, signal) => {
+      exitCodes.set(app.name, signal ? 128 + (SIGNAL_CODES[signal] ?? 15) : code);
+      if (code !== 0 && code !== null) {
+        console.error(colors.red(`[${app.name}] exited with code ${code}`));
+      } else if (signal) {
+        console.error(colors.yellow(`[${app.name}] killed by ${signal}`));
+      }
+      resolve();
+    })
+  );
 
-  return child;
+  return { child, settled };
 }
 
 async function handleDefaultMulti(
@@ -6612,6 +6616,34 @@ async function handleDefaultMulti(
   }
 }
 
+/** Forward the first signal once and keep the handlers until workspace cleanup settles. */
+function watchWorkspaceSignals(children: ReturnType<typeof spawn>[], onStop: () => void) {
+  let exitCode: number | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const forward = (signal: NodeJS.Signals) => {
+    for (const child of children) {
+      if (child.pid && child.exitCode === null && child.signalCode === null)
+        killTree(child, signal);
+    }
+  };
+  const handlers = (["SIGHUP", "SIGINT", "SIGTERM"] as const).map((signal) => {
+    const handler = () => {
+      if (exitCode !== undefined) return;
+      exitCode = 128 + SIGNAL_CODES[signal]!;
+      forward(signal);
+      timer = setTimeout(() => forward("SIGKILL"), 5000).unref();
+      onStop();
+    };
+    process.on(signal, handler);
+    return { signal, handler };
+  });
+  return () => {
+    if (timer) clearTimeout(timer);
+    for (const { signal, handler } of handlers) process.removeListener(signal, handler);
+    if (exitCode !== undefined) process.exit(exitCode);
+  };
+}
+
 async function runWithTurbo(
   wsRoot: string,
   stateDir: string,
@@ -6733,20 +6765,10 @@ async function runWithTurbo(
     }
   }
 
-  const SIGKILL_TIMEOUT_MS = 5_000;
-
   let cleanedUp = false;
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
-
-    killTree(turboChild, "SIGTERM");
-    setTimeout(() => {
-      if (turboChild.exitCode === null && !turboChild.killed) {
-        killTree(turboChild, "SIGKILL");
-      }
-    }, SIGKILL_TIMEOUT_MS).unref();
-
     for (const { hostnames, pathPrefix } of routes) {
       removeRoutes(store, hostnames, process.pid, { pathPrefix });
     }
@@ -6754,19 +6776,20 @@ async function runWithTurbo(
     retire();
   };
 
-  process.on("SIGHUP", cleanup);
-  process.on("SIGINT", cleanup);
-  process.on("SIGTERM", cleanup);
+  const finishSignals = watchWorkspaceSignals([turboChild], cleanup);
 
   const exitCode = await new Promise<number | null>((resolve) => {
     turboChild.once("error", (err) => {
       console.error(colors.red(`Failed to run ${turboArgs[0]}: ${err.message}`));
       resolve(1);
     });
-    turboChild.once("exit", (code) => resolve(code));
+    turboChild.once("exit", (code, signal) =>
+      resolve(signal ? 128 + (SIGNAL_CODES[signal] ?? 15) : code)
+    );
   });
 
   cleanup();
+  finishSignals();
 
   if (exitCode !== 0 && exitCode !== null) {
     process.exit(exitCode);
@@ -6809,10 +6832,10 @@ async function runWithDirectSpawn(
     appUrls.push({ label: app.label, url: displayUrl });
   }
 
-  const taskLabels: string[] = [];
   for (const app of taskApps) {
-    children.push(spawnTaskApp(app, exitCodes));
-    taskLabels.push(app.label);
+    const { child, settled } = spawnTaskApp(app, exitCodes);
+    children.push(child);
+    routeSettlements.push(settled);
   }
 
   // Print a clean summary after all processes are spawned.
@@ -6825,44 +6848,15 @@ async function runWithDirectSpawn(
   }
   progress("");
 
-  const SIGKILL_TIMEOUT_MS = 5_000;
-
-  let cleanedUp = false;
-  const cleanup = () => {
-    if (cleanedUp) return;
-    cleanedUp = true;
+  const finishSignals = watchWorkspaceSignals(children, () => {
     lifecycle.stopping = true;
-
-    for (const child of children) {
-      killTree(child, "SIGTERM");
-    }
-    setTimeout(() => {
-      for (const child of children) {
-        if (child.exitCode === null && !child.killed) {
-          killTree(child, "SIGKILL");
-        }
-      }
-    }, SIGKILL_TIMEOUT_MS).unref();
-
     for (const { store, hostnames, pathPrefix } of routeEntries) {
       removeRoutes(store, hostnames, process.pid, { pathPrefix });
     }
-  };
+  });
 
-  process.on("SIGHUP", cleanup);
-  process.on("SIGINT", cleanup);
-  process.on("SIGTERM", cleanup);
-
-  await Promise.all(
-    children.map(
-      (child) =>
-        new Promise<void>((resolve) => {
-          if (child.exitCode !== null || child.signalCode !== null || !child.pid) resolve();
-          else child.once("close", () => resolve());
-        })
-    )
-  );
   await Promise.all(routeSettlements);
+  finishSignals();
 
   const failed = [...exitCodes.entries()].filter(([, code]) => code !== 0 && code !== null);
   if (failed.length > 0) {
@@ -6877,6 +6871,8 @@ async function runWithDirectSpawn(
 
 async function handleRunMode(args: string[], globalScript?: string): Promise<void> {
   const parsed = parseRunArgs(args);
+  if (globalScript && parsed.commandArgs.length)
+    throw new Error("--script applies to run without a child command.");
 
   const appConfig = loadAppConfig();
   let scriptContext: { scriptName: string; packageDir: string } | undefined;

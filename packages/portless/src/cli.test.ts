@@ -7367,6 +7367,39 @@ describe("maintenance command contracts", () => {
     };
   });
   afterEach(() => fs.rmSync(dir, { force: true, recursive: true }));
+  it.skipIf(process.platform === "win32").each([
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ] as const)(
+    "preserves the first %s status through repeated signals",
+    async (signal, code) => {
+      const file = path.join(dir, "child");
+      const script = `
+        const write = s => require('node:fs').appendFileSync(${JSON.stringify(file)},s);
+        const stop = () => { write("stopping"); setTimeout(() => process.exit(0),250) };
+        process.on("SIGTERM", stop);
+        process.on("SIGINT", stop);
+        setInterval(() => {}, 1000);
+        write("ready");
+      `;
+      const child = spawn(process.execPath, [CLI_PATH, "app", process.execPath, "-e", script], {
+        cwd: dir,
+        env: { ...process.env, ...env, PORTLESS: "0" },
+        stdio: "ignore",
+      });
+      const done = new Promise<number | null>((resolve) => child.once("exit", resolve));
+      try {
+        expect(await waitForFileIncludes(file, "ready")).toBe(true);
+        child.kill(signal);
+        expect(await waitForFileIncludes(file, "stopping")).toBe(true);
+        child.kill(signal === "SIGINT" ? "SIGTERM" : "SIGINT");
+        expect(await done).toBe(code);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      }
+    },
+    15000
+  );
   it("passes child options verbatim and expands only launcher values", () => {
     const child = ["--ip=127.0.0.1", "--path", "/child", "--quiet", "--no-stdin", "--name=xyz"];
     for (const start of [["run", "--name=foo"], ["--name=run"], ["app"]]) {
