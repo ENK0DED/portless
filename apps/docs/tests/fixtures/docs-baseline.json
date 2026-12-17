@@ -59,8 +59,8 @@
       "title": "Commands | portless",
       "markdownTitle": "Commands",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "d122ec7c1539f75d5a4c34e39d11b769f172e9351964508d2888515e854e82e4",
-      "markdownBodySha256": "d122ec7c1539f75d5a4c34e39d11b769f172e9351964508d2888515e854e82e4",
+      "mdxSha256": "6ccfa6929d72169c982858946d0d3379fca52887be0e561c0b3d600df8ac2ccd",
+      "markdownBodySha256": "6ccfa6929d72169c982858946d0d3379fca52887be0e561c0b3d600df8ac2ccd",
       "ssr": ["portless", "portless doctor", "portless hosts sync"],
       "headings": [
         [1, "Commands", "commands"],
@@ -100,8 +100,8 @@
       "title": "HTTPS | portless",
       "markdownTitle": "HTTPS",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "e0eed2dfd07974914081ee7f75b39460d14de5ca9349bfdba088eff548bdc859",
-      "markdownBodySha256": "e0eed2dfd07974914081ee7f75b39460d14de5ca9349bfdba088eff548bdc859",
+      "mdxSha256": "37b65e656e1bb38533ee5ecbded2911b4480789c90f32a6ee68cb70f0695cbfd",
+      "markdownBodySha256": "37b65e656e1bb38533ee5ecbded2911b4480789c90f32a6ee68cb70f0695cbfd",
       "ssr": [
         "HTTP/2 + TLS is enabled by default for faster dev server page loads.",
         "portless proxy start --cert ./cert.pem --key ./key.pem",
@@ -122,8 +122,8 @@
       "title": "Configuration | portless",
       "markdownTitle": "Configuration",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "ed076f4e22805afdcd041247b1d51bb190385778333b20240aae61e6e4df6861",
-      "markdownBodySha256": "1bfb253be09fd25d2f8e59351fc044a69b426cae6395e34f8cdd934513127c04",
+      "mdxSha256": "0e75a9c6aa63b31787d9fde58c54e7c254c7615e1db5124f96278f5cd01ea958",
+      "markdownBodySha256": "06c273cbdb19f2f82f8d8923fb3b28de8a4b692e1b3044d714d2212ffc10332a",
       "ssr": [
         "Bare portless works out of the box.",
         "PORTLESS_SYNC_HOSTS",

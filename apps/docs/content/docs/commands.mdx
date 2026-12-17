@@ -16,7 +16,7 @@ portless                      # monorepo root: start all apps
 portless --script start       # run "start" instead of "dev"
 ```
 
-Use `portless.json` or `.config/portless.json` to override defaults. See [Configuration](/configuration).
+Set `"proxy": false` to run a single app directly with `portless` or `portless run`. Use `portless.json` or `.config/portless.json` to override defaults. See [Configuration](/configuration).
 
 ## Run an app
 
@@ -27,7 +27,7 @@ portless <name> <cmd> [args...]
 
 `portless run` infers the project name from portless config, `package.json`, git root, or directory name. When no command is given, runs the configured script (default: `"dev"`) from `package.json`. Use `--name` to override the inferred name while still applying worktree prefixes.
 
-`portless <name>` uses an explicit name with no inference or prefixing.
+`portless <name>` uses an explicit name with no inference or prefixing. For foreground launches, use `--quiet` to suppress Portless startup output or `--no-stdin` to disconnect the child's standard input. Put Portless flags before the child command. Value flags also accept an equals sign, as in `portless run --name=myapp next dev`.
 
 ```bash
 portless run                             # run dev script through proxy
@@ -68,7 +68,7 @@ Supported placeholders are `{PORT}`, `{HOST}`, and `{PORTLESS_URL}`. Portless re
     </tr>
     <tr>
       <td>`--force`</td>
-      <td>Override an existing route registered by another process</td>
+      <td>Take over a route and send SIGTERM to its displaced app process. Replacing a static alias leaves its external server running.</td>
     </tr>
     <tr>
       <td>`--h2c`</td>
@@ -234,7 +234,7 @@ portless myapp --tunnel ngrok next dev
 # -> https://abc123.ngrok.app
 ```
 
-Managed tunnel requests are public internet traffic. Portless keeps the child app bound to `127.0.0.1` and points the tunnel at the app port directly, rewriting `Host` to the route hostname. Public requests bypass the portless proxy, and no managed alias is registered for the generated public hostname. A path-prefixed route still exposes the whole app, including paths outside the prefix; portless prints a notice when starting one. Child processes receive `PORTLESS_TUNNEL_URL`. Manual aliases remain exact proxy routes, and unknown public `Host` headers are rejected.
+Managed tunnel requests are public internet traffic. Portless keeps the child app bound to `127.0.0.1` and points the tunnel at the app port directly, rewriting `Host` to the route hostname. Public requests bypass the portless proxy, and no managed alias is registered for the generated public hostname. A path-prefixed route still exposes the whole app, including paths outside the prefix; portless prints a notice when starting one. Child processes receive `PORTLESS_TUNNEL_URL`. Manual aliases remain exact proxy routes, and unrelated public `Host` headers get HTTP 421 (Misdirected Request). A registered public hostname with no matching path gets HTTP 404.
 
 `--cloudflare` and `PORTLESS_CLOUDFLARE=1` are aliases of `--tunnel cloudflare`. Cloudflare children receive both `PORTLESS_TUNNEL_URL` and `PORTLESS_CLOUDFLARE_URL`. Cloudflare startup waits for a registered connection and uses an empty config in the portless state directory.
 
@@ -293,11 +293,19 @@ portless get backend --json
 # }
 ```
 
+By default `get` computes a URL even before the app starts. Use `--active` to require a registered route or `--port` to print its backend port. The latter implies `--active` and requires a single exact route. For path-scoped apps, supply the registered prefix.
+
+```bash
+portless get backend --active
+portless get backend --port --path /api
+```
+
 ## Alias (static routes)
 
 ```bash
 portless alias <name> <port>
 portless alias <name> <port> --force
+portless alias <name> <port> --https
 portless alias <name> <port> --h2c
 portless alias <name> <port> --path /api
 portless alias --remove <name>
@@ -306,11 +314,21 @@ portless alias --remove <name>
 Register a route for a service not managed by portless (e.g. a Docker container). Aliases persist across stale-route cleanup. The `--h2c` and `--path` variants register HTTP/2 cleartext and path-scoped static routes, the same way they work for `portless <name> <cmd>`.
 
 ```bash
-portless alias my-postgres 5432         # -> https://my-postgres.localhost
-portless alias redis 6379               # -> https://redis.localhost
+portless alias api 8080                 # -> https://api.localhost
+portless alias secure 8443 --https      # verify the upstream for localhost
 portless alias grpc 50051 --h2c         # h2c / gRPC upstream
 portless alias myapp 4100 --path /legacy # path-scoped static route
-portless alias --remove my-postgres     # remove the alias
+portless alias --remove api             # remove the alias
+```
+
+Aliases forward web traffic. For a service that already speaks HTTPS, `--https` checks its certificate for `localhost` and requires a trusted issuer. It cannot be combined with `--h2c`.
+
+For example, in Windows PowerShell, move an alias from a web server on port 8080 to one on port 8081. The original server keeps running. Taking over a managed app route with `--force` instead signals its owner to stop.
+
+```powershell
+portless alias docs 8080
+portless alias docs 8081 --force
+portless alias --remove docs
 ```
 
 ## List routes
@@ -344,6 +362,7 @@ Path-scoped routes report their prefix in `path_prefix`, and h2c routes report `
 
 ```bash
 portless doctor
+portless doctor --json
 ```
 
 Runs read-only diagnostics across the local portless installation. Doctor checks Node.js, the resolved state directory and sudo handoff, ordered suffix lists including dotted suffixes, loopback or LAN proxy bind mode, proxy and route liveness, generated or custom certificate state, each `cert.<suffix>` page, hosts sync, mDNS tooling, background apps, the Node binary pinned by an installed startup service, Cloudflare and ngrok binaries, and Tailscale and NetBird availability.
@@ -373,8 +392,11 @@ On Linux it also trusts the CA in your Chrome/Chromium NSS database when one exi
 ## Clean up
 
 ```bash
+portless clean --dry-run
 portless clean
 ```
+
+Use `--dry-run` to preview cleanup without changing files, services or trust stores.
 
 Stops the proxy if it is running, removes the portless CA from the OS trust store when portless installed it, deletes allowlisted files under `~/.portless`, the system state directory, and `PORTLESS_STATE_DIR` when set, and removes the portless block from `/etc/hosts`. This includes generated CA, server, and cached host certificates, so the next HTTPS proxy start generates a new local CA. May prompt for elevated privileges. Custom `--cert` / `--key` paths are not removed.
 
@@ -425,7 +447,10 @@ portless completion fish > ~/.config/fish/completions/portless.fish
 
 ```bash
 portless proxy start
+portless proxy start --idle-exit 60
 ```
+
+Idle exit is off by default. Pass `--idle-exit` for five seconds or supply a delay in whole seconds. A new proxy gets a 30-second startup grace period. Static aliases keep it running. An idle shutdown preserves proxy settings for the next launch. Explicit `portless proxy stop` clears the session settings but remembers the idle preference. Use `--idle-exit 0` to disable it.
 
 <table>
   <thead>
@@ -511,11 +536,12 @@ Reports whether the proxy is running and how it is configured, without changing 
   "unprivileged": false,
   "stateDir": "/Users/me/.portless",
   "wildcard": false,
-  "lanIp": null
+  "lanIp": null,
+  "idleExit": null
 }
 ```
 
-`--json` prints this object on one line. Every field is always present. The first eight keys match upstream portless, so launchers written against it keep working, and `tlds` is the suffix list. `wildcard` (unregistered subdomains fall back to the parent) and `lanIp` (the LAN IP recorded for LAN mode) are fork additions. `pid`, `port`, `tls`, `tlds`, `lan`, `unprivileged`, `wildcard`, and `lanIp` are `null` while the proxy is not running, `pid` is also `null` when the pid file cannot be read, and `lanIp` is `null` outside LAN mode. `stateDir` holds `ca.pem` when HTTPS is on. The command exits 0 whether or not the proxy is running, so read `running`. `portless status` is unrelated: it is an alias of `portless list` and shows routes.
+`--json` prints this object on one line. Every field is always present. `idleExit` gives the delay in seconds or `null` if disabled or stopped. `tlds` is the suffix list. `wildcard` (unregistered subdomains fall back to the parent) and `lanIp` (the LAN IP recorded for LAN mode) are fork additions. `pid`, `port`, `tls`, `tlds`, `lan`, `unprivileged`, `wildcard`, and `lanIp` are `null` while the proxy is not running, `pid` is also `null` when the pid file cannot be read, and `lanIp` is `null` outside LAN mode. `stateDir` holds `ca.pem` when HTTPS is on. The command exits 0 whether or not the proxy is running, so read `running`. `portless status` is unrelated: it is an alias of `portless list` and shows routes.
 
 ### Stop
 
@@ -536,7 +562,14 @@ portless service uninstall
 
 Installs the proxy as an OS startup service. The default is HTTPS on port 443 with `.localhost` names, but `service install` accepts proxy options including `--port`, `--no-tls`, `--lan`, `--ip`, `--suffix`, `--tld`, `--wildcard`, `--cert`, and `--key`. Use `--state-dir <path>` or `PORTLESS_STATE_DIR=<path>` to choose where service state and logs are written.
 
-The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. Custom service suffix lists are persisted as `PORTLESS_SUFFIX`; `--suffix` and `--tld` may repeat. `portless service status` reports the installed port, HTTPS mode, configured suffixes, LAN mode, wildcard mode, state directory, and the Node binary the service pins, flagging it when that binary no longer exists (re-run `portless service install` to repair). macOS and Linux use a root-owned service so port 443 can bind at boot. Windows uses a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
+The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. Custom service suffix lists are persisted as `PORTLESS_SUFFIX`; `--suffix` and `--tld` may repeat. `portless service status` reports the installed port, HTTPS mode, configured suffixes, LAN mode, wildcard mode, state directory, and the Node binary the service pins, flagging it when that binary no longer exists (re-run `portless service install` to repair). macOS and system-wide Linux installations use a root-owned service. On macOS, Portless uses stable Homebrew paths when they resolve to the selected binaries. Installed services disable idle exit. Windows uses a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
+
+When Node is installed under your home directory on Linux, Portless uses a systemd user unit. Install and remove it without sudo. Choose a port your user can bind. Automatic hosts sync is disabled for this unit. User services normally start at login. To start at boot before login, enable lingering for your account.
+
+```bash
+portless service install --port 8443
+loginctl enable-linger "$USER"
+```
 
 ### LAN mode
 
@@ -548,7 +581,7 @@ portless proxy start --lan --https
 portless proxy start --lan --ip 192.168.1.42   # manual IP override
 ```
 
-Make it permanent by adding `export PORTLESS_LAN=1` to your shell profile. Portless also remembers LAN mode via `proxy.lan`, so a stopped LAN proxy starts in LAN mode again unless you override it with `PORTLESS_LAN=0` for that start.
+Make it permanent by adding `export PORTLESS_LAN=1` to your shell profile. An idle shutdown preserves LAN mode. An explicit `portless proxy stop` clears it.
 
 Uses `dns-sd` on macOS (built-in) and `avahi-publish-address` on Linux (`avahi-utils`). Not supported on Windows.
 
@@ -591,7 +624,7 @@ When a command registers a route, it asks the running proxy to write the entry i
 portless mcp [--tools <profiles>]
 ```
 
-Starts a stdio MCP server using line-delimited JSON-RPC. The default `core` profile includes route listing, URL lookup, static alias management, read-only background app tools (`bg_list`, `bg_status`, `bg_logs`), proxy status, and profile discovery. Use comma-separated profiles: `background` adds `bg_start`, `bg_stop`, and `bg_restart`, `proxy` adds proxy start, stop, and status tools, `diagnostics` adds doctor, prune, and version tools, and `all` enables every tool. Proxy start takes `suffix` (repeatable), `unprivileged`, `skipTrust`, and `routesCleanupInterval`. `get` and `bg_start` take `worktreePrefix` (use this prefix instead of the detected branch name, in a linked worktree or not) and `noWorktree` (skip the prefix); the two cannot be combined. `prune` stops the verified process group of an orphaned dev server, and `bg_stop` with `force` kills the recorded group. Sharing modes, `tunnel map`, and `bg clean` are not exposed. `default` aliases `core`; `full` aliases `all`.
+Starts a stdio MCP server using line-delimited JSON-RPC. The default `core` profile includes route listing, URL lookup, static alias management, read-only background app tools (`bg_list`, `bg_status`, `bg_logs`), proxy status, and profile discovery. Use comma-separated profiles: `background` adds `bg_start`, `bg_stop`, and `bg_restart`, `proxy` adds proxy start, stop, and status tools, `diagnostics` adds doctor, prune, and version tools, and `all` enables every tool. `wait_for_app` in the core profile waits for a registered loopback TCP listener. Supply `name`, an optional route `path` and `timeoutMs` (default 30000). It sends no HTTP requests. `get` accepts `active` and `port`, and `doctor` accepts `json`. Proxy start takes `suffix` (repeatable), `unprivileged`, `skipTrust`, `idleExit` in seconds and `routesCleanupInterval`. `get`, `wait_for_app` and `bg_start` take `worktreePrefix` (use this prefix instead of the detected branch name, in a linked worktree or not) and `noWorktree` (skip the prefix); the two cannot be combined. `prune` stops the verified process group of an orphaned dev server, and `bg_stop` with `force` kills the recorded group. Sharing modes, `tunnel map`, and `bg clean` are not exposed. `default` aliases `core`; `full` aliases `all`.
 
 Tools accept shared `cwd`, `extraArgs`, and `timeoutMs` arguments, except `tools_profiles`. Bad arguments (unknown or wrong type) and calls to a tool that is not enabled return a tool result with `isError: true` that explains the fix, so the model can correct its call; unknown arguments list the tool's own arguments. The server does not run dev servers; use `portless run <cmd>` in a shell.
 
