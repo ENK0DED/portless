@@ -262,7 +262,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "alias_add",
     "Add alias",
-    "Register a static route for a service portless does not run, such as a database.",
+    "Register a static route for an HTTP, HTTPS or h2c service running outside portless.",
     {
       name: NAME_PROPERTY,
       port: PORT_PROPERTY,
