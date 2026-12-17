@@ -1,59 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-export const LOADER_FILENAME = "turbo-env-loader.cjs";
-export const MANIFEST_FILENAME = "dev-manifest.json";
-
-// Every helper takes the resolved state directory (the one discoverState and
-// resolveStateDir return) and has no default. A default of ~/.portless would
-// quietly write into the user's real state when PORTLESS_STATE_DIR is set.
-
-export function loaderPath(baseDir: string): string {
-  return path.join(baseDir, LOADER_FILENAME);
-}
-
-export function manifestPath(baseDir: string): string {
-  return path.join(baseDir, MANIFEST_FILENAME);
-}
-
-/**
- * Generate the CJS loader script source. The manifest path is resolved
- * relative to the given base directory at runtime.
- */
-export function loaderSource(baseDir: string): string {
-  return `"use strict";
-var fs = require("fs");
-var path = require("path");
-var manifestPath = path.join(${JSON.stringify(baseDir)}, "dev-manifest.json");
-try {
-  var raw = fs.readFileSync(manifestPath, "utf-8");
-  var manifest = JSON.parse(raw);
-  var cwd = process.cwd();
-  var entry = manifest[cwd];
-  if (entry && typeof entry === "object") {
-    var keys = Object.keys(entry);
-    for (var i = 0; i < keys.length; i++) {
-      process.env[keys[i]] = entry[keys[i]];
-    }
-  }
-} catch (_) {}
-`;
-}
-
-/** Ensure the loader script exists. */
-export function ensureEnvLoader(baseDir: string): void {
-  fs.mkdirSync(baseDir, { recursive: true, mode: 0o755 });
-  const target = loaderPath(baseDir);
-  const source = loaderSource(baseDir);
-
-  try {
-    const existing = fs.readFileSync(target, "utf-8");
-    if (existing === source) return;
-  } catch {
-    // doesn't exist yet
-  }
-  fs.writeFileSync(target, source, { mode: 0o644 });
-}
+import { randomUUID, createHash } from "node:crypto";
+import { withEnsuredStateDir, withTrustedStateDir } from "./state-dir.js";
+import { resolveScript } from "./config.js";
 
 export interface ManifestEntry {
   PORT: string;
@@ -68,33 +18,66 @@ export interface ManifestEntry {
   [peerUrl: `PORTLESS_URL_${string}`]: string | undefined;
 }
 
-/**
- * Write the dev-manifest.json mapping package directories to env vars.
- * Keys are absolute paths to package directories.
- */
-export function writeManifest(entries: Record<string, ManifestEntry>, baseDir: string): void {
-  fs.mkdirSync(baseDir, { recursive: true, mode: 0o755 });
-  fs.writeFileSync(manifestPath(baseDir), JSON.stringify(entries, null, 2) + "\n", { mode: 0o644 });
+/** Each run owns one immutable loader, even for the same workspace and state directory. */
+export function publishTurboEnv(baseDir: string, entries: Record<string, ManifestEntry>) {
+  const name = `turbo-env-${randomUUID()}.cjs`;
+  const source = `"use strict";
+const entries = JSON.parse(${JSON.stringify(JSON.stringify(entries))});
+const dir = process.cwd();
+if (Object.hasOwn(entries,dir)) Object.assign(process.env,entries[dir]);
+`;
+  withEnsuredStateDir(baseDir, (dir) => dir.writeAtomicFile(name, source, 0o600));
+  const file = path.resolve(baseDir, name);
+  return {
+    file,
+    nodeOptions: buildNodeOptions(file),
+    dispose() {
+      withTrustedStateDir(baseDir, (dir) => dir.removeFile(name));
+    },
+  };
 }
 
-/** Remove the dev-manifest.json file. */
-export function removeManifest(baseDir: string): void {
-  try {
-    fs.unlinkSync(manifestPath(baseDir));
-  } catch {
-    // already gone
+export function buildNodeOptions(file: string): string {
+  const arg = /[\s"]/.test(file) ? JSON.stringify(file) : file;
+  return [`--require ${arg}`, process.env.NODE_OPTIONS].filter(Boolean).join(" ");
+}
+
+export function canRunRootScript(script: string, root: string): boolean {
+  const visited = new Set<string>();
+  while (!visited.has(script)) {
+    visited.add(script);
+    const tokens = resolveScript(script, root);
+    if (!tokens?.length) return false;
+    if (tokens.some((token) => /^portless(?:\.cmd)?$/i.test(path.basename(token)))) return false;
+    if (!/^(bun|npm|pnpm|yarn)$/.test(tokens[0]!) || tokens[1] !== "run" || !tokens[2]) return true;
+    script = tokens[2];
   }
+  return false;
 }
 
-/**
- * Build the NODE_OPTIONS value with the --require loader prepended.
- * Preserves any existing NODE_OPTIONS value.
- */
-export function buildNodeOptions(baseDir: string): string {
-  const existing = process.env.NODE_OPTIONS || "";
-  const lp = loaderPath(baseDir);
-  const requireFlag = lp.includes(" ") ? `--require "${lp}"` : `--require ${lp}`;
-  return existing ? `${requireFlag} ${existing}` : requireFlag;
+/** Preserve a caller-provided CA bundle. Node reads this before executing a loader. */
+export function childCaBundle(
+  dir: string,
+  inherited = process.env.NODE_EXTRA_CA_CERTS
+): string | undefined {
+  try {
+    return withTrustedStateDir(dir, (handle) => {
+      const ca = handle.readFile("ca.pem");
+      if (!ca?.length) return inherited;
+      const local = path.resolve(dir, "ca.pem");
+      if (!inherited || path.resolve(inherited) === local) return local;
+      const existing = fs.readFileSync(inherited, "utf8");
+      const pem = ca.toString().trim();
+      if (existing.includes(pem)) return path.resolve(inherited);
+      const combined = existing.trimEnd() + "\n" + pem + "\n";
+      const hash = createHash("sha256").update(combined).digest("hex");
+      const name = `ca-bundle-${hash}.pem`;
+      handle.writeAtomicFile(name, combined, 0o600);
+      return path.resolve(dir, name);
+    });
+  } catch {
+    return inherited;
+  }
 }
 
 /** Check whether a readable turbo.json or turbo.jsonc exists at the given workspace root. */

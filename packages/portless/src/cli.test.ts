@@ -7062,7 +7062,7 @@ const state = process.env.PORTLESS_STATE_DIR;
 const seen = {
   nodeOptions: process.env.NODE_OPTIONS,
   manifestInState: fs.existsSync(path.join(state, "dev-manifest.json")),
-  loaderInState: fs.existsSync(path.join(state, "turbo-env-loader.cjs")),
+  loaderInState: fs.readdirSync(state).find(name=>name.startsWith("turbo-env-") && name.endsWith(".cjs")),
   apps: {},
 };
 const probe =
@@ -7115,14 +7115,14 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
           const seen = JSON.parse(fs.readFileSync(capFile, "utf-8")) as {
             nodeOptions: string;
             manifestInState: boolean;
-            loaderInState: boolean;
+            loaderInState: string;
             apps: Record<string, Record<string, string>>;
           };
-          const loader = path.join(stateDir, "turbo-env-loader.cjs");
+          const loader = path.join(stateDir, seen.loaderInState);
 
           // Written to the isolated state dir while the run is live ...
-          expect(seen.manifestInState).toBe(true);
-          expect(seen.loaderInState).toBe(true);
+          expect(seen.manifestInState).toBe(false);
+          expect(seen.loaderInState).toMatch(/^turbo-env-.+\.cjs$/);
           expect(seen.nodeOptions).toBe(`--require ${loader}`);
           // ... and the loader reads the manifest from there, so each package
           // gets its own env, peer URL variables included.
@@ -7143,9 +7143,9 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
           });
           expect(seen.apps.web.PORT).not.toBe(seen.apps.api.PORT);
 
-          // Cleanup removes the manifest from the same place; the loader stays.
+          // Cleanup removes the run’s private loader.
           expect(fs.existsSync(path.join(stateDir, "dev-manifest.json"))).toBe(false);
-          expect(fs.readFileSync(loader, "utf-8")).toContain(JSON.stringify(stateDir));
+          expect(fs.existsSync(loader)).toBe(false);
           // Nothing reached the default state dir.
           expect(fs.existsSync(path.join(fakeHome, ".portless"))).toBe(false);
         } finally {
@@ -7300,4 +7300,37 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
       90_000
     );
   });
+});
+
+describe("single app proxy opt-out", () => {
+  it.each([{ args: [] }, { args: ["run"] }, { args: ["run", "node", "probe.cjs"] }])(
+    "runs without touching state for %s",
+    ({ args }) => {
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "portless-optout-"));
+      const state = path.join(cwd, "state");
+      try {
+        fs.writeFileSync(
+          path.join(cwd, "package.json"),
+          JSON.stringify({
+            name: "optout",
+            scripts: { dev: "node probe.cjs" },
+            portless: { proxy: false },
+          })
+        );
+        fs.writeFileSync(
+          path.join(cwd, "probe.cjs"),
+          'console.log("proxy="+process.env.PORTLESS_URL)'
+        );
+        const result = run(args, {
+          cwd,
+          env: { PORTLESS_STATE_DIR: state, PORTLESS_PORT: "59999", PORTLESS_HTTPS: "0" },
+        });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain("proxy=undefined");
+        expect(fs.existsSync(state)).toBe(false);
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    }
+  );
 });

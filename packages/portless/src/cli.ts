@@ -190,13 +190,7 @@ import {
 import type { AppConfig, WorktreeBranchMode } from "./config.js";
 import { findWorkspaceRoot, discoverWorkspacePackages } from "./workspace.js";
 import type { WorkspacePackage } from "./workspace.js";
-import {
-  ensureEnvLoader,
-  writeManifest,
-  removeManifest,
-  buildNodeOptions,
-  hasTurboConfig,
-} from "./turbo.js";
+import { publishTurboEnv, canRunRootScript, childCaBundle, hasTurboConfig } from "./turbo.js";
 import type { ManifestEntry } from "./turbo.js";
 import { formatViteAllowedHosts } from "./vite.js";
 import { buildServiceUninstallSudoArgs, handleService, tryUninstallService } from "./service.js";
@@ -2587,13 +2581,8 @@ async function runApp(
     delete baseChildEnv.HOST;
   }
   const inheritedChildEnv = { ...baseChildEnv, ...childEnv };
-  const caEnv: Record<string, string> = {};
-  if (tls && !inheritedChildEnv.NODE_EXTRA_CA_CERTS) {
-    const caPath = path.join(stateDir, "ca.pem");
-    if (fs.existsSync(caPath)) {
-      caEnv.NODE_EXTRA_CA_CERTS = caPath;
-    }
-  }
+  const ca = tls ? childCaBundle(stateDir, inheritedChildEnv.NODE_EXTRA_CA_CERTS) : undefined;
+  const caEnv = ca ? { NODE_EXTRA_CA_CERTS: ca } : {};
 
   const viteRouteMetadata = loadViteRouteMetadata(store, hostnames, routePathPrefix);
 
@@ -3929,6 +3918,8 @@ ${colors.bold("Examples:")}
 ${colors.bold("Configuration (portless.json or .config/portless.json):")}
   Optional. Portless works out of the box by running the "dev" script
   from package.json. Use a portless config file to override defaults.
+  Set "proxy": false to skip proxy setup in default mode and run.
+  Each Turbo run has a private loader. Pass NODE_OPTIONS through Turbo.
 
   Override name:   { "name": "myapp" }
   Override script: { "name": "myapp", "script": "start" }
@@ -6109,6 +6100,10 @@ async function handleDefaultSingle(
     process.exit(1);
   }
 
+  if (appConfig?.config.proxy === false) {
+    spawnCommand(resolved, { env: process.env });
+    return;
+  }
   let baseName: string;
   let nameSource: string;
 
@@ -6212,6 +6207,9 @@ function spawnChildProcess(
 ): ReturnType<typeof spawn> {
   const spawnedAt = Date.now();
   const child = spawnUnguardedChildProcess(commandArgs, env, cwd);
+  child.once("error", (err) =>
+    console.error(colors.red(`Failed to run ${commandArgs[0]}: ${err.message}`))
+  );
   guardWindowsOrphans(child, spawnedAt);
   return child;
 }
@@ -6219,8 +6217,12 @@ function spawnChildProcess(
 function spawnUnguardedChildProcess(
   commandArgs: string[],
   env: Record<string, string | undefined>,
-  cwd: string
+  cwd: string,
+  inherit = false
 ): ReturnType<typeof spawn> {
+  const stdio: ["ignore" | "inherit", "pipe" | "inherit", "pipe" | "inherit"] = inherit
+    ? ["inherit", "inherit", "inherit"]
+    : ["ignore", "pipe", "pipe"];
   if (isWindows) {
     const resolved = resolveWindowsExecutable(commandArgs[0], env.PATH ?? env.Path ?? "");
     if (resolved) {
@@ -6231,7 +6233,7 @@ function spawnUnguardedChildProcess(
           [cmdEscapeCommand(resolved), ...commandArgs.slice(1).map(cmdEscape)].join(" ") +
           '"';
         return spawn("cmd.exe", ["/d", "/v:off", "/s", "/c", cmdline], {
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio,
           env,
           cwd,
           windowsVerbatimArguments: true,
@@ -6239,7 +6241,7 @@ function spawnUnguardedChildProcess(
       }
 
       return spawn(resolved, commandArgs.slice(1), {
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio,
         env,
         cwd,
       });
@@ -6247,7 +6249,7 @@ function spawnUnguardedChildProcess(
   }
 
   return spawn(commandArgs[0], commandArgs.slice(1), {
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio,
     env,
     cwd,
     ...(isWindows ? {} : { detached: true }),
@@ -6358,10 +6360,8 @@ async function spawnProxiedApp(
     };
 
     if (tls) {
-      const caPath = path.join(stateDir, "ca.pem");
-      if (fs.existsSync(caPath)) {
-        env.NODE_EXTRA_CA_CERTS = caPath;
-      }
+      const ca = childCaBundle(stateDir, env.NODE_EXTRA_CA_CERTS);
+      if (ca) env.NODE_EXTRA_CA_CERTS = ca;
     }
   }
 
@@ -6385,7 +6385,7 @@ async function spawnProxiedApp(
   const capturedHostnames = hostnames;
   const capturedPathPrefix = routePathPrefix;
   const settled = new Promise<void>((resolve) => {
-    child.on("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       exitCodes.set(app.name, code);
       if (code !== 0 && code !== null) {
         console.error(colors.red(`[${app.name}] exited with code ${code}`));
@@ -6442,7 +6442,7 @@ function spawnTaskApp(
   const child = spawnChildProcess(app.commandArgs, pkgEnv, app.pkg.dir);
   pipeOutput(child, chalk.gray(`[${app.name}]`));
 
-  child.on("exit", (code, signal) => {
+  child.once("close", (code, signal) => {
     exitCodes.set(app.name, code);
     if (code !== 0 && code !== null) {
       console.error(colors.red(`[${app.name}] exited with code ${code}`));
@@ -6664,6 +6664,7 @@ async function runWithTurbo(
     onWarning: (msg: string) => console.warn(colors.yellow(msg)),
   });
 
+  const ca = tls ? childCaBundle(stateDir) : undefined;
   const manifest: Record<string, ManifestEntry> = {};
   const routes: { hostnames: string[]; pathPrefix: string }[] = [];
   const appUrls: { label: string; url: string }[] = [];
@@ -6712,17 +6713,19 @@ async function runWithTurbo(
         onNotice: (message) => console.log(colors.gray(`[${app.name}] ${message}`)),
       }),
     };
-    if (tls) {
-      const caPath = path.join(stateDir, "ca.pem");
-      if (fs.existsSync(caPath)) {
-        entry.NODE_EXTRA_CA_CERTS = caPath;
-      }
-    }
+    if (ca) entry.NODE_EXTRA_CA_CERTS = ca;
     manifest[app.pkg.dir] = entry;
   }
 
-  ensureEnvLoader(stateDir);
-  writeManifest(manifest, stateDir);
+  const publication = publishTurboEnv(stateDir, manifest);
+  const retire = () => {
+    try {
+      publication.dispose();
+    } catch {
+      /* State already removed. */
+    }
+  };
+  process.once("exit", retire);
 
   if (appUrls.length > 0) {
     const maxLabel = Math.max(...appUrls.map((a) => a.label.length));
@@ -6734,7 +6737,7 @@ async function runWithTurbo(
   console.log("");
 
   const pm = detectPackageManager(wsRoot);
-  const useRootScript = hasScript(scriptName, wsRoot);
+  const useRootScript = canRunRootScript(scriptName, wsRoot);
   const turboArgs = useRootScript
     ? [pm, "run", scriptName, ...extraArgs]
     : pm === "npm"
@@ -6744,15 +6747,17 @@ async function runWithTurbo(
         : [pm, "exec", "turbo", "run", scriptName, ...extraArgs];
 
   const turboSpawnedAt = Date.now();
-  const turboChild = spawn(turboArgs[0], turboArgs.slice(1), {
-    stdio: "inherit",
-    cwd: wsRoot,
-    env: {
+  const turboChild = spawnUnguardedChildProcess(
+    turboArgs,
+    {
       ...process.env,
-      NODE_OPTIONS: buildNodeOptions(stateDir),
+      PATH: augmentedPath(process.env, wsRoot),
+      NODE_OPTIONS: publication.nodeOptions,
+      ...(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}),
     },
-    ...(isWindows ? {} : { detached: true }),
-  });
+    wsRoot,
+    true
+  );
   guardWindowsOrphans(turboChild, turboSpawnedAt);
   if (turboChild.pid) {
     // Turbo's apps share its process group, so one record covers every route.
@@ -6781,7 +6786,8 @@ async function runWithTurbo(
     for (const { hostnames, pathPrefix } of routes) {
       removeRoutes(store, hostnames, process.pid, { pathPrefix });
     }
-    removeManifest(stateDir);
+    process.removeListener("exit", retire);
+    retire();
   };
 
   process.on("SIGHUP", cleanup);
@@ -6789,7 +6795,11 @@ async function runWithTurbo(
   process.on("SIGTERM", cleanup);
 
   const exitCode = await new Promise<number | null>((resolve) => {
-    turboChild.on("exit", (code) => resolve(code));
+    turboChild.once("error", (err) => {
+      console.error(colors.red(`Failed to run ${turboArgs[0]}: ${err.message}`));
+      resolve(1);
+    });
+    turboChild.once("exit", (code) => resolve(code));
   });
 
   cleanup();
@@ -6883,7 +6893,8 @@ async function runWithDirectSpawn(
     children.map(
       (child) =>
         new Promise<void>((resolve) => {
-          child.on("exit", () => resolve());
+          if (child.exitCode !== null || child.signalCode !== null || !child.pid) resolve();
+          else child.once("close", () => resolve());
         })
     )
   );
@@ -6924,6 +6935,10 @@ async function handleRunMode(args: string[], globalScript?: string): Promise<voi
     process.exit(1);
   }
 
+  if (appConfig?.config.proxy === false) {
+    spawnCommand(parsed.commandArgs, { env: { ...process.env, ...parsed.childEnv } });
+    return;
+  }
   let baseName: string;
   let nameSource: string;
 

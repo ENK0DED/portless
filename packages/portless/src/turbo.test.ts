@@ -3,15 +3,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import {
-  ensureEnvLoader,
-  writeManifest,
-  removeManifest,
+  publishTurboEnv,
+  childCaBundle,
+  canRunRootScript,
   buildNodeOptions,
   hasTurboConfig,
-  loaderPath,
-  manifestPath,
-  loaderSource,
 } from "./turbo.js";
+import { execFileSync } from "node:child_process";
 
 function createTmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "portless-turbo-test-"));
@@ -56,144 +54,56 @@ describe("hasTurboConfig", () => {
   });
 });
 
-describe("ensureEnvLoader", () => {
-  let tmpDir: string;
-
+describe("workspace environment", () => {
+  let dir: string;
   beforeEach(() => {
-    tmpDir = createTmpDir();
+    dir = fs.realpathSync(createTmpDir());
   });
-
-  afterEach(() => {
-    cleanupDir(tmpDir);
+  afterEach(() => cleanupDir(dir));
+  it("isolates concurrent runs in the same workspace and only removes its own loader", () => {
+    const launch = (port: string) =>
+      publishTurboEnv(dir, {
+        [dir]: { PORT: port, HOST: "localhost", PORTLESS_URL: "https://site.localhost" },
+      });
+    const first = launch("4001"),
+      second = launch("4002");
+    const read = (nodeOptions: string) =>
+      execFileSync(process.execPath, ["-p", "process.env.PORT"], {
+        cwd: dir,
+        env: { ...process.env, NODE_OPTIONS: nodeOptions },
+        encoding: "utf8",
+      }).trim();
+    expect(first.file).not.toBe(second.file);
+    expect(read(first.nodeOptions)).toBe("4001");
+    expect(read(second.nodeOptions)).toBe("4002");
+    first.dispose();
+    expect(read(second.nodeOptions)).toBe("4002");
+    second.dispose();
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
-
-  it("creates the loader file", () => {
-    ensureEnvLoader(tmpDir);
-    const target = loaderPath(tmpDir);
-    expect(fs.existsSync(target)).toBe(true);
-    const content = fs.readFileSync(target, "utf-8");
-    expect(content).toContain("dev-manifest.json");
-    expect(content).toContain("process.env");
+  it("quotes spaced loader paths", () => {
+    expect(buildNodeOptions("/dir with spaces/file.cjs")).toContain(
+      '--require "/dir with spaces/file.cjs"'
+    );
   });
-
-  it("is idempotent", () => {
-    ensureEnvLoader(tmpDir);
-    const first = fs.readFileSync(loaderPath(tmpDir), "utf-8");
-    ensureEnvLoader(tmpDir);
-    const second = fs.readFileSync(loaderPath(tmpDir), "utf-8");
-    expect(first).toBe(second);
+  it("guards root scripts and delegation cycles", () => {
+    fs.writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({
+        scripts: { dev: "bun run next", next: "portless", bad: "npm run bad", ok: "turbo run dev" },
+      })
+    );
+    expect(canRunRootScript("dev", dir)).toBe(false);
+    expect(canRunRootScript("bad", dir)).toBe(false);
+    expect(canRunRootScript("ok", dir)).toBe(true);
   });
-
-  it("updates the loader if source changes", () => {
-    const target = loaderPath(tmpDir);
-    fs.writeFileSync(target, "old content");
-    ensureEnvLoader(tmpDir);
-    const content = fs.readFileSync(target, "utf-8");
-    expect(content).toBe(loaderSource(tmpDir));
-  });
-});
-
-describe("writeManifest / removeManifest", () => {
-  let tmpDir: string;
-
-  beforeEach(() => {
-    tmpDir = createTmpDir();
-  });
-
-  afterEach(() => {
-    cleanupDir(tmpDir);
-  });
-
-  it("writes and reads manifest JSON", () => {
-    const entries = {
-      "/path/to/app": {
-        PORT: "3001",
-        HOST: "127.0.0.1",
-        PORTLESS_URL: "https://app.project.local",
-      },
-    };
-    writeManifest(entries, tmpDir);
-    const raw = fs.readFileSync(manifestPath(tmpDir), "utf-8");
-    expect(JSON.parse(raw)).toEqual(entries);
-  });
-
-  it("includes NODE_EXTRA_CA_CERTS when provided", () => {
-    const entries = {
-      "/path/to/app": {
-        PORT: "3001",
-        HOST: "127.0.0.1",
-        PORTLESS_URL: "https://app.project.local",
-        NODE_EXTRA_CA_CERTS: "/home/user/.portless/ca.pem",
-      },
-    };
-    writeManifest(entries, tmpDir);
-    const raw = fs.readFileSync(manifestPath(tmpDir), "utf-8");
-    expect(JSON.parse(raw)["/path/to/app"].NODE_EXTRA_CA_CERTS).toBe("/home/user/.portless/ca.pem");
-  });
-
-  it("removeManifest deletes the file", () => {
-    writeManifest({}, tmpDir);
-    expect(fs.existsSync(manifestPath(tmpDir))).toBe(true);
-    removeManifest(tmpDir);
-    expect(fs.existsSync(manifestPath(tmpDir))).toBe(false);
-  });
-
-  it("removeManifest is safe when file does not exist", () => {
-    expect(() => removeManifest(tmpDir)).not.toThrow();
-  });
-});
-
-describe("buildNodeOptions", () => {
-  let tmpDir: string;
-  const originalNodeOptions = process.env.NODE_OPTIONS;
-
-  beforeEach(() => {
-    tmpDir = createTmpDir();
-  });
-
-  afterEach(() => {
-    cleanupDir(tmpDir);
-    if (originalNodeOptions !== undefined) {
-      process.env.NODE_OPTIONS = originalNodeOptions;
-    } else {
-      delete process.env.NODE_OPTIONS;
-    }
-  });
-
-  it("sets --require when NODE_OPTIONS is empty", () => {
-    delete process.env.NODE_OPTIONS;
-    const result = buildNodeOptions(tmpDir);
-    expect(result).toBe(`--require ${loaderPath(tmpDir)}`);
-  });
-
-  it("prepends --require to existing NODE_OPTIONS", () => {
-    process.env.NODE_OPTIONS = "--max-old-space-size=4096";
-    const result = buildNodeOptions(tmpDir);
-    expect(result).toBe(`--require ${loaderPath(tmpDir)} --max-old-space-size=4096`);
-  });
-
-  it("quotes the loader path when it contains spaces", () => {
-    delete process.env.NODE_OPTIONS;
-    const spacedDir = path.join(tmpDir, "path with spaces");
-    fs.mkdirSync(spacedDir, { recursive: true });
-    const result = buildNodeOptions(spacedDir);
-    expect(result).toBe(`--require "${loaderPath(spacedDir)}"`);
-  });
-});
-
-describe("loaderSource", () => {
-  it("references the correct manifest path", () => {
-    const source = loaderSource("/custom/base");
-    expect(source).toContain("/custom/base");
-    expect(source).toContain("dev-manifest.json");
-  });
-
-  it("escapes backslashes for Windows paths", () => {
-    const source = loaderSource("C:\\Users\\test\\.portless");
-    expect(source).toContain("dev-manifest.json");
-    // JSON.stringify produces doubled backslashes in the JS source text.
-    // Verify exactly doubled (not quadrupled from a redundant manual escape).
-    expect(source).toContain("C:\\\\Users\\\\test\\\\.portless");
-    expect(source).not.toContain("C:\\\\\\\\Users");
+  it("combines inherited and local trust without overwriting the caller bundle", () => {
+    fs.writeFileSync(path.join(dir, "ca.pem"), "LOCAL", { mode: 0o644 });
+    const original = path.join(dir, "original.pem");
+    fs.writeFileSync(original, "ORIGINAL");
+    const merged = childCaBundle(dir, original)!;
+    expect(fs.readFileSync(merged, "utf8")).toBe("ORIGINAL\nLOCAL\n");
+    expect(fs.readFileSync(original, "utf8")).toBe("ORIGINAL");
+    expect(childCaBundle(dir, merged)).toBe(merged);
   });
 });

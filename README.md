@@ -222,6 +222,10 @@ Turbo runs each package's `dev` script, which invokes portless. Portless reads t
 
 When `portless` runs from a workspace root, it uses the existing Turbo integration to preserve task ordering when either `turbo.json` or `turbo.jsonc` is readable. Set `"turbo": false` in the root portless configuration to use direct spawning instead.
 
+Each Turbo run uses its own private environment loader in the state directory and removes it on exit. Allow `NODE_OPTIONS` through Turbo's environment filter. Avoid calling portless recursively from the root script. When HTTPS is enabled, portless combines the local CA with a readable `NODE_EXTRA_CA_CERTS` bundle without changing the original file.
+
+Set `"proxy": false` for a non-server task. In single-app default mode and `portless run`, this runs the command directly without starting the proxy, registering a route or injecting proxy variables. Explicit named launches still use the proxy.
+
 ## Use in package.json
 
 You can still use portless in `package.json` scripts:
