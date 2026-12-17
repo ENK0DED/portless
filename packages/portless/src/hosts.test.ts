@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it, expect } from "vitest";
+import { vi, afterEach, beforeEach, describe, it, expect } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,6 +13,8 @@ import {
   shouldAutoSyncHosts,
   syncHostsFile,
 } from "./hosts.js";
+
+vi.mock("node:fs", async (importOriginal) => ({ ...(await importOriginal<typeof fs>()) }));
 
 // ---------------------------------------------------------------------------
 // extractManagedBlock
@@ -266,6 +268,38 @@ describe("hosts file write path", () => {
       // The file may not exist.
     }
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    "# portless-start",
+    "# portless-end",
+    "# portless-end\n# portless-start",
+    "# portless-start\n# portless-start\n# portless-end",
+    "# portless-start\n# portless-end\n# portless-end",
+    "# portless-start\n# portless-end\n# portless-start\n# portless-end",
+    "127.0.0.1 foreign # portless-start\n# portless-end",
+    "# portless-start\n# portless-end-something",
+  ])("leaves ambiguous blocks untouched during sync and cleanup (%s)", (markers) => {
+    const content = "127.0.0.1 localhost\n" + markers + "\n";
+    fs.writeFileSync(hostsPath, content);
+    expect(blockMatchesHostnames(content, [])).toBe(false);
+    expect(syncHostsFile(["a.localhost"], hostsPath)).toBe(false);
+    expect(cleanHostsFile(hostsPath)).toBe(false);
+    expect(removeBlock(content)).toBe(content);
+    expect(fs.readFileSync(hostsPath, "utf8")).toBe(content);
+  });
+
+  it("verifies cleanup even when a short write leaves no markers", () => {
+    fs.writeFileSync(hostsPath, "127.0.0.1 foreign\n# portless-start\n# portless-end\n");
+    const write = fs.writeFileSync;
+    const spy = vi
+      .spyOn(fs, "writeFileSync")
+      .mockImplementationOnce(() => write(hostsPath, "127."));
+    try {
+      expect(cleanHostsFile(hostsPath)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("preserves foreign entries beside the managed block", () => {

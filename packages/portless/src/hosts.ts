@@ -27,16 +27,38 @@ function readHostsFile(hostsPath: string): string | null {
   }
 }
 
+/** Only a single, ordered pair of standalone marker lines is safe to edit. */
+function managedRange(content: string): { start: number; end: number } | null | false {
+  const start = content.indexOf(MARKER_START);
+  const end = content.indexOf(MARKER_END);
+  if (start === -1 && end === -1) return null;
+  if (
+    start === -1 ||
+    end <= start ||
+    start !== content.lastIndexOf(MARKER_START) ||
+    end !== content.lastIndexOf(MARKER_END)
+  )
+    return false;
+  const standalone = (index: number, marker: string) => {
+    const next = content.indexOf("\n", index);
+    return (
+      content.slice(content.lastIndexOf("\n", index) + 1, next < 0 ? undefined : next).trim() ===
+      marker
+    );
+  };
+  if (!standalone(start, MARKER_START) || !standalone(end, MARKER_END)) return false;
+  return { start, end };
+}
+
 /**
  * Extract the portless-managed block from /etc/hosts content.
  * Returns the lines between the markers (exclusive), or an empty array
  * if no managed block exists.
  */
 export function extractManagedBlock(content: string): string[] {
-  const startIdx = content.indexOf(MARKER_START);
-  const endIdx = content.indexOf(MARKER_END);
-  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return [];
-  const block = content.slice(startIdx + MARKER_START.length, endIdx);
+  const range = managedRange(content);
+  if (!range) return [];
+  const block = content.slice(range.start + MARKER_START.length, range.end);
   return block
     .split("\n")
     .map((l) => l.trim())
@@ -48,11 +70,10 @@ export function extractManagedBlock(content: string): string[] {
  * the cleaned content with trailing newlines normalized.
  */
 export function removeBlock(content: string): string {
-  const startIdx = content.indexOf(MARKER_START);
-  const endIdx = content.indexOf(MARKER_END);
-  if (startIdx === -1 || endIdx === -1) return content;
-  const before = content.slice(0, startIdx);
-  const after = content.slice(endIdx + MARKER_END.length);
+  const range = managedRange(content);
+  if (!range) return content;
+  const before = content.slice(0, range.start);
+  const after = content.slice(range.end + MARKER_END.length);
   return (before + after).replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
 }
 
@@ -113,6 +134,9 @@ export function shouldAutoSyncHosts(syncVal: string | undefined): boolean {
  * a removed route resolving indefinitely.
  */
 export function blockMatchesHostnames(content: string, hostnames: string[]): boolean {
+  const range = managedRange(content);
+  if (range === false) return false;
+  if (hostnames.length === 0) return range === null;
   const lines = extractManagedBlock(content);
   const wanted = new Set(hostnames);
   if (wanted.size !== hostnames.length) return false;
@@ -145,26 +169,20 @@ export function blockMatchesHostnames(content: string, hostnames: string[]): boo
 export function syncHostsFile(hostnames: string[], hostsPath = HOSTS_PATH): boolean {
   const uniqueHostnames = deduplicateHostnames(hostnames);
   const content = readHostsFile(hostsPath);
-  if (content === null) return false;
+  if (content === null || managedRange(content) === false) return false;
   if (blockMatchesHostnames(content, uniqueHostnames)) return true;
 
   try {
     const cleaned = removeBlock(content);
-
-    if (uniqueHostnames.length === 0) {
-      fs.writeFileSync(hostsPath, cleaned);
-    } else {
-      const block = buildBlock(uniqueHostnames);
-      // A missing or empty file holds only the block, with no leading blank line.
-      const prefix = cleaned.trim() === "" ? "" : cleaned.trimEnd() + "\n\n";
-      fs.writeFileSync(hostsPath, prefix + block + "\n");
-    }
+    const prefix = cleaned.trim() === "" ? "" : cleaned.trimEnd() + "\n\n";
+    const next =
+      uniqueHostnames.length === 0 ? cleaned : prefix + buildBlock(uniqueHostnames) + "\n";
+    fs.writeFileSync(hostsPath, next);
+    // Compare the entire file so a partial write cannot masquerade as cleanup.
+    return fs.readFileSync(hostsPath, "utf-8") === next;
   } catch {
     return false;
   }
-
-  const verification = readHostsFile(hostsPath);
-  return verification !== null && blockMatchesHostnames(verification, uniqueHostnames);
 }
 
 /**
@@ -172,15 +190,7 @@ export function syncHostsFile(hostnames: string[], hostsPath = HOSTS_PATH): bool
  * Returns true on success, false on failure.
  */
 export function cleanHostsFile(hostsPath = HOSTS_PATH): boolean {
-  const content = readHostsFile(hostsPath);
-  if (content === null) return false;
-  try {
-    if (!content.includes(MARKER_START)) return true;
-    fs.writeFileSync(hostsPath, removeBlock(content));
-    return true;
-  } catch {
-    return false;
-  }
+  return syncHostsFile([], hostsPath);
 }
 
 /**
