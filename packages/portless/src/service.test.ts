@@ -957,6 +957,34 @@ describe("handleService", () => {
     expect(createCalls.every(([, args]) => args.includes("/XML"))).toBe(true);
   });
 
+  it("uses the installed user unit for status and uninstall even from a different Node installation", async () => {
+    setPlatform("linux");
+    setGetuid(1234);
+    vi.stubEnv("XDG_CONFIG_HOME", "/home/alice/config");
+    vi.stubEnv("SUDO_USER", undefined);
+    const unitPath = "/home/alice/config/systemd/user/portless.service";
+    vi.mocked(existsSync).mockImplementation((file) => file === unitPath);
+    vi.mocked(readFileSync).mockImplementation(() => "");
+    const runner = vi.fn(() => ({ status: 0, stdout: "", stderr: "" }));
+    const options = { entryScript: "/fake/cli.js", runner };
+    try {
+      await handleService(["service", "status"], options);
+      await handleService(["service", "uninstall"], options);
+      expect(runner).toHaveBeenCalledWith("systemctl", ["--user", "is-active", "portless.service"]);
+      expect(runner).toHaveBeenCalledWith("systemctl", [
+        "--user",
+        "disable",
+        "--now",
+        "portless.service",
+      ]);
+      expect(runner).toHaveBeenCalledWith("systemctl", ["--user", "daemon-reload"]);
+      expect(rmSync).toHaveBeenCalledWith(unitPath, { force: true });
+      expect(exitSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("stops an existing proxy before restarting the Linux service", async () => {
     setPlatform("linux");
     setGetuid(0);
