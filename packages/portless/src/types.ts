@@ -1,7 +1,7 @@
 import type { LeaseConnection, LeaseResult } from "./idle-exit.js";
 
 /** Route info used by the proxy server to map hostnames to ports. */
-export type RouteProtocol = "http1" | "h2c";
+export type RouteProtocol = "http1" | "h2c" | "https";
 
 export type TunnelProviderName = "ngrok" | "cloudflare";
 

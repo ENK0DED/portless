@@ -10,6 +10,8 @@ import {
 import * as http from "node:http";
 import * as http2 from "node:http2";
 import * as net from "node:net";
+import * as nodeTls from "node:tls";
+import * as https from "node:https";
 import * as crypto from "node:crypto";
 import { parsePort } from "./utils.js";
 import type { ProxyServerOptions, RouteInfo, TunnelAlias } from "./types.js";
@@ -150,6 +152,14 @@ export const LOOPBACK_DIAL_OPTIONS = {
   }) as net.LookupFunction,
 } as const;
 
+/** Always verify localhost, independent of the public Host header. */
+function connectLoopback(port: number, secure: boolean): net.Socket {
+  const options = { ...LOOPBACK_DIAL_OPTIONS, port };
+  return secure
+    ? nodeTls.connect({ ...options, servername: "localhost", rejectUnauthorized: true })
+    : net.connect(options);
+}
+
 function dialErrorMessage(err: NodeJS.ErrnoException): string {
   return err.message || err.code || "connection failed";
 }
@@ -230,7 +240,14 @@ const HOP_BY_HOP_HEADERS = new Set([
 ]);
 
 /** Hop-by-hop request headers that never belong on a forwarded plain HTTP request. */
-const REQUEST_HOP_BY_HOP_HEADERS = ["connection", "keep-alive", "proxy-connection", "upgrade"];
+const REQUEST_HOP_BY_HOP_HEADERS = [
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "upgrade",
+  "trailer",
+  "http2-settings",
+];
 
 /** Hop-by-hop response headers stripped on every path. Plain HTTP keeps transfer-encoding. */
 const RESPONSE_HOP_BY_HOP_HEADERS = REQUEST_HOP_BY_HOP_HEADERS;
@@ -259,6 +276,8 @@ function stripConnectionHeaders(headers: http.OutgoingHttpHeaders): void {
   }
 
   for (const key of Object.keys(headers)) {
+    // Keep framing and authority even when nominated by Connection.
+    if (["host", "content-length", "transfer-encoding"].includes(key.toLowerCase())) continue;
     if (key.toLowerCase() === "connection" || connectionTokens.has(key.toLowerCase())) {
       delete headers[key];
     }
@@ -502,11 +521,16 @@ function proxyH2c(
     if (!res.headersSent) {
       sendBadGateway(req, res, route, "The target app may not be running.");
     } else {
-      res.destroy();
+      res.destroy(err);
     }
   });
 
   proxyReq.on("end", () => {
+    if (!req.complete) {
+      req.unpipe(proxyReq);
+      req.resume();
+      proxyReq.end();
+    }
     if (!res.destroyed) res.end();
   });
 
@@ -793,9 +817,15 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     return matched?.slice(1) ?? primaryTld;
   };
   const caFingerprint = tls?.ca ? formatFingerprint(tls.ca) : undefined;
-  const upstreamAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 64 });
+  // Separate transport pools prevent a TLS alias from taking a cleartext
+  // socket for the same port. Replays always bypass both keep-alive pools.
+  const plainPool = new http.Agent({ keepAlive: true, maxFreeSockets: 64 });
+  const securePool = new http.Agent({ keepAlive: true, maxFreeSockets: 64 });
+  const plainReplay = new http.Agent({ keepAlive: false });
+  const secureReplay = new http.Agent({ keepAlive: false });
+  const agents = [plainPool, securePool, plainReplay, secureReplay];
   let closing = false;
-  type WaitingRequest = { send: () => void; fail: () => void };
+  type WaitingRequest = { agent: http.Agent; send: () => void; fail: () => void };
   const upstreams = new Map<number, { dialing: number; queue: WaitingRequest[] }>();
   const stateFor = (port: number) => {
     let state = upstreams.get(port);
@@ -805,8 +835,8 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     }
     return state;
   };
-  const hasFreeSocket = (port: number) =>
-    upstreamAgent.freeSockets[upstreamAgent.getName({ host: "localhost", port })]?.some(
+  const hasFreeSocket = (port: number, agent: http.Agent) =>
+    agent.freeSockets[agent.getName({ host: "localhost", port })]?.some(
       (socket) => !socket.destroyed
     );
   const drainUpstream = (port: number) => {
@@ -815,7 +845,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     while (
       !closing &&
       state.queue.length &&
-      (state.dialing < MAX_UPSTREAM_DIALS || hasFreeSocket(port))
+      (state.dialing < MAX_UPSTREAM_DIALS || hasFreeSocket(port, state.queue[0].agent))
     ) {
       state.queue.shift()!.send();
     }
@@ -826,46 +856,49 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     state.queue.push(entry);
     drainUpstream(port);
   };
-  upstreamAgent.on("free", (_socket, options) => {
-    if (!closing) drainUpstream(Number(options.port));
-  });
-  upstreamAgent.createConnection = (options) => {
-    if (closing) return new net.Socket().destroy();
-    const port = Number(options.port);
-    const state = stateFor(port);
-    state.dialing++;
-    const socket = net.connect({ ...LOOPBACK_DIAL_OPTIONS, port });
-    let settled = false;
-    const settle = () => {
-      if (settled) return;
-      settled = true;
-      state.dialing--;
-      drainUpstream(port);
-    };
-    // Only connection establishment has a deadline. Established streams stay open.
-    // ETIMEDOUT never qualifies for the reused-socket ECONNRESET replay below.
-    const timeout = () =>
-      socket.destroy(
-        Object.assign(new Error("Upstream connect timed out"), {
-          code: "ETIMEDOUT",
-        })
-      );
-    socket.setTimeout(UPSTREAM_CONNECT_TIMEOUT_MS, timeout);
-    socket.once("connect", () => {
-      socket.setTimeout(0);
-      socket.removeListener("timeout", timeout);
-      settle();
+  for (const upstreamAgent of agents) {
+    const secure = upstreamAgent === securePool || upstreamAgent === secureReplay;
+    upstreamAgent.on("free", (_socket, options) => {
+      if (!closing) drainUpstream(Number(options.port));
     });
-    socket.once("close", settle);
-    return socket;
-  };
+    upstreamAgent.createConnection = (options) => {
+      if (closing) return new net.Socket().destroy();
+      const port = Number(options.port);
+      const state = stateFor(port);
+      state.dialing++;
+      const socket = connectLoopback(port, secure);
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        state.dialing--;
+        drainUpstream(port);
+      };
+      // Only connection establishment has a deadline. Established streams stay open.
+      // ETIMEDOUT never qualifies for the reused-socket ECONNRESET replay below.
+      const timeout = () =>
+        socket.destroy(
+          Object.assign(new Error("Upstream connect timed out"), {
+            code: "ETIMEDOUT",
+          })
+        );
+      socket.setTimeout(UPSTREAM_CONNECT_TIMEOUT_MS, timeout);
+      socket.once(secure ? "secureConnect" : "connect", () => {
+        socket.setTimeout(0);
+        socket.removeListener("timeout", timeout);
+        settle();
+      });
+      socket.once("close", settle);
+      return socket;
+    };
+  }
   const closeUpstreams = () => {
     closing = true;
     for (const state of upstreams.values()) {
       for (const entry of state.queue.splice(0)) entry.fail();
     }
     upstreams.clear();
-    upstreamAgent.destroy();
+    for (const agent of agents) agent.destroy();
     closeH2cSessions(h2cSessions);
   };
 
@@ -1148,19 +1181,21 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       return;
     }
 
-    const backendSocket = net.connect({
-      ...LOOPBACK_DIAL_OPTIONS,
-      port: selection.route.port,
-    });
+    const secure = selection.route.protocol === "https";
+    const backendSocket = connectLoopback(selection.route.port, secure);
     let cleaned = false;
     let bridged = false;
     let handshakeBuffer = Buffer.alloc(0);
 
-    const cleanup = () => {
+    const cleanup = (error?: Error) => {
       if (cleaned) return;
       cleaned = true;
       backendSocket.destroy();
       if (stream.destroyed) return;
+      if (error) {
+        stream.destroy(error);
+        return;
+      }
       // The response is deferred until the backend's 101 arrives, so a
       // handshake that never completes leaves the stream unanswered: reset it
       // so the client reports a failed WebSocket rather than waiting.
@@ -1205,7 +1240,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       stream.pipe(backendSocket);
     };
 
-    backendSocket.on("connect", () => {
+    backendSocket.on(secure ? "secureConnect" : "connect", () => {
       backendSocket.write(serialized.request);
     });
     backendSocket.on("data", onBackendData);
@@ -1213,9 +1248,9 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       onError(
         `WebSocket-over-HTTP/2 backend error for ${selection.host}: ${dialErrorMessage(err)}`
       );
-      cleanup();
+      cleanup(err);
     });
-    backendSocket.on("close", cleanup);
+    backendSocket.on("close", () => cleanup());
     backendSocket.on("end", cleanup);
     stream.on("close", cleanup);
     stream.on("aborted", cleanup);
@@ -1417,11 +1452,11 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
 
     const forwardedHeaders = buildForwardedHeaders(req, reqTls);
     const proxyReqHeaders: http.OutgoingHttpHeaders = { ...req.headers };
+    stripConnectionHeaders(proxyReqHeaders);
     for (const [key, value] of Object.entries(forwardedHeaders)) {
       proxyReqHeaders[key] = value;
     }
     proxyReqHeaders[PORTLESS_HOPS_HEADER] = String(hops + 1);
-    stripConnectionHeaders(proxyReqHeaders);
     // These are hop-by-hop whether or not Connection names them. Forwarding
     // them leaves the backend with an unlistened keep-alive socket, or asks it
     // to switch protocols for a plain request.
@@ -1453,11 +1488,29 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       !isReplay && REPLAYABLE_METHODS.has(req.method || "") && isBodylessRequest(req);
     const clientGone = () =>
       res.destroyed || (res as unknown as http2.Http2ServerResponse).stream?.destroyed;
+    const secure = route.protocol === "https";
+    const agent = isReplay
+      ? secure
+        ? secureReplay
+        : plainReplay
+      : secure
+        ? securePool
+        : plainPool;
     const send = () => {
       if (clientGone()) return;
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        res.off("close", finish);
+        req.off("error", finish);
+        req.unpipe(proxyReq);
+        req.resume();
+        if (!proxyReq.destroyed) proxyReq.destroy();
+      };
       const proxyReq = http.request(
         {
-          agent: upstreamAgent,
+          agent,
           port: route.port,
           path: target.forwardTarget,
           method: req.method,
@@ -1471,7 +1524,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           // stay framed as the backend sent them.
           stripConnectionHeaders(responseHeaders);
           for (const h of RESPONSE_HOP_BY_HOP_HEADERS) delete responseHeaders[h];
-          if (reqTls) {
+          if (h2Stream || req.httpVersion === "1.0") {
             for (const h of HOP_BY_HOP_HEADERS) {
               delete responseHeaders[h];
             }
@@ -1481,12 +1534,16 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           // mid-stream: destroy instead of end to send RST_STREAM. Calling
           // res.end() can cause a content-length mismatch that Chrome treats as
           // a session error.
-          proxyRes.on("error", () => res.destroy());
+          proxyRes.on("end", () => {
+            if (!req.complete) finish();
+          });
+          proxyRes.on("error", (error) => res.destroy(error));
           proxyRes.pipe(res);
         }
       );
 
       proxyReq.on("error", (err) => {
+        if (finished || clientGone()) return finish();
         const errWithCode = err as NodeJS.ErrnoException;
         if (
           replayable &&
@@ -1496,15 +1553,11 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           errWithCode.code === "ECONNRESET" &&
           !res.headersSent
         ) {
-          req.unpipe(proxyReq);
+          finish();
           handleRequest(req, res, true);
           return;
         }
-        // Drain whatever the client still sends so a kept-alive connection stays
-        // usable after the error response. This must come after the replay early
-        // return above, which still needs the request.
-        req.unpipe(proxyReq);
-        req.resume();
+        finish();
         onError(`Proxy error for ${getRequestHost(req)}: ${dialErrorMessage(err)}`);
         if (!res.headersSent) {
           const detail =
@@ -1512,21 +1565,13 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
               ? "The target app is not responding. It may have crashed."
               : "The target app may not be running.";
           sendBadGateway(req, res, route, detail);
+        } else if (!res.writableFinished && !res.destroyed) {
+          res.destroy(err);
         }
       });
 
-      // Abort the outgoing request if the client disconnects
-      res.on("close", () => {
-        if (!proxyReq.destroyed) {
-          proxyReq.destroy();
-        }
-      });
-
-      req.on("error", () => {
-        if (!proxyReq.destroyed) {
-          proxyReq.destroy();
-        }
-      });
+      res.on("close", finish);
+      req.on("error", finish);
 
       if (isReplay) {
         proxyReq.end();
@@ -1535,6 +1580,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       }
     };
     whenUpstreamReady(route.port, {
+      agent,
       send,
       fail: () => {
         if (clientGone()) return;
@@ -1640,8 +1686,10 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       proxyReqHeaders.host = getRequestHost(req);
     }
 
-    const proxyReq = http.request({
+    const secure = route.protocol === "https";
+    const proxyReq = (secure ? https.request : http.request)({
       agent: false,
+      ...(secure ? { servername: "localhost", rejectUnauthorized: true } : {}),
       ...LOOPBACK_DIAL_OPTIONS,
       port: route.port,
       path: target.forwardTarget,
@@ -1731,7 +1779,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
         }
         response += "\r\n";
         socket.write(response);
-        res.on("error", () => socket.destroy());
+        res.on("error", (err) => socket.destroy(err));
         res.pipe(socket);
       }
     });
