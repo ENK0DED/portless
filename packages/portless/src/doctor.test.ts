@@ -25,6 +25,10 @@ afterEach(() => {
   }
 });
 
+function writeFixture(filename: string, content: string): void {
+  fs.writeFileSync(filename, content, { mode: 0o600 });
+}
+
 function makeTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-doctor-"));
   tempDirs.push(dir);
@@ -456,7 +460,7 @@ describe("doctor probes", () => {
 
   it("uses a Windows command shim invocation", () => {
     const binDir = makeTempDir();
-    fs.writeFileSync(path.join(binDir, "ngrok.cmd"), "@echo off\n");
+    writeFixture(path.join(binDir, "ngrok.cmd"), "@echo off\n");
 
     expect(resolveDoctorCommandInvocation("ngrok", ["version"], "win32", binDir)).toEqual({
       command: "cmd.exe",
@@ -619,7 +623,7 @@ describe("collectDoctorSnapshot", () => {
 
   it("warns, without marking trust incomplete, when an NSS database has no certutil", async () => {
     const stateDir = makeTempDir();
-    fs.writeFileSync(path.join(stateDir, "ca.pem"), "public ca\n");
+    writeFixture(path.join(stateDir, "ca.pem"), "public ca\n");
     const snapshot = await collectDoctorSnapshot({
       version: "0.15.6000",
       state: {
@@ -685,20 +689,20 @@ describe("collectDoctorSnapshot", () => {
 
   it("reads multi-suffix, certificate, route, hosts, and background state without changing files", async () => {
     const stateDir = makeTempDir();
-    fs.writeFileSync(path.join(stateDir, "proxy.port"), "443\n");
-    fs.writeFileSync(path.join(stateDir, "proxy.tls"), "1\n");
-    fs.writeFileSync(
+    writeFixture(path.join(stateDir, "proxy.port"), "443\n");
+    writeFixture(path.join(stateDir, "proxy.tls"), "1\n");
+    writeFixture(
       path.join(stateDir, "proxy.tlds"),
       JSON.stringify(["localhost", "server01.acme.com", "bad..suffix"])
     );
-    fs.writeFileSync(path.join(stateDir, "proxy.tld"), "localhost\n");
-    fs.writeFileSync(path.join(stateDir, "proxy.pid"), "4242\n");
-    fs.writeFileSync(path.join(stateDir, "proxy.internal-pages-disabled"), "1\n");
-    fs.writeFileSync(path.join(stateDir, "ca.pem"), "public ca\n");
-    fs.writeFileSync(path.join(stateDir, "ca-key.pem"), "private ca\n");
-    fs.writeFileSync(path.join(stateDir, "server.pem"), "server cert\n");
-    fs.writeFileSync(path.join(stateDir, "server-key.pem"), "server key\n");
-    fs.writeFileSync(
+    writeFixture(path.join(stateDir, "proxy.tld"), "localhost\n");
+    writeFixture(path.join(stateDir, "proxy.pid"), "4242\n");
+    writeFixture(path.join(stateDir, "proxy.internal-pages-disabled"), "1\n");
+    writeFixture(path.join(stateDir, "ca.pem"), "public ca\n");
+    writeFixture(path.join(stateDir, "ca-key.pem"), "private ca\n");
+    writeFixture(path.join(stateDir, "server.pem"), "server cert\n");
+    writeFixture(path.join(stateDir, "server-key.pem"), "server key\n");
+    writeFixture(
       path.join(stateDir, "routes.json"),
       JSON.stringify([
         {
@@ -712,8 +716,8 @@ describe("collectDoctorSnapshot", () => {
         },
       ])
     );
-    fs.mkdirSync(path.join(stateDir, "bg"));
-    fs.writeFileSync(
+    fs.mkdirSync(path.join(stateDir, "bg"), { mode: 0o700 });
+    writeFixture(
       path.join(stateDir, "bg", "registry.json"),
       JSON.stringify([
         {
@@ -824,8 +828,8 @@ describe("collectDoctorSnapshot", () => {
 
   it("recognizes direct ngrok metadata and malformed suffix JSON", async () => {
     const stateDir = makeTempDir();
-    fs.writeFileSync(path.join(stateDir, "proxy.tlds"), "[not-json");
-    fs.writeFileSync(
+    writeFixture(path.join(stateDir, "proxy.tlds"), "[not-json");
+    writeFixture(
       path.join(stateDir, "routes.json"),
       JSON.stringify([{ hostname: "app.localhost", port: 4173, pid: 0, ngrokPid: 99 }])
     );
@@ -857,8 +861,8 @@ describe("collectDoctorSnapshot", () => {
 
   it("probes enabled certificate pages when the proxy uses custom TLS", async () => {
     const stateDir = makeTempDir();
-    fs.writeFileSync(path.join(stateDir, "proxy.port"), "443\n");
-    fs.writeFileSync(path.join(stateDir, "proxy.custom-cert"), "1\n");
+    writeFixture(path.join(stateDir, "proxy.port"), "443\n");
+    writeFixture(path.join(stateDir, "proxy.custom-cert"), "1\n");
     const probed: string[] = [];
 
     const snapshot = await collectDoctorSnapshot({
@@ -893,9 +897,60 @@ describe("collectDoctorSnapshot", () => {
     expect(probed).toEqual(["localhost", "server01.acme.com"]);
   });
 
+  it.each([
+    [true, true],
+    [true, false],
+    [false, true],
+  ])(
+    "reports an mDNS failure only on an active LAN proxy (running %s, LAN %s)",
+    async (running, lanMode) => {
+      const stateDir = makeTempDir();
+      writeFixture(path.join(stateDir, "mdns.error"), "registration failed\n");
+      writeFixture(
+        path.join(stateDir, "proxy.state.json"),
+        JSON.stringify({ format: "portless-fork", version: 1, pid: 4242, port: 8443, tls: true })
+      );
+      const snapshot = await collectDoctorSnapshot({
+        version: "1.0.0",
+        state: {
+          dir: stateDir,
+          port: 8443,
+          tls: true,
+          tld: "local",
+          tlds: ["local"],
+          lanMode,
+          lanIp: null,
+        },
+        dependencies: {
+          isProxyRunning: async () => running,
+          isPortListening: async () => running,
+          isProcessAlive: () => true,
+          findPidOnPort: () => 4242,
+          managedHostnames: () => [],
+          certPageResponds: async () => true,
+          mdnsSupport: () => ({ supported: true }),
+          probeTool: () => ({ status: "available" }),
+          installedServiceNode: () => undefined,
+          trustCapabilities: () => ({
+            automatic: true,
+            systemStore: "test-store",
+            bundlePath: "/test/root.pem",
+            windowsStore: false,
+          }),
+        },
+      });
+      expect(snapshot.proxy.pid).toBe(4242);
+      const { findings } = evaluateDoctor(snapshot);
+      expect(
+        findings.some((f) => f.status === "warn" && f.message.includes("registration failed"))
+      ).toBe(running && lanMode);
+      expect(findings.some((f) => f.message.includes("test-store, /test/root.pem"))).toBe(true);
+    }
+  );
+
   it("checks resolver state only for non-local routes in mixed LAN mode", async () => {
     const stateDir = makeTempDir();
-    fs.writeFileSync(
+    writeFixture(
       path.join(stateDir, "routes.json"),
       JSON.stringify([
         { hostname: "app.local", port: 4173, pid: 0 },
