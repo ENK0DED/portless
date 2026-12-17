@@ -27,6 +27,19 @@ describe("persisted tunnel PID cleanup", () => {
     stopTunnelPid(12345);
     expect(kill).toHaveBeenCalledWith(12345, "SIGTERM");
   });
+  it("reports failed signals so the caller can keep the port reserved for retry", () => {
+    vi.mocked(getProcessCommand).mockReturnValue("cloudflared");
+    const denied = Object.assign(new Error("not permitted"), { code: "EPERM" });
+    vi.spyOn(process, "kill")
+      .mockImplementationOnce(() => {
+        throw denied;
+      })
+      .mockImplementationOnce(() => {
+        throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      });
+    expect(() => stopTunnelPid(12345)).toThrow(denied);
+    expect(() => stopTunnelPid(12345)).not.toThrow();
+  });
   it.each(["node", "cloudflared-helper", null])(
     "leaves an unrelated or unreadable executable alone: %s",
     (binary) => {
@@ -38,7 +51,7 @@ describe("persisted tunnel PID cleanup", () => {
   );
   it("rejects invalid and special PIDs without looking them up", () => {
     const lookup = vi.mocked(getProcessCommand).mockClear();
-    for (const pid of [undefined, 0, 1, -1, 1.5, NaN]) stopTunnelPid(pid);
+    for (const pid of [undefined, 0, 1, -1, 1.5, NaN, 0x80000000]) stopTunnelPid(pid);
     expect(lookup).not.toHaveBeenCalled();
   });
   it.each(["ngrok.exe", "cloudflared.exe", "node.exe"])(
@@ -112,6 +125,14 @@ describe("persisted tunnel PID cleanup", () => {
       stopTunnelPid(12345);
       expect(spawnSync).not.toHaveBeenCalledWith("taskkill", expect.anything(), expect.anything());
       expect(kill).not.toHaveBeenCalled();
+    });
+
+    it("reports failure to terminate a verified Windows shim", () => {
+      mockWindowsProcess("cmd.exe", shimLine("C:\\tools\\ngrok.cmd"));
+      const previous = vi.mocked(spawnSync).getMockImplementation()!;
+      vi.mocked(spawnSync).mockImplementation(((command: string) =>
+        command === "taskkill" ? { status: 1 } : previous(command)) as typeof spawnSync);
+      expect(() => stopTunnelPid(12345)).toThrow("Could not stop tunnel process tree");
     });
 
     it("recognises an unquoted shim path", () => {

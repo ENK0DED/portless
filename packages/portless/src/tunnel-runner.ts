@@ -326,7 +326,7 @@ export function isWindowsTunnelShimCommandLine(commandLine: string): boolean {
 }
 
 export function stopTunnelPid(pid: number | undefined): void {
-  if (!pid || !Number.isInteger(pid) || pid <= 1) return;
+  if (!pid || !Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) return;
   let binary = getProcessCommand(pid);
   if (isWindows) {
     const result = spawnSync("tasklist.exe", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
@@ -349,11 +349,13 @@ export function stopTunnelPid(pid: number | undefined): void {
     if (binary === "cmd") {
       const commandLine = getWindowsCommandLine(pid);
       if (commandLine && isWindowsTunnelShimCommandLine(commandLine)) {
-        spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
+        const result = spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
           stdio: "ignore",
           timeout: NGROK_COMMAND_TIMEOUT_MS,
           windowsHide: true,
         });
+        if (result.error) throw result.error;
+        if (result.status !== 0) throw new Error(`Could not stop tunnel process tree ${pid}`);
       }
       return;
     }
@@ -361,7 +363,8 @@ export function stopTunnelPid(pid: number | undefined): void {
   if (binary !== "ngrok" && binary !== "cloudflared") return;
   try {
     process.kill(pid, "SIGTERM");
-  } catch {
-    // Process may already be gone, or may belong to another user.
+  } catch (error) {
+    // A failed stop must retain the route and port for the next cleanup attempt.
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
 }
