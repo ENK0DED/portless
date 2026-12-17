@@ -1,8 +1,14 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
+import {
+  withTrustedStateDir,
+  withTrustedStateDirAsync,
+  type TrustedStateDir,
+} from "./state-dir.js";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as tls from "node:tls";
-import { execFile as execFileCb, execFileSync } from "node:child_process";
+import { execFile as execFileCb, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fixOwnership, resolveUserHome } from "./utils.js";
 import { SERVICE_OPENSSL_ENV } from "./openssl-path.js";
@@ -235,19 +241,6 @@ function isCertSansComplete(certPath: string): boolean {
 }
 
 /**
- * Check whether a certificate has a wildcard SAN directly under a bare TLD
- * (such as "*.localhost"). Apple platforms reject such certificates outright.
- */
-function hasTldWildcardSan(certPath: string): boolean {
-  try {
-    const cert = new crypto.X509Certificate(fs.readFileSync(certPath));
-    return /DNS:\*\.[^.,\s]+(,|$)/.test(cert.subjectAltName ?? "");
-  } catch {
-    return true;
-  }
-}
-
-/**
  * Check whether a certificate uses a strong signature algorithm.
  * Reject SHA-1 signatures to avoid OpenSSL "ca md too weak" failures.
  *
@@ -351,9 +344,35 @@ const execFileAsync = promisify(execFileCb);
  * Used for on-demand cert generation in the SNI callback to avoid blocking
  * the event loop.
  */
-async function opensslAsync(args: string[]): Promise<string> {
+async function opensslAsync(args: string[], stdinFd?: number): Promise<string> {
   try {
     const extraEnv = getOpensslEnv();
+    if (stdinFd !== undefined) {
+      // Supply the already verified CA key descriptor. The child never
+      // reopens a path in the state directory, and the key stays there.
+      return await new Promise<string>((resolve, reject) => {
+        const child = spawn(opensslCommand(), args, {
+          stdio: [stdinFd, "pipe", "pipe"],
+          timeout: OPENSSL_TIMEOUT_MS,
+          killSignal: "SIGKILL",
+          windowsHide: true,
+          env: extraEnv ? { ...process.env, ...extraEnv } : undefined,
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout!.setEncoding("utf8").on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr!.setEncoding("utf8").on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("error", reject);
+        child.on("close", (code, signal) => {
+          if (code === 0) resolve(stdout);
+          else reject(new Error(stderr.trim() || `OpenSSL exited with ${signal ?? code}`));
+        });
+      });
+    }
     const { stdout } = await execFileAsync(opensslCommand(), args, {
       encoding: "utf-8",
       timeout: OPENSSL_TIMEOUT_MS,
@@ -528,6 +547,42 @@ function generateCA(
 // Server certificate generation
 // ---------------------------------------------------------------------------
 
+/** Legacy serial files can inherit a group-writable umask or belong to
+ * root. Repair the opened file only, without following a link. */
+function repairSerial(serial: string): void {
+  if (process.platform === "win32") return;
+  let fd: number;
+  try {
+    fd = fs.openSync(
+      serial,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Invalid CA serial file");
+    const uid = process.getuid?.();
+    const sudoUid = Number(process.env.SUDO_UID);
+    const sudoGid = Number(process.env.SUDO_GID);
+    if (stat.uid !== uid && !(uid === 0 && stat.uid === sudoUid)) return;
+    if (stat.mode & 0o022) fs.fchmodSync(fd, 0o644);
+    if (
+      uid === 0 &&
+      Number.isSafeInteger(sudoUid) &&
+      Number.isSafeInteger(sudoGid) &&
+      sudoUid >= 0 &&
+      sudoGid >= 0
+    ) {
+      fs.fchownSync(fd, sudoUid, sudoGid);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Generate a server certificate signed by the local CA.
  * Covers localhost, *.localhost, and *.local via Subject Alternative Names.
@@ -594,7 +649,7 @@ function generateServerCert(stateDir: string): { certPath: string; keyPath: stri
     ]);
     fs.writeFileSync(serverCertPath, signed);
   } finally {
-    fixOwnership(srlPath);
+    repairSerial(srlPath);
   }
 
   // Clean up temporary files (keep ca.srl for serial number tracking)
@@ -631,6 +686,12 @@ export function ensureCerts(
   caPath: string;
   caGenerated: boolean;
 } {
+  return withTrustedStateDir(stateDir, (dir) =>
+    dir.withLock("ca.lock", () => ensureCertsLocked(dir.canonical, suffixes))
+  );
+}
+
+function ensureCertsLocked(stateDir: string, suffixes: readonly string[]) {
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   const caKeyPath = path.join(stateDir, CA_KEY_FILE);
   const serverCertPath = path.join(stateDir, SERVER_CERT_FILE);
@@ -663,7 +724,7 @@ export function ensureCerts(
     generateServerCert(stateDir);
   } else {
     // Repair a serial left root-owned by an older privileged start.
-    fixOwnership(path.join(stateDir, "ca.srl"));
+    repairSerial(path.join(stateDir, "ca.srl"));
   }
 
   return {
@@ -1159,7 +1220,8 @@ const MAX_FILENAME_BASE = 255 - CERT_FILENAME_SUFFIX_LEN;
  */
 export function sanitizeHostForFilename(hostname: string): string {
   const safe = hostname.replace(/\./g, "_").replace(/[^a-z0-9_-]/gi, "");
-  if (safe.length <= MAX_FILENAME_BASE) {
+  // A suffix ending in -key must not collide with another hostname’s key file.
+  if (safe.length <= MAX_FILENAME_BASE && !safe.endsWith("-key")) {
     return safe;
   }
   const hash = crypto.createHash("sha256").update(hostname).digest("hex").slice(0, 16);
@@ -1174,242 +1236,273 @@ export function sanitizeHostForFilename(hostname: string): string {
  */
 const MAX_CN_LENGTH = 64;
 
-/**
- * Generate a certificate for a specific hostname, signed by the local CA.
- * Certs are cached on disk in the host-certs subdirectory.
- *
- * Uses async openssl calls to avoid blocking the event loop, since this
- * runs on demand inside the SNI callback during TLS handshakes.
- */
-async function generateHostCertAsync(
-  stateDir: string,
-  hostname: string
-): Promise<{ certPath: string; keyPath: string }> {
-  const caKeyPath = path.join(stateDir, CA_KEY_FILE);
-  const caCertPath = path.join(stateDir, CA_CERT_FILE);
-  const hostDir = path.join(stateDir, HOST_CERTS_DIR);
+const MAX_PENDING_CERTIFICATES = 32;
+const MAX_DYNAMIC_CONTEXTS = 8;
+const DYNAMIC_BURST = 4;
+const DYNAMIC_REFILL_MS = 15_000;
+const CERT_FILE_BYTES = 64 * 1024;
 
-  if (!fs.existsSync(hostDir)) {
-    await fs.promises.mkdir(hostDir, { recursive: true, mode: 0o755 });
-    fixOwnership(hostDir);
-  }
+type CertificatePair = { cert: Buffer; key: Buffer };
 
-  const safeName = sanitizeHostForFilename(hostname);
-  const keyPath = path.join(hostDir, `${safeName}-key.pem`);
-  const certPath = path.join(hostDir, `${safeName}.pem`);
-  const csrPath = path.join(hostDir, `${safeName}.csr`);
-  const extPath = path.join(hostDir, `${safeName}-ext.cnf`);
-
-  // Generate key
-  await opensslAsync(["ecparam", "-genkey", "-name", "prime256v1", "-noout", "-out", keyPath]);
-
-  // The X.509 CN field has a 64-character limit (RFC 5280 §4.1.2.6).
-  // Truncate when necessary. TLS validation uses SANs, not CN, so this is safe.
-  const cn = hostname.length > MAX_CN_LENGTH ? hostname.slice(0, MAX_CN_LENGTH) : hostname;
-  // Generate CSR
-  await opensslAsync(["req", "-new", "-key", keyPath, "-out", csrPath, "-subj", `/CN=${cn}`]);
-
-  const sans = [`DNS:${hostname}`];
-  const parts = hostname.split(".");
-  if (parts.length >= 3) {
-    sans.push(`DNS:*.${parts.slice(1).join(".")}`);
-  }
-
-  await fs.promises.writeFile(
-    extPath,
-    [
-      "authorityKeyIdentifier=keyid,issuer",
-      "basicConstraints=CA:FALSE",
-      "keyUsage=digitalSignature,keyEncipherment",
-      "extendedKeyUsage=serverAuth",
-      `subjectAltName=${sans.join(",")}`,
-    ].join("\n") + "\n"
-  );
-
-  // Use -CAserial with an explicit path instead of -CAcreateserial to avoid
-  // incorrect .srl path resolution when $HOME contains a dot (see #152).
-  const srlPath = path.join(stateDir, "ca.srl");
-  if (!fs.existsSync(srlPath)) {
-    await fs.promises.writeFile(
-      srlPath,
-      crypto.randomUUID().replace(/-/g, "").slice(0, 16).toUpperCase() + "\n"
-    );
-  }
-  // Publish only after OpenSSL has updated the serial successfully.
+/** Generate the leaf in a private working directory. Unknown names never
+ * leave a key or certificate in the persistent cache. */
+async function signHostCertificate(
+  dir: TrustedStateDir,
+  ca: Buffer,
+  hostname: string,
+  registered: boolean
+): Promise<CertificatePair> {
+  const stage = await fs.promises.mkdtemp(path.join(os.tmpdir(), "portless-leaf-"));
+  const keyPath = path.join(stage, "leaf-key.pem");
+  const csrPath = path.join(stage, "leaf.csr");
+  const extPath = path.join(stage, "leaf-ext.cnf");
+  const serialPath = path.join(stage, "ca.srl");
+  const caPath = path.join(stage, CA_CERT_FILE);
   try {
-    const signed = await opensslAsync([
-      "x509",
-      "-req",
-      "-sha256",
-      "-in",
-      csrPath,
-      "-CA",
-      caCertPath,
-      "-CAkey",
-      caKeyPath,
-      "-CAserial",
-      srlPath,
-      ...(await backdatedNotBeforeArgsAsync()),
-      "-days",
-      SERVER_VALIDITY_DAYS.toString(),
-      "-extfile",
+    await fs.promises.writeFile(caPath, ca);
+    const serial = dir.readFile("ca.srl", 1024) ?? crypto.randomBytes(16).toString("hex") + "\n";
+    await fs.promises.writeFile(serialPath, serial);
+    await opensslAsync(["ecparam", "-genkey", "-name", "prime256v1", "-noout", "-out", keyPath]);
+    const cn = hostname.slice(0, MAX_CN_LENGTH);
+    await opensslAsync(["req", "-new", "-key", keyPath, "-out", csrPath, "-subj", `/CN=${cn}`]);
+    const sans = [`DNS:${hostname}`];
+    const parts = hostname.split(".");
+    if (registered && parts.length >= 3) sans.push(`DNS:*.${parts.slice(1).join(".")}`);
+    await fs.promises.writeFile(
       extPath,
-    ]);
-    await fs.promises.writeFile(certPath, signed);
-  } finally {
-    fixOwnership(srlPath);
-  }
+      [
+        "authorityKeyIdentifier=keyid,issuer",
+        "basicConstraints=CA:FALSE",
+        "keyUsage=digitalSignature,keyEncipherment",
+        "extendedKeyUsage=serverAuth",
+        `subjectAltName=${sans.join(",")}`,
+        "",
+      ].join("\n")
+    );
 
-  // Clean up temporary files (keep ca.srl for serial number tracking)
-  for (const tmp of [csrPath, extPath]) {
+    const fd = dir.openReadFile(CA_KEY_FILE, CERT_FILE_BYTES);
+    if (fd === null) throw new Error("Missing CA private key");
     try {
-      await fs.promises.unlink(tmp);
-    } catch {
-      // Non-fatal
+      const windows = process.platform === "win32";
+      const signed = await opensslAsync(
+        [
+          "x509",
+          "-req",
+          "-sha256",
+          "-in",
+          csrPath,
+          "-CA",
+          caPath,
+          "-CAkey",
+          windows ? dir.entryPath(CA_KEY_FILE) : "/dev/stdin",
+          "-CAserial",
+          serialPath,
+          ...(await backdatedNotBeforeArgsAsync()),
+          "-days",
+          SERVER_VALIDITY_DAYS.toString(),
+          "-extfile",
+          extPath,
+        ],
+        windows ? undefined : fd
+      );
+      const cert = Buffer.from(signed);
+      if (
+        !dir.readFile(CA_CERT_FILE, CERT_FILE_BYTES)?.equals(ca) ||
+        !new crypto.X509Certificate(cert).verify(new crypto.X509Certificate(ca).publicKey)
+      ) {
+        throw new Error("The CA changed during signing. Restart the proxy.");
+      }
+      dir.writeAtomicFile("ca.srl", await fs.promises.readFile(serialPath));
+      return { cert, key: await fs.promises.readFile(keyPath) };
+    } finally {
+      fs.closeSync(fd);
     }
+  } finally {
+    await fs.promises.rm(stage, { recursive: true, force: true }).catch(() => undefined);
   }
-
-  await fs.promises.chmod(keyPath, 0o600);
-  await fs.promises.chmod(certPath, 0o644);
-  fixOwnership(keyPath, certPath);
-
-  return { certPath, keyPath };
 }
 
-/**
- * Create an SNI callback for the TLS server.
- *
- * Only `localhost` itself uses the default server cert. All subdomains
- * (e.g., `tools.localhost`, `chat.myapp.localhost`) get a per-hostname
- * certificate generated on demand and signed by the local CA.
- *
- * RFC 2606 §2 reserves `.localhost` as a top-level domain (TLD). Because
- * `localhost` is a TLD, `*.localhost` sits at the public-suffix boundary and
- * TLS implementations are not permitted to honour wildcard certificates there.
- * Each subdomain therefore requires a certificate with an exact SAN entry.
- *
- * Certificate generation is async to avoid blocking the event loop. A
- * pending-promise map deduplicates concurrent requests for the same hostname.
- *
- * @see https://datatracker.ietf.org/doc/html/rfc2606#section-2
- */
+function loadHostCertificate(
+  cache: TrustedStateDir,
+  basename: string,
+  hostname: string,
+  ca: Buffer
+): CertificatePair | null {
+  const cert = cache.readFile(basename + ".pem", CERT_FILE_BYTES);
+  const key = cache.readFile(basename + "-key.pem", CERT_FILE_BYTES);
+  if (!cert || !key) return null;
+  try {
+    const leaf = new crypto.X509Certificate(cert);
+    if (
+      Date.parse(leaf.validTo) <= Date.now() + EXPIRY_BUFFER_MS ||
+      !leaf.checkHost(hostname, { wildcards: false, subject: "never" }) ||
+      /DNS:\*\.[^.,\s]+(,|$)/.test(leaf.subjectAltName ?? "") ||
+      !leaf.verify(new crypto.X509Certificate(ca).publicKey) ||
+      !leaf.checkPrivateKey(crypto.createPrivateKey(key))
+    )
+      return null;
+    // Older supported Node releases cannot expose the signature algorithm.
+    // Reissue old entries there rather than running a synchronous subprocess.
+    const algorithm = leaf.signatureAlgorithm;
+    if (!algorithm || algorithm.toLowerCase().includes("sha1")) return null;
+    return { cert, key };
+  } catch {
+    return null;
+  }
+}
+
+/** Evict only generated pairs, leaving unrelated files alone. */
+function persistHostCertificate(
+  cache: TrustedStateDir,
+  basename: string,
+  pair: CertificatePair,
+  limit: number
+): void {
+  const entries = cache
+    .listEntries()
+    .filter(
+      (file) =>
+        file !== basename + ".pem" &&
+        /^[a-z0-9_-]+_[a-z0-9_-]+\.pem$/i.test(file) &&
+        !file.endsWith("-key.pem") &&
+        cache.hasRegularFile(file) &&
+        cache.hasRegularFile(file.slice(0, -4) + "-key.pem")
+    );
+  if (entries.length >= limit) {
+    const oldest = entries
+      .map((file) => ({ file, mtime: fs.statSync(cache.entryPath(file)).mtimeMs }))
+      .sort((a, b) => a.mtime - b.mtime);
+    for (const { file } of oldest.slice(0, oldest.length - limit + 1)) {
+      cache.removeFile(file);
+      cache.removeFile(file.slice(0, -4) + "-key.pem");
+    }
+  }
+  cache.writeAtomicFile(basename + "-key.pem", pair.key, 0o600);
+  cache.writeAtomicFile(basename + ".pem", pair.cert);
+}
+
+type IssuanceOptions = {
+  /** Exact active hostnames only. Wildcard descendants share the unknown-name budget. */
+  isRegistered?: (name: string) => boolean;
+  maxMemoryEntries?: number;
+  maxDiskEntries?: number;
+  now?: () => number;
+};
+
+/** Per-hostname contexts use a separate cache and issuance budget for
+ * dynamic names. Only exact routes and internal pages persist on disk. */
 export function createSNICallback(
   stateDir: string,
   defaultCert: Buffer,
   defaultKey: Buffer,
   tlds: string | readonly string[] = "localhost",
-  caCert?: Buffer
+  caCert?: Buffer,
+  options: IssuanceOptions = {}
 ): (servername: string, cb: (err: Error | null, ctx?: tls.SecureContext) => void) => void {
   const cache = new Map<string, tls.SecureContext>();
+  const dynamic = new Map<string, tls.SecureContext>();
   const pending = new Map<string, Promise<tls.SecureContext>>();
-  const configuredTlds = Array.isArray(tlds) ? tlds : [tlds];
-
-  // Pre-cache the default context for the bare TLD itself.
-  // Include the CA certificate so clients receive the full chain.
+  const configured = (typeof tlds === "string" ? [tlds] : tlds).map((suffix) =>
+    suffix.toLowerCase()
+  );
   const defaultCtx = tls.createSecureContext({
     cert: caCert ? Buffer.concat([defaultCert, caCert]) : defaultCert,
     key: defaultKey,
   });
-
-  return (servername: string, cb: (err: Error | null, ctx?: tls.SecureContext) => void) => {
-    // The bare TLD (e.g. "localhost" or "test") uses the default cert.
-    // All subdomains need a cert with an exact SAN entry.
-    // For .localhost: RFC 2606 §2 designates it as a reserved TLD, so
-    // "*.localhost" sits at the public-suffix boundary and TLS specs do
-    // not permit wildcard certificates at that level.
-    if (servername === "localhost") {
-      cb(null, defaultCtx);
-      return;
+  const now = options.now ?? Date.now;
+  let tokens = DYNAMIC_BURST;
+  let refill = now();
+  function takeToken(): boolean {
+    const intervals = Math.floor((now() - refill) / DYNAMIC_REFILL_MS);
+    if (intervals > 0) {
+      tokens = Math.min(DYNAMIC_BURST, tokens + intervals);
+      refill += intervals * DYNAMIC_REFILL_MS;
     }
+    if (!tokens) return false;
+    tokens--;
+    return true;
+  }
 
-    const name = servername.toLowerCase();
-    if (!/^[a-z0-9.-]+$/.test(name) || !configuredTlds.some((tld) => name.endsWith(`.${tld}`))) {
-      cb(new Error(`Refusing certificate for ${servername}: not under a configured TLD`));
-      return;
-    }
-
-    // Check memory cache
-    if (cache.has(servername)) {
-      cb(null, cache.get(servername));
-      return;
-    }
-
-    // Check if a cert already exists on disk
-    const safeName = sanitizeHostForFilename(servername);
-    const hostDir = path.join(stateDir, HOST_CERTS_DIR);
-    const certPath = path.join(hostDir, `${safeName}.pem`);
-    const keyPath = path.join(hostDir, `${safeName}-key.pem`);
-
-    // Try reading existing cert from disk (may fail if files are root-owned)
-    if (
-      fileExists(certPath) &&
-      fileExists(keyPath) &&
-      isCertValid(certPath) &&
-      isCertSignatureStrong(certPath) &&
-      !hasTldWildcardSan(certPath)
-    ) {
-      try {
-        const hostCert = fs.readFileSync(certPath);
-        const ctx = tls.createSecureContext({
-          cert: caCert ? Buffer.concat([hostCert, caCert]) : hostCert,
-          key: fs.readFileSync(keyPath),
-        });
-        cache.set(servername, ctx);
-        cb(null, ctx);
-        return;
-      } catch {
-        // Permission error reading cached cert; regenerate below
-      }
-    }
-
-    // If a generation is already in flight for this hostname, wait for it
-    if (pending.has(servername)) {
-      pending
-        .get(servername)!
-        .then((ctx) => cb(null, ctx))
-        .catch((err) => cb(err instanceof Error ? err : new Error(String(err))));
-      return;
-    }
-
-    // Generate a new cert for this hostname asynchronously
-    const promise = generateHostCertAsync(stateDir, servername).then(async (generated) => {
-      const [hostCert, key] = await Promise.all([
-        fs.promises.readFile(generated.certPath),
-        fs.promises.readFile(generated.keyPath),
-      ]);
-      return tls.createSecureContext({
-        cert: caCert ? Buffer.concat([hostCert, caCert]) : hostCert,
-        key,
-      });
-    });
-
-    pending.set(servername, promise);
-
-    promise
-      .then((ctx) => {
-        cache.set(servername, ctx);
-        pending.delete(servername);
-        cb(null, ctx);
+  async function prepare(name: string, registered: boolean): Promise<tls.SecureContext> {
+    return withTrustedStateDirAsync(stateDir, (dir) =>
+      dir.withLockAsync("ca.lock", async () => {
+        const ca = dir.readFile(CA_CERT_FILE, CERT_FILE_BYTES);
+        if (!ca || (caCert && !ca.equals(caCert)))
+          throw new Error("The CA changed. Restart the proxy.");
+        const basename = sanitizeHostForFilename(name);
+        const disk = registered
+          ? dir.openSubdir(HOST_CERTS_DIR, { create: true, mode: 0o755 })
+          : null;
+        try {
+          const saved = disk && loadHostCertificate(disk, basename, name, ca);
+          const pair = saved || (await signHostCertificate(dir, ca, name, registered));
+          const ctx = tls.createSecureContext({
+            cert: Buffer.concat([pair.cert, ca]),
+            key: pair.key,
+          });
+          if (disk && !saved)
+            persistHostCertificate(
+              disk,
+              basename,
+              pair,
+              Math.max(1, options.maxDiskEntries ?? 128)
+            );
+          return ctx;
+        } finally {
+          disk?.close();
+        }
       })
-      .catch((err) => {
-        pending.delete(servername);
-        cb(err instanceof Error ? err : new Error(String(err)));
-      });
+    );
+  }
+
+  // Serial updates are ordered across hostnames. A failed operation must
+  // release its slot and leave the queue usable for the next request.
+  let queue: Promise<void> = Promise.resolve();
+  return (servername, cb) => {
+    const name = servername.toLowerCase();
+    if (name === "localhost") return cb(null, defaultCtx);
+    if (!validDnsName(name) || !configured.some((suffix) => name.endsWith("." + suffix))) {
+      return cb(new Error(`Refusing certificate for ${servername}: not under a configured TLD`));
+    }
+    const registered =
+      configured.some((suffix) => name === "portless." + suffix || name === "cert." + suffix) ||
+      !!options.isRegistered?.(name);
+    const contexts = registered ? cache : dynamic;
+    const cached = contexts.get(name);
+    if (cached) {
+      contexts.delete(name);
+      contexts.set(name, cached);
+      return cb(null, cached);
+    }
+    let job = pending.get(name);
+    if (!job) {
+      if (pending.size >= MAX_PENDING_CERTIFICATES)
+        return cb(new Error("Pending certificate limit exceeded"));
+      if (!registered && !takeToken())
+        return cb(new Error("Dynamic certificate rate limit exceeded"));
+      job = queue.then(() => prepare(name, registered));
+      pending.set(name, job);
+      queue = job.then(
+        (ctx) => {
+          pending.delete(name);
+          contexts.set(name, ctx);
+          const limit = registered
+            ? Math.max(1, options.maxMemoryEntries ?? 128)
+            : MAX_DYNAMIC_CONTEXTS;
+          if (contexts.size > limit) contexts.delete(contexts.keys().next().value!);
+        },
+        () => {
+          pending.delete(name);
+        }
+      );
+    }
+    job.then(
+      (ctx) => cb(null, ctx),
+      (err) => cb(err instanceof Error ? err : new Error(String(err)))
+    );
   };
 }
 
-/**
- * Add the portless CA to the system trust store.
- *
- * On macOS, adds to the login keychain (no sudo required; the OS shows a
- * GUI authorization prompt to confirm). On Linux, copies to the distro-specific
- * CA directory and runs the appropriate update command (requires sudo), then
- * adds the CA to the invoking user's existing Chrome/Chromium NSS database
- * (never creating one). WSL also adds the CA to the Windows current-user Root
- * store. A failed NSS update is a `warning` on a successful result.
- *
- * Supported Linux distros: Debian/Ubuntu, Arch, Fedora/RHEL/CentOS, openSUSE.
- */
 export type TrustCAResult = { trusted: boolean; error?: string; warning?: string };
 
 function formatTrustError(err: unknown): string {

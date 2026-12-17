@@ -64,7 +64,7 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
   beforeEach(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "portless-nss-test-"));
     stateDir = path.join(home, ".portless");
-    fs.mkdirSync(stateDir);
+    fs.mkdirSync(stateDir, { mode: 0o700 });
     ensureCerts(stateDir);
     ca = fs.readFileSync(path.join(stateDir, "ca.pem"), "utf-8");
     systemCA = ca;
