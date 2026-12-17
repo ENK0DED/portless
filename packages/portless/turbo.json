@@ -1,0 +1,12 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/skills/portless/SKILL.md",
+        "$TURBO_ROOT$/skills/oauth/SKILL.md"
+      ]
+    }
+  }
+}

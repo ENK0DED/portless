@@ -1,4 +1,5 @@
 import { defineConfig } from "tsup";
+import { skillCatalogDefines } from "./skill-catalog.js";
 import { readFileSync } from "node:fs";
 
 const pkg = JSON.parse(readFileSync("./package.json", "utf-8"));
@@ -12,5 +13,6 @@ export default defineConfig({
   shims: true,
   define: {
     __VERSION__: JSON.stringify(pkg.version),
+    ...skillCatalogDefines(),
   },
 });
