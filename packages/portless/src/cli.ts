@@ -4037,8 +4037,11 @@ ${colors.bold("HTTP/2 + HTTPS (default):")}
   database is created: if neither exists, open Chrome once and rerun
   portless trust. If NSS registration fails, system trust still succeeds with
   a warning and Chrome may stay untrusted; install the tools and rerun
-  portless trust. Restart the browser afterwards. portless clean removes the
-  NSS entry too.
+  portless trust. Restart the browser afterwards. NSS entries under any
+  nickname count if the SHA-256 fingerprint matches and TLS CA trust is set.
+  portless clean removes only the matching CA under the Portless nickname.
+  Rerun portless trust to retry a failed Linux trust-store refresh, even
+  when Windows trust succeeded on WSL.
   portless trust does nothing when every store it writes already has the CA
   (both stores on WSL, plus NSS), so setup scripts can run it every time.
   Use --skip-trust to skip adding the CA to the trust store.

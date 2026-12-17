@@ -100,8 +100,8 @@
       "title": "HTTPS | portless",
       "markdownTitle": "HTTPS",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "6374e448f6d1d8aea91aa3abe99d185381655944d78471d487abcb15348f4c63",
-      "markdownBodySha256": "6374e448f6d1d8aea91aa3abe99d185381655944d78471d487abcb15348f4c63",
+      "mdxSha256": "6aa5ad86835149e89e13e55c9bf35f494863e26170875a82d8b6674f65334ff4",
+      "markdownBodySha256": "6aa5ad86835149e89e13e55c9bf35f494863e26170875a82d8b6674f65334ff4",
       "ssr": [
         "HTTP/2 + TLS is enabled by default for faster dev server page loads.",
         "portless proxy start --cert ./cert.pem --key ./key.pem",

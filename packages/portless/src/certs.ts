@@ -108,6 +108,14 @@ function readTrustMarker(stateDir: string): string | null {
   }
 }
 
+// Both installation and removal must survive a failed or interrupted distro update.
+function markTrustRefreshPending(stateDir: string): void {
+  const pending = path.join(stateDir, CA_TRUST_REFRESH_PENDING);
+  if (fs.existsSync(pending)) return;
+  fs.writeFileSync(pending, "1\n", { flag: "wx", mode: 0o600 });
+  fixOwnership(pending);
+}
+
 function clearTrustRefreshPending(stateDir: string): void {
   try {
     fs.unlinkSync(path.join(stateDir, CA_TRUST_REFRESH_PENDING));
@@ -119,7 +127,6 @@ function clearTrustRefreshPending(stateDir: string): void {
 function writeTrustMarker(stateDir: string): void {
   const fp = caFingerprint(stateDir);
   if (fp) {
-    clearTrustRefreshPending(stateDir);
     const marker = isWSL() ? `wsl:${fp}` : fp;
     fs.writeFileSync(path.join(stateDir, CA_TRUST_MARKER), marker + "\n");
     fixOwnership(path.join(stateDir, CA_TRUST_MARKER));
@@ -640,7 +647,10 @@ export function isCATrusted(
   if (process.platform === "darwin") {
     return isCATrustedMacOS(caCertPath);
   } else if (process.platform === "linux") {
-    const trustedLinux = isCATrustedLinux(stateDir);
+    // A copy in the source directory can outlive a failed refresh, even
+    // when WSL successfully installed the CA on the Windows side.
+    const trustedLinux =
+      !fs.existsSync(path.join(stateDir, CA_TRUST_REFRESH_PENDING)) && linuxSourceMatches(stateDir);
     if (!isWSL()) return trustedLinux && isCATrustedNSS(caCertPath);
     let trustedWindows = false;
     try {
@@ -794,11 +804,16 @@ function linuxCATrustErrorMessage(caCertPath: string, config?: LinuxCATrustConfi
   );
 }
 
-/**
- * Check if the CA is trusted on Linux.
- * Supports Debian/Ubuntu, Arch, Fedora/RHEL, and openSUSE.
- */
-function isCATrustedLinux(
+function installLinuxCA(stateDir: string, certDir: string, updateCommand: string): void {
+  if (!fs.existsSync(certDir)) fs.mkdirSync(certDir, { recursive: true });
+  markTrustRefreshPending(stateDir);
+  fs.copyFileSync(path.join(stateDir, CA_CERT_FILE), path.join(certDir, "portless-ca.crt"));
+  execFileSync(updateCommand, [], { stdio: "pipe", timeout: 30_000 });
+  fs.unlinkSync(path.join(stateDir, CA_TRUST_REFRESH_PENDING));
+}
+
+/** Removal must check the actual source even while a refresh is pending. */
+function linuxSourceMatches(
   stateDir: string,
   config: LinuxCATrustConfig | undefined = getLinuxCATrustConfig()
 ): boolean {
@@ -887,19 +902,39 @@ export function nssCertutilMissingWarning(): string | undefined {
   return undefined;
 }
 
-function nssNickname(caCertPath: string): string {
-  const cert = new crypto.X509Certificate(fs.readFileSync(caCertPath));
+function nssNickname(fingerprint: string): string {
   // NSS interprets colons in nicknames as token separators.
-  return `${CA_COMMON_NAME} ${cert.fingerprint256.replace(/:/g, "")}`;
+  return `${CA_COMMON_NAME} ${fingerprint.replace(/:/g, "")}`;
 }
 
-function nssTrustFlags(database: string, nickname: string): string | undefined {
-  const listing = nssCertutil(database, ["-L"]);
-  for (const line of listing.split("\n")) {
+function nssEntries(database: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  for (const line of nssCertutil(database, ["-L"]).split("\n")) {
     const match = line.trim().match(/^(.*?)\s+([^\s,]*,[^\s,]*,[^\s,]*)$/);
-    if (match?.[1] === nickname) return match[2];
+    if (match) entries.set(match[1], match[2]);
   }
-  return undefined;
+  return entries;
+}
+
+function nssMatches(database: string, nickname: string, fingerprint: string): boolean {
+  const pem = nssCertutil(database, ["-L", "-n", nickname, "-a"]);
+  try {
+    return new crypto.X509Certificate(pem).fingerprint256 === fingerprint;
+  } catch {
+    // An unreadable certificate cannot establish trust for this nickname.
+    return false;
+  }
+}
+
+function hasTrustedNSSCertificate(database: string, fingerprint: string): boolean {
+  const entries = nssEntries(database);
+  const preferred = nssNickname(fingerprint);
+  // NSS may keep a pre-existing nickname on import. Try the usual name first.
+  for (const name of new Set([preferred, ...entries.keys()])) {
+    if (!entries.get(name)?.split(",")[0].includes("C")) continue;
+    if (nssMatches(database, name, fingerprint)) return true;
+  }
+  return false;
 }
 
 /**
@@ -915,14 +950,8 @@ function isCATrustedNSS(caCertPath: string): boolean {
   const database = linuxNSSDatabase();
   if (!database) return true;
   try {
-    const nickname = nssNickname(caCertPath);
-    const flags = nssTrustFlags(database, nickname);
-    if (!flags?.split(",")[0].includes("C")) return false;
-    const installed = nssCertutil(database, ["-L", "-n", nickname, "-a"]);
-    return (
-      new crypto.X509Certificate(installed).fingerprint256 ===
-      new crypto.X509Certificate(fs.readFileSync(caCertPath)).fingerprint256
-    );
+    const fingerprint = new crypto.X509Certificate(fs.readFileSync(caCertPath)).fingerprint256;
+    return hasTrustedNSSCertificate(database, fingerprint);
   } catch (err) {
     return err instanceof NssCertutilMissingError;
   }
@@ -932,18 +961,19 @@ function isCATrustedNSS(caCertPath: string): boolean {
 function updateCATrustNSS(caCertPath: string, remove = false): void {
   const database = linuxNSSDatabase();
   if (!database) return;
-  const nickname = nssNickname(caCertPath);
+  const pem = fs.readFileSync(caCertPath, "utf-8");
+  const fingerprint = new crypto.X509Certificate(pem).fingerprint256;
+  const nickname = nssNickname(fingerprint);
   if (remove) {
-    // Listing distinguishes an absent certificate from an inaccessible database.
-    if (nssTrustFlags(database, nickname) !== undefined) {
+    // Other nicknames belong to the user. Never delete by nickname alone.
+    if (nssEntries(database).has(nickname) && nssMatches(database, nickname, fingerprint)) {
       nssCertutil(database, ["-D", "-n", nickname]);
     }
-  } else {
-    nssCertutil(
-      database,
-      ["-A", "-n", nickname, "-t", "C,,"],
-      fs.readFileSync(caCertPath, "utf-8")
-    );
+  } else if (!hasTrustedNSSCertificate(database, fingerprint)) {
+    nssCertutil(database, ["-A", "-n", nickname, "-t", "C,,"], pem);
+    if (!hasTrustedNSSCertificate(database, fingerprint)) {
+      throw new Error("Chrome/Chromium did not report TLS trust for the portless CA after import.");
+    }
   }
 }
 
@@ -1299,12 +1329,7 @@ export function trustCA(stateDir: string): TrustCAResult {
           errors.push("Could not add CA to the WSL Linux trust store. " + linuxMessage);
         }
       } else {
-        if (!fs.existsSync(config.certDir)) {
-          fs.mkdirSync(config.certDir, { recursive: true });
-        }
-        const dest = path.join(config.certDir, "portless-ca.crt");
-        fs.copyFileSync(caCertPath, dest);
-        execFileSync(config.updateCommand, [], { stdio: "pipe", timeout: 30_000 });
+        installLinuxCA(stateDir, config.certDir, config.updateCommand);
         trustedLinux = true;
       }
     } catch (err: unknown) {
@@ -1370,12 +1395,7 @@ export function trustCA(stateDir: string): TrustCAResult {
       if (!config?.certDir || !config.updateCommand) {
         return { trusted: false, error: linuxCATrustErrorMessage(caCertPath, config) };
       }
-      if (!fs.existsSync(config.certDir)) {
-        fs.mkdirSync(config.certDir, { recursive: true });
-      }
-      const dest = path.join(config.certDir, "portless-ca.crt");
-      fs.copyFileSync(caCertPath, dest);
-      execFileSync(config.updateCommand, [], { stdio: "pipe", timeout: 30_000 });
+      installLinuxCA(stateDir, config.certDir, config.updateCommand);
       let warning: string | undefined;
       try {
         updateCATrustNSS(caCertPath);
@@ -1495,7 +1515,7 @@ export function untrustCALinux(
 ): { removed: boolean; error?: string } {
   const errors: string[] = [];
   const pendingRefreshPath = path.join(stateDir, CA_TRUST_REFRESH_PENDING);
-  let refreshNeeded = fileExists(pendingRefreshPath);
+  let refreshNeeded = fs.existsSync(pendingRefreshPath);
   const configs = options.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
   const activeConfig = options.activeConfig ?? getLinuxCATrustConfig();
   const runUpdate =
@@ -1513,8 +1533,7 @@ export function untrustCALinux(
         const installed = fs.readFileSync(dest, "utf-8").trim();
         if (ours === installed) {
           if (!refreshNeeded) {
-            fs.writeFileSync(pendingRefreshPath, "1\n");
-            fixOwnership(pendingRefreshPath);
+            markTrustRefreshPending(stateDir);
             refreshNeeded = true;
           }
           fs.unlinkSync(dest);
@@ -1537,7 +1556,7 @@ export function untrustCALinux(
     }
   }
 
-  if (errors.length > 0 || isCATrustedLinux(stateDir, activeConfig)) {
+  if (errors.length > 0 || linuxSourceMatches(stateDir, activeConfig)) {
     return {
       removed: false,
       error:

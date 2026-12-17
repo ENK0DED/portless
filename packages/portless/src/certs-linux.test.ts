@@ -47,6 +47,7 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
   let certutilError: Error | undefined;
   let nssUsers: (string | undefined)[];
   let updateCommands: string[];
+  let realDB: string | undefined;
   const certDir = "/usr/local/share/ca-certificates";
   const systemPath = `${certDir}/portless-ca.crt`;
 
@@ -68,6 +69,7 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
     nssUsers = [];
     updateCommands = [];
     certutilError = undefined;
+    realDB = undefined;
     store.wsl = false;
     store.windows = false;
     vi.stubEnv("HOME", home);
@@ -119,11 +121,15 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
       nssUsers.push(user);
       if (certutilError) throw certutilError;
       const dbPath = args![args!.indexOf("-d") + 1].replace(/^sql:/, "");
+      if (realDB && dbPath === realDB) return exec(command, args, options);
       const db = databases.get(dbPath);
       if (!db) throw new Error("NSS database unavailable");
       const nickname = args!.includes("-n") ? args![args!.indexOf("-n") + 1] : undefined;
       if (args!.includes("-A")) {
-        db.set(nickname!, { pem: String(options!.input), trust: args![args!.indexOf("-t") + 1] });
+        const pem = String(options!.input);
+        // NSS keeps the original nickname when the same certificate is reimported.
+        const existing = [...db].find(([, cert]) => cert.pem === pem);
+        db.set(existing?.[0] ?? nickname!, { pem, trust: args![args!.indexOf("-t") + 1] });
         return "";
       }
       if (args!.includes("-D")) {
@@ -172,6 +178,67 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
     expect([...legacy.values()]).toEqual([{ pem: ca, trust: "C,," }]);
     expect([...modern.values()]).toEqual([]);
   });
+
+  it("recognizes an existing TLS-trusted alias without importing or deleting it", () => {
+    const db = createDB();
+    db.set("My local CA", { pem: ca, trust: "CT,," });
+    expect(isCATrusted(stateDir, { everyStore: true })).toBe(true);
+    expect(trustCA(stateDir)).toEqual({ trusted: true });
+    expect(db.get("My local CA")?.trust).toBe("CT,,");
+    expect(untrustCA(stateDir)).toEqual({ removed: true });
+    expect(db.has("My local CA")).toBe(true);
+  });
+
+  it("checks TLS trust and verifies a retained nickname after import", () => {
+    const db = createDB();
+    db.set("existing", { pem: ca, trust: ",C,C" });
+    expect(isCATrusted(stateDir)).toBe(false);
+    expect(trustCA(stateDir)).toEqual({ trusted: true });
+    expect([...db.keys()]).toEqual(["existing"]);
+    expect(isCATrusted(stateDir)).toBe(true);
+  });
+
+  it("checks the certificate even when a trusted entry has the expected nickname", () => {
+    const db = createDB();
+    const other = fs.readFileSync(path.join(stateDir, "server.pem"), "utf-8");
+    const expected = new crypto.X509Certificate(ca).fingerprint256.replaceAll(":", "");
+    db.set(`portless Local CA ${expected}`, { pem: other, trust: "C,," });
+    expect(isCATrusted(stateDir)).toBe(false);
+    db.set("custom", { pem: ca, trust: "C,," });
+    expect(isCATrusted(stateDir)).toBe(true);
+    expect(untrustCA(stateDir)).toEqual({ removed: true });
+    expect(db.size).toBe(2);
+  });
+
+  it("warns when import succeeds without granting TLS CA trust", () => {
+    const db = createDB();
+    vi.spyOn(db, "set").mockReturnValue(db);
+    const result = trustCA(stateDir);
+    expect(result.trusted).toBe(true);
+    expect(result.warning).toContain("did not report TLS trust");
+    expect(isCATrusted(stateDir)).toBe(false);
+  });
+
+  const hasCertutil =
+    process.platform === "linux" && !childProcess.spawnSync("certutil", ["-H"]).error;
+  it.skipIf(!hasCertutil).each(["C,,", ",,"])(
+    "verifies retained aliases in a disposable NSS database (%s)",
+    (flags) => {
+      realDB = path.join(home, ".pki/nssdb");
+      fs.mkdirSync(realDB, { recursive: true });
+      const db = ["-d", `sql:${realDB}`];
+      childProcess.execFileSync("certutil", [...db, "-N", "--empty-password"]);
+      childProcess.execFileSync("certutil", [...db, "-A", "-n", "Local alias", "-t", flags], {
+        input: ca,
+      });
+      expect(isCATrusted(stateDir)).toBe(flags === "C,,");
+      expect(trustCA(stateDir)).toEqual({ trusted: true });
+      expect(isCATrusted(stateDir)).toBe(true);
+      const listing = childProcess.execFileSync("certutil", [...db, "-L"], { encoding: "utf8" });
+      expect(listing).toMatch(/Local alias\s+C,,/);
+      expect(listing).not.toContain("portless Local CA");
+    }
+  );
 
   it("runs NSS operations as the invoking user under sudo", () => {
     createDB();
@@ -229,6 +296,33 @@ describe.skipIf(process.platform !== "linux")("Linux browser CA trust", () => {
     expect(result.error).toBeDefined();
     expect(result.warning).toBeUndefined();
     expect(nssUsers).toEqual([]);
+  });
+
+  it.each([false, true])("retries a failed Linux refresh after copying the CA (WSL %s)", (wsl) => {
+    store.wsl = wsl;
+    systemCA = undefined;
+    vi.mocked(childProcess.execFileSync).mockImplementationOnce(() => {
+      throw new Error("update-ca-certificates failed");
+    });
+
+    // On WSL the Windows store still works. Explicit trust requires both stores.
+    expect(trustCA(stateDir).trusted).toBe(wsl);
+    expect(systemCA).toBe(ca);
+    expect(isCATrusted(stateDir, { everyStore: true })).toBe(false);
+    expect(isCATrusted(stateDir)).toBe(wsl);
+    expect(trustCA(stateDir)).toEqual({ trusted: true });
+    expect(updateCommands).toEqual(["update-ca-certificates"]);
+    expect(isCATrusted(stateDir, { everyStore: true })).toBe(true);
+  });
+
+  it("can clean up after an interrupted Linux trust installation", () => {
+    const pending = path.join(stateDir, "ca.trust-refresh-pending");
+    fs.writeFileSync(pending, "1\n");
+    expect(isCATrusted(stateDir)).toBe(false);
+    expect(untrustCA(stateDir)).toEqual({ removed: true });
+    expect(systemCA).toBeUndefined();
+    expect(updateCommands).toEqual(["update-ca-certificates"]);
+    expect(fs.existsSync(pending)).toBe(false);
   });
 
   it("preserves system-only support when no browser DB exists", () => {

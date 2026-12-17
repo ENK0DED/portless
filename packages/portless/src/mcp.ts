@@ -354,7 +354,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "doctor",
     "Run doctor",
-    "Check local portless health, including the proxy, certificates, and routes.",
+    "Check local portless health, including the proxy, certificates, and routes. Linux trust checks account for pending system refreshes and accept NSS aliases with a matching SHA-256 fingerprint and TLS CA trust. Run portless trust to retry a failed refresh.",
     {},
     [],
     {
