@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   augmentedPath,
+  cleanupExitCode,
   buildSudoEnvArgs,
   buildProxyStartConfig,
   BLOCKED_PORTS,
@@ -1526,7 +1527,16 @@ describe("injectFrameworkFlags", () => {
   it("injects --port and --ip for wrangler dev", () => {
     const args = ["wrangler", "dev"];
     injectFrameworkFlags(args, 4567);
-    expect(args).toEqual(["wrangler", "dev", "--port", "4567", "--ip", "127.0.0.1"]);
+    expect(args).toEqual([
+      "wrangler",
+      "dev",
+      "--port",
+      "4567",
+      "--ip",
+      "127.0.0.1",
+      "--inspector-port",
+      "0",
+    ]);
   });
 
   it("does not inject --host for wrangler because it is not the bind flag", () => {
@@ -1541,6 +1551,8 @@ describe("injectFrameworkFlags", () => {
       "4567",
       "--ip",
       "127.0.0.1",
+      "--inspector-port",
+      "0",
     ]);
   });
 
@@ -1669,9 +1681,109 @@ describe("injectPackageScriptFrameworkFlags", () => {
       script.startsWith("vitepress")
         ? ["--port", "4567", "--strictPort", "--host", "127.0.0.1"]
         : script.startsWith("wrangler")
-          ? ["--port", "4567", "--ip", "127.0.0.1"]
+          ? ["--port", "4567", "--ip", "127.0.0.1", "--inspector-port", "0"]
           : ["--port", "4567", "--host", "127.0.0.1"]
     );
+  });
+
+  it.each([
+    ["npm", "run", "--silent", "dev"],
+    ["npm", "--force", "run-script", "--script-shell", "sh", "dev"],
+    ["npm", "run", "--omit=dev", "dev"],
+    ["pnpm", "run", "--reporter", "silent", "dev"],
+    ["yarn", "--silent", "run", "dev"],
+    ["bun", "run", "--bun", "--env-file=.env", "dev"],
+  ])("follows recognized runner flags in %s", (...input) => {
+    writeScript("vite dev");
+    const args = [...input];
+    expect(resolveFrameworkBasename(args, packageDir)).toBe("vite");
+    injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+    expect(args).toEqual([
+      ...input,
+      ...(args[0] === "npm" ? ["--"] : []),
+      "--port",
+      "4567",
+      "--strictPort",
+      "--host",
+      "127.0.0.1",
+    ]);
+  });
+
+  it.each([
+    ["npm", "run", "--unknown", "dev"],
+    ["npm", "run", "--script-shell", "dev"],
+    ["npm", "run", "dev", "--workspace=other"],
+    ["pnpm", "--filter", "web", "run", "dev"],
+    ["yarn", "--cwd", "other", "run", "dev"],
+    ["bun", "run", "--filter=other", "dev"],
+  ])("declines ambiguous or nonlocal script options in %s", (...input) => {
+    writeScript("vite dev");
+    const args = [...input];
+    injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+    expect(args).toEqual(input);
+  });
+
+  it("preserves the framework option terminator after the npm separator", () => {
+    writeScript("vite dev");
+    const args = [
+      "npm",
+      "run",
+      "--silent",
+      "dev",
+      "--",
+      "--host",
+      "localhost",
+      "--",
+      "--port",
+      "ignored",
+    ];
+    injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+    expect(args).toEqual([
+      "npm",
+      "run",
+      "--silent",
+      "dev",
+      "--",
+      "--host",
+      "localhost",
+      "--port",
+      "4567",
+      "--strictPort",
+      "--",
+      "--port",
+      "ignored",
+    ]);
+  });
+
+  it.each([
+    ["wrangler.toml", "[dev]\ninspector_port = 9230", true],
+    ["wrangler.toml", "dev = {inspector_port = 9230}", true],
+    ["wrangler.toml", "[env.prod.dev]\ninspector_port = 9230", false],
+    ["wrangler.toml", "# dev.inspector_port = 9230", false],
+    ["wrangler.jsonc", '{ // comment\n"dev": {"inspector_port": 9230,}, }', true],
+    ["wrangler.json", '{"vars":{"inspector_port":9230}}', false],
+  ] as const)(
+    "checks the script directory for %s inspector settings",
+    (file, config, configured) => {
+      writeScript("wrangler dev");
+      fs.writeFileSync(path.join(packageDir, file), config);
+      const args = ["bun", "run", "dev"];
+      injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+      expect(args.includes("--inspector-port")).toBe(!configured);
+    }
+  );
+
+  it("respects explicit Wrangler inspector and config arguments", () => {
+    fs.mkdirSync(path.join(packageDir, "worker"));
+    fs.writeFileSync(path.join(packageDir, "worker", "local.toml"), "dev.inspector_port = 9320");
+    for (const args of [
+      ["wrangler", "dev", "--inspector-port=9310"],
+      ["wrangler", "--cwd", "worker", "dev", "-c", "local.toml"],
+    ]) {
+      const flags = injectFrameworkFlags(args, 4567, packageDir);
+      expect(flags).toContain("--port");
+      expect(flags).not.toContain("--inspector-port");
+    }
   });
 
   it("does not append into a compound script or a non-server command", () => {
@@ -3571,4 +3683,31 @@ describe("readPidFromDir", () => {
       fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content, { mode: 0o644 });
     expect(readPidFromDir(tmpDir)).toBeNull();
   });
+});
+
+describe("cleanupExitCode", () => {
+  it.each([0, 7, 143])(
+    "reports failed cleanup without masking the original code %s",
+    async (code) => {
+      const saved = process.exitCode;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        process.exitCode = 0;
+        expect(await cleanupExitCode(code)).toBe(code);
+        expect(
+          await cleanupExitCode(code, async () => {
+            throw new Error("release failed");
+          })
+        ).toBe(code || 1);
+        expect(
+          await cleanupExitCode(code, () => {
+            process.exitCode = 1;
+          })
+        ).toBe(code || 1);
+      } finally {
+        process.exitCode = saved;
+        warn.mockRestore();
+      }
+    }
+  );
 });

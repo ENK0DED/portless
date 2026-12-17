@@ -1,3 +1,4 @@
+import { wranglerConfigSetsInspectorPort } from "./wrangler.js";
 import { ProxyState, parseTldList, DEFAULT_TLD } from "./proxy-state.js";
 export { DEFAULT_TLD };
 import * as crypto from "node:crypto";
@@ -1760,6 +1761,20 @@ export function resolveWindowsCommandInvocation(
   };
 }
 
+/** Cleanup errors must not mask a child failure or turn a successful exit into a false success. */
+export async function cleanupExitCode(
+  code: number,
+  onCleanup?: () => void | Promise<void>
+): Promise<number> {
+  try {
+    await onCleanup?.();
+    return code || (Number(process.exitCode) ? 1 : 0);
+  } catch (error) {
+    console.warn("Cleanup failed:", error);
+    return code || 1;
+  }
+}
+
 /**
  * Spawn a command with proper signal forwarding, error handling, and exit
  * code propagation. Prepends node_modules/.bin to PATH so local project
@@ -1819,7 +1834,7 @@ export function spawnCommand(
     if (resolved === null) {
       console.error(`Failed to run command: "${commandArgs[0]}" not found in PATH`);
       console.error(`Is "${commandArgs[0]}" installed and in your PATH?`);
-      void Promise.resolve(options?.onCleanup?.()).finally(() => process.exit(1));
+      void cleanupExitCode(1, options?.onCleanup).then((code) => process.exit(code));
       return;
     }
 
@@ -1865,19 +1880,14 @@ export function spawnCommand(
 
   function awaitCleanup(code: number) {
     // Keep signal handlers installed until the owned routes and providers are released.
-    const timeout = setTimeout(() => process.exit(code), COMMAND_SHUTDOWN_FORCE_MS);
-    Promise.resolve()
-      .then(() => options?.onCleanup?.())
-      .catch((error: unknown) => {
-        console.warn("Cleanup failed:", error);
-      })
-      .finally(() => {
-        clearTimeout(timeout);
-        process.removeListener("SIGHUP", onSigHup);
-        process.removeListener("SIGINT", onSigInt);
-        process.removeListener("SIGTERM", onSigTerm);
-        process.exit(code);
-      });
+    const timeout = setTimeout(() => process.exit(code || 1), COMMAND_SHUTDOWN_FORCE_MS);
+    void cleanupExitCode(code, options?.onCleanup).then((exitCode) => {
+      clearTimeout(timeout);
+      process.removeListener("SIGHUP", onSigHup);
+      process.removeListener("SIGINT", onSigInt);
+      process.removeListener("SIGTERM", onSigTerm);
+      process.exit(exitCode);
+    });
   }
 
   const finish = (code: number) => {
@@ -2082,6 +2092,7 @@ const FRAMEWORKS_NEEDING_PORT: Record<string, FrameworkSpec> = {
     defaultIsServer: true,
   },
   wrangler: {
+    valueFlags: ["--cwd", "-c", "--config", "--inspector-port", "--ip", "--port", "-e", "--env"],
     strictPort: false,
     hostFlag: "--ip",
     serverSubcommands: ["dev"],
@@ -2125,7 +2136,7 @@ const PACKAGE_RUNNERS: Record<string, PackageRunnerSpec> = {
   bun: { subcommands: ["run"] },
   pnpx: { subcommands: [], valueFlags: ["-p", "--package"] },
   yarn: { subcommands: ["dlx", "exec"] },
-  pnpm: { subcommands: ["dlx", "exec"] },
+  pnpm: { subcommands: ["dlx", "exec"], valueFlags: ["--package"] },
 };
 
 type FrameworkInvocation = {
@@ -2335,7 +2346,11 @@ export function replacePlaceholders(commandArgs: string[], vars: PlaceholderVars
  * HMR WebSocket to degrade. Outside LAN mode, `--host localhost` keeps the
  * server local.
  */
-export function injectFrameworkFlags(commandArgs: string[], port: number): string[] {
+export function injectFrameworkFlags(
+  commandArgs: string[],
+  port: number,
+  packageDir = process.cwd()
+): string[] {
   const invocation = parseFrameworkInvocation(commandArgs);
   if (!invocation) return [];
   const { basename, framework, frameworkArgs, insertionIndex, separator } = invocation;
@@ -2370,13 +2385,58 @@ export function injectFrameworkFlags(commandArgs: string[], port: number): strin
     }
   }
 
+  if (
+    basename === "wrangler" &&
+    !hasCliOption(frameworkArgs, "--inspector-port") &&
+    !wranglerConfigSetsInspectorPort(frameworkArgs, packageDir)
+  ) {
+    flags.push("--inspector-port", "0");
+  }
+
   const inserted = separator && flags.length > 0 ? [separator, ...flags] : flags;
   commandArgs.splice(insertionIndex, 0, ...inserted);
   return inserted;
 }
 
 /** Package managers whose `run` command delegates to package.json scripts. */
-const PACKAGE_SCRIPT_MANAGERS = new Set(["bun", "npm", "pnpm", "yarn"]);
+const SCRIPT_OPTIONS = new Map<string, { switches: string[]; values: string[] }>([
+  [
+    "bun",
+    {
+      switches: ["--bun", "--silent", "--if-present", "--no-install", "--smol"],
+      values: ["--env-file", "--shell", "--preload"],
+    },
+  ],
+  [
+    "npm",
+    {
+      switches: [
+        "--silent",
+        "-s",
+        "--if-present",
+        "--ignore-scripts",
+        "--verbose",
+        "--no-color",
+        "--force",
+      ],
+      values: ["--script-shell", "--loglevel", "--omit", "--include"],
+    },
+  ],
+  [
+    "pnpm",
+    {
+      switches: ["--silent", "-s", "--if-present", "--ignore-scripts", "--stream"],
+      values: ["--reporter", "--loglevel"],
+    },
+  ],
+  [
+    "yarn",
+    {
+      switches: ["--silent", "--verbose", "--no-color", "--ignore-scripts"],
+      values: ["--cache-folder"],
+    },
+  ],
+]);
 
 /**
  * Return true when shell syntax means flags appended to the raw script would
@@ -2439,16 +2499,42 @@ function hasCliOption(args: string[], option: string): boolean {
   return args.some((arg) => arg === option || arg.startsWith(`${option}=`));
 }
 
-function resolvePackageScriptTokens(commandArgs: string[], packageDir: string): string[] | null {
+function resolvePackageScriptInvocation(commandArgs: string[], packageDir: string) {
   if (commandArgs.length < 3) return null;
-
   const runner = path.basename(commandArgs[0]!);
-  if (!PACKAGE_SCRIPT_MANAGERS.has(runner)) return null;
+  const options = SCRIPT_OPTIONS.get(runner);
+  if (!options) return null;
 
-  const [, runSubcommand, scriptName] = commandArgs;
-  if (runSubcommand !== "run" || !scriptName || scriptName.startsWith("-")) return null;
-
-  return resolveScript(scriptName, packageDir);
+  // Unknown flags may consume the next token or select another workspace.
+  // Never look up a local script for those invocations.
+  let index = 1;
+  function skipOptions(): boolean {
+    while (commandArgs[index]?.startsWith("-")) {
+      const arg = commandArgs[index++]!;
+      if (options!.switches.includes(arg)) continue;
+      if (!options!.values.includes(arg.split("=")[0]!)) return false;
+      if (!arg.includes("=")) {
+        const value = commandArgs[index++];
+        if (!value || value.startsWith("-")) return false;
+      }
+    }
+    return true;
+  }
+  if (!skipOptions()) return null;
+  const subcommand = commandArgs[index++];
+  if (subcommand !== "run" && !(runner === "npm" && subcommand === "run-script")) return null;
+  if (!skipOptions()) return null;
+  const scriptName = commandArgs[index];
+  if (!scriptName) return null;
+  if (runner === "npm") {
+    // npm may select a different package even after the script name.
+    for (const arg of commandArgs.slice(index + 1)) {
+      if (arg === "--") break;
+      if (/^(?:-w|--(?:workspace|workspaces|prefix)(?:=|$))/.test(arg)) return null;
+    }
+  }
+  const rawScript = resolveScript(scriptName, packageDir);
+  return rawScript ? { scriptName, scriptIndex: index, runner, rawScript } : null;
 }
 
 function isSafeToInjectIntoScript(
@@ -2478,8 +2564,8 @@ export function resolveFrameworkBasename(
 ): string | null {
   const direct = findFrameworkBasename(commandArgs);
   if (direct) return direct;
-  const scriptTokens = resolvePackageScriptTokens(commandArgs, packageDir);
-  return scriptTokens ? findFrameworkBasename(scriptTokens) : null;
+  const script = resolvePackageScriptInvocation(commandArgs, packageDir);
+  return script ? findFrameworkBasename(script.rawScript) : null;
 }
 
 /**
@@ -2492,20 +2578,28 @@ export function injectPackageScriptFrameworkFlags(
   port: number,
   packageDir: string = process.cwd()
 ): void {
-  const rawScript = resolvePackageScriptTokens(commandArgs, packageDir);
-  if (!rawScript) return;
-  const [, , scriptName] = commandArgs;
-  if (!scriptName || !isSafeToInjectIntoScript(scriptName, rawScript, packageDir)) return;
+  const script = resolvePackageScriptInvocation(commandArgs, packageDir);
+  if (!script) return;
+  const { scriptName, scriptIndex, runner, rawScript } = script;
+  if (!isSafeToInjectIntoScript(scriptName, rawScript, packageDir)) return;
 
-  const userExtras = commandArgs.slice(3).filter((arg) => arg !== "--");
-  const probe = [...rawScript, ...userExtras];
-  const forwardedFlags = injectFrameworkFlags(probe, port);
-  if (forwardedFlags.length === 0) return;
-
-  if (path.basename(commandArgs[0]!) === "npm" && !commandArgs.includes("--")) {
-    commandArgs.push("--");
+  const start = scriptIndex + 1;
+  const firstSeparator = commandArgs.indexOf("--", start);
+  const runnerSeparator =
+    runner === "npm" || (runner === "bun" && firstSeparator === start) ? firstSeparator : -1;
+  const childStart = runnerSeparator === -1 ? start : runnerSeparator + 1;
+  const end = commandArgs.indexOf("--", childStart);
+  const insertAt = end === -1 ? commandArgs.length : end;
+  const probe = [...rawScript, ...commandArgs.slice(childStart, insertAt)];
+  const flags = injectFrameworkFlags(probe, port, packageDir);
+  if (flags.length === 0) return;
+  if (
+    runnerSeparator === -1 &&
+    (runner === "npm" || (runner === "bun" && flags[0] === "--" && insertAt === start))
+  ) {
+    flags.unshift("--");
   }
-  commandArgs.push(...forwardedFlags);
+  commandArgs.splice(insertAt, 0, ...flags);
 }
 
 /**
