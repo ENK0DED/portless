@@ -741,7 +741,7 @@ For scripts, `portless --quiet --no-stdin run <command>` suppresses progress and
 
 - `portless get web --active` requires a registered route. Add `--path /api` for a specific path. `--port` prints the backend port and implies `--active`. Active JSON results add `target_port`. A registered route can still be starting.
 - `portless alias admin 8443 --https` uses verified TLS to the local backend with the name `localhost`. Use a certificate trusted by the proxy. This option conflicts with `--h2c`. Use `--force` to replace a conflicting alias. To remove an alias after changing suffixes, pass its exact former hostname and path to `portless alias --remove`.
-- `portless doctor --json` prints machine-readable diagnostics. `portless clean --dry-run` previews cleanup without making changes. Failed sharing cleanup reserves the affected port until cleanup succeeds. Use `portless prune` to retry.
+- `portless doctor --json` prints machine-readable diagnostics. `portless clean --dry-run` previews cleanup without making changes. `portless list --json` includes a `providers` array with names and URLs for tunnels and NetBird alongside the existing provider fields. Failed sharing cleanup reserves the affected port until cleanup succeeds. Use `portless prune` to retry.
 
 ```bash
 portless                        # Run dev script through proxy

@@ -188,6 +188,7 @@ import { formatViteAllowedHosts } from "./vite.js";
 import { buildServiceUninstallSudoArgs, handleService, tryUninstallService } from "./service.js";
 import { runMcp } from "./mcp.js";
 import { handleBg, pruneBgEntriesForState, stopBgEntriesForState } from "./bg.js";
+import { routeProviders } from "./route-providers.js";
 import { DeadOwnerSharingStopper, cleanupRouteSharing } from "./route-cleanup.js";
 import { PORTLESS_BG_ID_ENV, PORTLESS_BG_READY_PATH_ENV, writeBgReadyFile } from "./bg-ready.js";
 import {
@@ -870,13 +871,16 @@ function startProxyServer(
 
   if (routesCleanupIntervalSeconds > 0) {
     routesCleanupInterval = setInterval(() => {
+      const stoppedPids = new Set<number>();
       try {
         // Never kill here. A dead-owner route whose spawned process group still
         // runs stays on file, marked orphaned, until the next run or prune.
         store.pruneStaleRoutes({
           keepOrphaned: true,
           cleanupSharing(route) {
-            if (!deadOwnerSharing.consume(route)) cleanupRouteSharing(route, { tunnelAliasStore });
+            if (!deadOwnerSharing.consume(route))
+              cleanupRouteSharing(route, { tunnelAliasStore, stoppedPids });
+            else for (const { pid } of routeProviders(route)) if (pid) stoppedPids.add(pid);
             return true;
           },
         });
@@ -887,7 +891,10 @@ function startProxyServer(
       try {
         const staleAliases = tunnelAliasStore.pruneManagedAliases();
         for (const alias of staleAliases) {
-          if (alias.tunnelPid) stopTunnelPid(alias.tunnelPid);
+          if (alias.tunnelPid && !stoppedPids.has(alias.tunnelPid)) {
+            stoppedPids.add(alias.tunnelPid);
+            stopTunnelPid(alias.tunnelPid);
+          }
         }
       } catch {
         // Best-effort background alias cleanup; non-fatal.
@@ -1325,6 +1332,9 @@ function listRoutes(
     const payload = routes.map((route) => {
       const pathPrefix = normalizePathPrefix(route.pathPrefix);
       const routeAliases = aliasesForRoute(aliases, route.hostname, pathPrefix);
+      const providers = routeProviders(route).flatMap(({ provider, url }) =>
+        url ? [{ provider, url: formatSharedUrl(url, pathPrefix) }] : []
+      );
       return {
         hostname: route.hostname,
         url: formatUrl(route.hostname, proxyPort, tls, route.pathPrefix),
@@ -1344,6 +1354,7 @@ function listRoutes(
               tailscale_service_pending: !!route.tailscaleServicePending,
             }
           : {}),
+        ...(providers.length ? { providers } : {}),
         ...(route.ngrokUrl ? { ngrok_url: formatSharedUrl(route.ngrokUrl, pathPrefix) } : {}),
         ...(route.tunnelUrl
           ? {
@@ -1394,19 +1405,12 @@ function listRoutes(
         `    ${colors.gray("tailscale service:")} ${colors.green(formatSharedUrl(route.tailscaleServiceUrl, pathPrefix))}${colors.yellow(pending)}`
       );
     }
-    if (route.ngrokUrl) {
+    const displayed = new Set<string>();
+    for (const { provider, url } of routeProviders(route)) {
+      if (!url || displayed.has(url)) continue;
+      displayed.add(url);
       console.log(
-        `    ${colors.gray("ngrok:")} ${colors.green(formatSharedUrl(route.ngrokUrl, pathPrefix))}`
-      );
-    }
-    if (route.tunnelUrl) {
-      console.log(
-        `    ${colors.gray(`${route.tunnelProvider ?? "tunnel"}:`)} ${colors.green(formatSharedUrl(route.tunnelUrl, pathPrefix))}`
-      );
-    }
-    if (route.netbirdUrl) {
-      console.log(
-        `    ${colors.gray("netbird:")} ${colors.green(formatSharedUrl(route.netbirdUrl, pathPrefix))}`
+        `    ${colors.gray(provider + ":")} ${colors.green(formatSharedUrl(url, pathPrefix))}`
       );
     }
   }
@@ -2006,6 +2010,50 @@ async function runApp(
     }
   };
 
+  const routeKey = { pathPrefix: routePathPrefix, label: multiplexLabelFromEnv() };
+  let released: boolean | undefined;
+  // A transfer clears sharing metadata. Release providers first so a failure
+  // can still be retried by prune against the original owner.
+  function releaseShares(): boolean {
+    if (released !== undefined) return released;
+    stoppingNetbird = stoppingNgrok = stoppingTunnel = true;
+    stopNetbirdExpose(netbirdProcess);
+    stopNgrokProcess(ngrokProcess?.child);
+    stopTunnelProcess(managedTunnel?.child);
+    try {
+      unregisterTailscale({
+        tailscaleHttpsPort,
+        tailscaleFunnel: wantsFunnel || undefined,
+        tailscaleHttp: wantsTailscaleHttp || undefined,
+        tailscaleServiceName,
+      });
+      released = true;
+    } catch (error) {
+      released = false;
+      process.exitCode = 1;
+      console.warn(
+        colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
+      );
+      for (const name of hostnames) store.retireRoute(name, process.pid, routeKey);
+    }
+    return released;
+  }
+
+  function cleanupApp() {
+    if (releaseShares()) removeRoutes(store, hostnames, process.pid, routeKey);
+  }
+
+  function recordShare(fields: Parameters<RouteStore["updateRoute"]>[1]) {
+    try {
+      if (store.updateRoute(hostname, fields, { ...routeKey, ownerPid: process.pid })) return;
+      throw new Error("The route owner changed during provider startup.");
+    } catch (error) {
+      // The record is needed to recover an active share after an abrupt exit.
+      cleanupApp();
+      throw error;
+    }
+  }
+
   if (wantsTailscaleService && tsTailnetDnsSuffix) {
     tailscaleServiceName = buildTailscaleServiceName(
       process.env.PORTLESS_TAILSCALE_SERVICE_NAME || name
@@ -2034,19 +2082,11 @@ async function runApp(
     );
     progress(chalk.gray("  (accessible from your tailnet after service approval)\n"));
 
-    try {
-      store.updateRoute(
-        hostname,
-        {
-          tailscaleServiceName,
-          tailscaleServiceUrl,
-          tailscaleServicePending,
-        },
-        { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
-      );
-    } catch {
-      // Non-fatal: route display metadata only
-    }
+    recordShare({
+      tailscaleServiceName,
+      tailscaleServiceUrl,
+      tailscaleServicePending,
+    });
   } else if (wantsTailscale && tsBaseUrl) {
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -2087,20 +2127,12 @@ async function runApp(
       progress(chalk.gray("  (accessible from your tailnet)\n"));
     }
 
-    try {
-      store.updateRoute(
-        hostname,
-        {
-          tailscaleUrl: tailscaleUrl,
-          tailscaleHttpsPort,
-          tailscaleFunnel: wantsFunnel || undefined,
-          tailscaleHttp: wantsTailscaleHttp || undefined,
-        },
-        { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
-      );
-    } catch {
-      // Non-fatal: route display metadata only
-    }
+    recordShare({
+      tailscaleUrl: tailscaleUrl,
+      tailscaleHttpsPort,
+      tailscaleFunnel: wantsFunnel || undefined,
+      tailscaleHttp: wantsTailscaleHttp || undefined,
+    });
   }
 
   if (wantsNetbird) {
@@ -2129,16 +2161,10 @@ async function runApp(
       progress(chalk.gray("  (accessible from the public internet via NetBird)\n"));
 
       try {
-        store.updateRoute(
-          hostname,
-          {
-            netbirdUrl,
-            netbirdPid: netbirdProcess.pid,
-          },
-          { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
-        );
-      } catch {
-        // Non-fatal: route display metadata only
+        recordShare({
+          netbirdUrl,
+          netbirdPid: netbirdProcess.pid,
+        });
       } finally {
         netbirdRouteReady = true;
         if (pendingNetbirdExit) {
@@ -2156,33 +2182,7 @@ async function runApp(
           colors.blue("Check that NetBird Peer Expose is enabled and allowed for this peer.")
         );
       }
-      try {
-        unregisterTailscale({
-          tailscaleHttpsPort,
-          tailscaleFunnel: wantsFunnel || undefined,
-          tailscaleHttp: wantsTailscaleHttp || undefined,
-          tailscaleServiceName,
-        });
-      } catch (error) {
-        console.warn(
-          colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
-        );
-        for (const name of hostnames)
-          store.retireRoute(name, process.pid, {
-            pathPrefix: routePathPrefix,
-            label: multiplexLabelFromEnv(),
-          });
-        process.exitCode = 1;
-        return;
-      }
-      try {
-        removeRoutes(store, hostnames, process.pid, {
-          pathPrefix: routePathPrefix,
-          label: multiplexLabelFromEnv(),
-        });
-      } catch {
-        // Best-effort cleanup; non-fatal
-      }
+      cleanupApp();
       process.exit(1);
     }
   }
@@ -2200,16 +2200,10 @@ async function runApp(
       progress(chalk.gray("  (accessible from the public internet via ngrok)\n"));
 
       try {
-        store.updateRoute(
-          hostname,
-          {
-            ngrokUrl,
-            ngrokPid: ngrokProcess.pid,
-          },
-          { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
-        );
-      } catch {
-        // Non-fatal: route display metadata only
+        recordShare({
+          ngrokUrl,
+          ngrokPid: ngrokProcess.pid,
+        });
       } finally {
         ngrokRouteReady = true;
         if (pendingNgrokExit) {
@@ -2223,35 +2217,7 @@ async function runApp(
       if (message.includes("not found")) {
         console.error(colors.blue("Install ngrok: https://ngrok.com/download"));
       }
-      stoppingNetbird = true;
-      stopNetbirdExpose(netbirdProcess);
-      try {
-        unregisterTailscale({
-          tailscaleHttpsPort,
-          tailscaleFunnel: wantsFunnel || undefined,
-          tailscaleHttp: wantsTailscaleHttp || undefined,
-          tailscaleServiceName,
-        });
-      } catch (error) {
-        console.warn(
-          colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
-        );
-        for (const name of hostnames)
-          store.retireRoute(name, process.pid, {
-            pathPrefix: routePathPrefix,
-            label: multiplexLabelFromEnv(),
-          });
-        process.exitCode = 1;
-        return;
-      }
-      try {
-        removeRoutes(store, hostnames, process.pid, {
-          pathPrefix: routePathPrefix,
-          label: multiplexLabelFromEnv(),
-        });
-      } catch {
-        // Best-effort cleanup; non-fatal
-      }
+      cleanupApp();
       process.exit(1);
     }
   }
@@ -2273,18 +2239,12 @@ async function runApp(
       progress(chalk.gray("  (accessible from the public internet directly at the app)\n"));
 
       try {
-        store.updateRoute(
-          hostname,
-          {
-            tunnelProvider: managedTunnel.provider,
-            tunnelUrl,
-            tunnelExternalHostname: managedTunnel.hostname,
-            tunnelPid: managedTunnel.pid,
-          },
-          { pathPrefix: routePathPrefix, ownerPid: process.pid, label: multiplexLabelFromEnv() }
-        );
-      } catch {
-        // Non-fatal: route display metadata only
+        recordShare({
+          tunnelProvider: managedTunnel.provider,
+          tunnelUrl,
+          tunnelExternalHostname: managedTunnel.hostname,
+          tunnelPid: managedTunnel.pid,
+        });
       } finally {
         tunnelRouteReady = true;
         if (pendingTunnelExit) {
@@ -2295,39 +2255,7 @@ async function runApp(
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(colors.red(`Error: ${message}`));
-      stoppingNetbird = true;
-      stoppingNgrok = true;
-      stoppingTunnel = true;
-      stopNetbirdExpose(netbirdProcess);
-      stopNgrokProcess(ngrokProcess?.child);
-      stopTunnelProcess(managedTunnel?.child);
-      try {
-        unregisterTailscale({
-          tailscaleHttpsPort,
-          tailscaleFunnel: wantsFunnel || undefined,
-          tailscaleHttp: wantsTailscaleHttp || undefined,
-          tailscaleServiceName,
-        });
-      } catch (error) {
-        console.warn(
-          colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
-        );
-        for (const name of hostnames)
-          store.retireRoute(name, process.pid, {
-            pathPrefix: routePathPrefix,
-            label: multiplexLabelFromEnv(),
-          });
-        process.exitCode = 1;
-        return;
-      }
-      try {
-        removeRoutes(store, hostnames, process.pid, {
-          pathPrefix: routePathPrefix,
-          label: multiplexLabelFromEnv(),
-        });
-      } catch {
-        // Best-effort cleanup; non-fatal
-      }
+      cleanupApp();
       process.exit(1);
     }
   }
@@ -2437,16 +2365,18 @@ async function runApp(
     onExit:
       bgId && bgReadyPath
         ? undefined
-        : (childPid, code) =>
-            transferRoutesToDaemon(
+        : async (childPid, code) => {
+            if (!releaseShares()) return;
+            await transferRoutesToDaemon(
               store,
               hostnames,
               port,
               childPid,
               preexistingListeners,
               code === 0,
-              { pathPrefix: routePathPrefix, label: multiplexLabelFromEnv() }
-            ),
+              routeKey
+            );
+          },
     env: {
       ...baseChildEnv,
       ...childEnv,
@@ -2475,41 +2405,7 @@ async function runApp(
       ...(netbirdUrl ? { PORTLESS_NETBIRD_URL: netbirdUrl } : {}),
       ...caEnv,
     },
-    onCleanup: () => {
-      stoppingNetbird = true;
-      stoppingNgrok = true;
-      stoppingTunnel = true;
-      stopNetbirdExpose(netbirdProcess);
-      stopNgrokProcess(ngrokProcess?.child);
-      stopTunnelProcess(managedTunnel?.child);
-      try {
-        unregisterTailscale({
-          tailscaleHttpsPort,
-          tailscaleFunnel: wantsFunnel || undefined,
-          tailscaleHttp: wantsTailscaleHttp || undefined,
-          tailscaleServiceName,
-        });
-      } catch (error) {
-        console.warn(
-          colors.yellow(`Sharing cleanup failed. Retaining the route for prune: ${String(error)}`)
-        );
-        for (const name of hostnames)
-          store.retireRoute(name, process.pid, {
-            pathPrefix: routePathPrefix,
-            label: multiplexLabelFromEnv(),
-          });
-        process.exitCode = 1;
-        return;
-      }
-      try {
-        removeRoutes(store, hostnames, process.pid, {
-          pathPrefix: routePathPrefix,
-          label: multiplexLabelFromEnv(),
-        });
-      } catch {
-        // Lock acquisition may fail during cleanup; non-fatal
-      }
-    },
+    onCleanup: cleanupApp,
   });
 }
 
@@ -4459,11 +4355,7 @@ ${colors.bold("Options:")}
       const aliases = tunnelAliasStore.loadAliases(true);
       const stopped = new Set<number>();
       for (const route of store.loadRoutesRaw(true)) {
-        cleanupRouteSharing(route, {
-          tunnelAliasStore,
-          stopTunnels: !route.tunnelPid || !stopped.has(route.tunnelPid),
-        });
-        if (route.tunnelPid) stopped.add(route.tunnelPid);
+        cleanupRouteSharing(route, { tunnelAliasStore, stoppedPids: stopped });
       }
       for (const alias of aliases) {
         if (alias.managed && alias.tunnelPid && !stopped.has(alias.tunnelPid)) {
@@ -4548,11 +4440,12 @@ ${colors.bold("Options:")}
     onWarning: (msg) => console.warn(colors.yellow(msg)),
   });
 
+  const stoppedPids = new Set<number>();
   let failedShares = 0;
   const stale = store.pruneStaleRoutes({
     cleanupSharing(route) {
       try {
-        cleanupRouteSharing(route, { tunnelAliasStore });
+        cleanupRouteSharing(route, { tunnelAliasStore, stoppedPids });
         return true;
       } catch (error) {
         failedShares++;
@@ -4574,7 +4467,8 @@ ${colors.bold("Options:")}
   }
 
   for (const alias of staleAliases) {
-    if (alias.tunnelPid && !stale.some((route) => route.tunnelPid === alias.tunnelPid)) {
+    if (alias.tunnelPid && !stoppedPids.has(alias.tunnelPid)) {
+      stoppedPids.add(alias.tunnelPid);
       stopTunnelPid(alias.tunnelPid);
       console.log(colors.gray(`  ${alias.externalHostname} - stopped managed tunnel alias`));
     }
@@ -4583,7 +4477,9 @@ ${colors.bold("Options:")}
   let killed = 0;
   const signal = forceKill ? "SIGKILL" : "SIGTERM";
   const killedGroups = new Set<number>();
+  const activePorts = new Set(store.loadRoutesRaw(true).map((route) => route.port));
   for (const route of stale) {
+    if (route.retired || activePorts.has(route.port)) continue;
     const pgid = route.childPgid;
     if (!pgid || killedGroups.has(pgid)) continue;
     if (killOrphanedProcessGroup(pgid, route.childStartTime, signal)) {
@@ -4597,7 +4493,12 @@ ${colors.bold("Options:")}
 
   for (const route of stale) {
     const routeLabel = formatRouteLabel(route);
-    if (route.childPgid && killedGroups.has(route.childPgid)) continue;
+    if (
+      route.retired ||
+      activePorts.has(route.port) ||
+      (route.childPgid && killedGroups.has(route.childPgid))
+    )
+      continue;
     const pids = findPidsOnPort(route.port);
     if (pids.length === 0) {
       console.log(
@@ -4728,6 +4629,7 @@ ${colors.bold("JSON fields:")}
   kind                   "app", "alias", or "orphan"
   orphaned               true on orphan entries: the owner exited but its dev server
                          still runs; "portless prune" stops it
+  providers              Tunnel and NetBird provider names and URLs, when shared
   registered_at          Epoch milliseconds when the route was registered (absent on routes from older versions)
 `);
       process.exit(0);

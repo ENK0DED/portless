@@ -208,7 +208,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "list",
     "List routes",
-    "List active routes with their URLs, ports, PIDs, and uptime. Routes whose owner exited while the dev server still runs are marked orphaned; prune stops them. With json, each route has kind app, alias, or orphan.",
+    "List active routes with their URLs, ports, PIDs, and uptime. Routes whose owner exited while the dev server still runs are marked orphaned; prune stops them. With json, each route has kind app, alias, or orphan. Shared tunnel and NetBird URLs appear in providers.",
     { json: JSON_PROPERTY },
     [],
     {
@@ -1327,7 +1327,7 @@ export function printMcpHelp(): void {
       ),
       "",
       "Common tools:",
-      "  list            List active routes (orphaned dev servers are marked).",
+      "  list            List active routes and shared URLs (orphaned dev servers are marked).",
       "  get             Print an app URL, require active routes or return a port.",
       "  wait_for_app    Wait for a registered loopback TCP listener (30s default).",
       "  doctor          Inspect local health, optionally as JSON (diagnostics profile).",

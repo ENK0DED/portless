@@ -7372,6 +7372,59 @@ describe("maintenance command contracts", () => {
       expect(JSON.parse(result.stdout)).toEqual(child);
     }
   });
+  it("lists legacy and current provider fields without duplicate public URLs", () => {
+    const url = "https://example.invalid";
+    fs.writeFileSync(
+      path.join(dir, "routes.json"),
+      JSON.stringify([
+        {
+          hostname: "share.localhost",
+          port: 8080,
+          pid: process.pid,
+          ngrokUrl: url,
+          tunnelUrl: url,
+          tunnelProvider: "ngrok",
+        },
+      ]),
+      { mode: 0o600 }
+    );
+    const result = run(["list", "--json"], { env });
+    expect(JSON.parse(result.stdout)[0]).toMatchObject({
+      ngrok_url: url,
+      tunnel_url: url,
+      providers: [{ provider: "ngrok", url }],
+    });
+    expect(run(["list"], { env }).stdout.split(url)).toHaveLength(2);
+  });
+  it.skipIf(process.platform === "win32")(
+    "keeps failed provider cleanup until a successful retry",
+    () => {
+      const port = 4188;
+      const shim = path.join(dir, "tailscale");
+      const scoped = { ...env, PATH: dir };
+      fs.writeFileSync(shim, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+      fs.writeFileSync(
+        path.join(dir, "routes.json"),
+        JSON.stringify([
+          {
+            hostname: "retired.localhost",
+            port,
+            pid: process.pid,
+            retired: true,
+            tailscaleHttpsPort: 443,
+          },
+        ]),
+        { mode: 0o600 }
+      );
+      const first = run(["prune"], { env: scoped });
+      expect(first.status, first.stdout + first.stderr).toBe(1);
+      expect(readRoutesFile(dir)[0]).toMatchObject({ retired: true, tailscaleHttpsPort: 443 });
+      fs.writeFileSync(shim, "#!/bin/sh\nexit 0\n");
+      const retry = run(["prune"], { env: scoped });
+      expect(retry.status, retry.stdout + retry.stderr).toBe(0);
+      expect(readRoutesFile(dir)).toEqual([]);
+    }
+  );
   it("refuses unused global flags before any changes", () => {
     for (const args of [
       ["--lan", "list"],
