@@ -1,6 +1,6 @@
 function supportsColor(): boolean {
   if ("NO_COLOR" in process.env) return false;
-  if ("FORCE_COLOR" in process.env) return true;
+  if ("FORCE_COLOR" in process.env) return !["0", "false"].includes(process.env.FORCE_COLOR ?? "");
   return !!(process.stdout.isTTY || process.stderr.isTTY);
 }
 

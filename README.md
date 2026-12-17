@@ -135,19 +135,19 @@ API_URL=$(portless get api.myrepo)
 
 ### Config fields
 
-| Field             | Type                                     | Default          | Description                                                            |
-| ----------------- | ---------------------------------------- | ---------------- | ---------------------------------------------------------------------- |
-| `name`            | string                                   | inferred         | Base app name. Worktree prefix still applies.                          |
-| `script`          | string                                   | `"dev"`          | Name of a `package.json` script to run.                                |
-| `appPort`         | number                                   | auto             | Fixed port for the child process. Browser-blocked ports are rejected.  |
-| `appPortStrategy` | `"random"`, `"stable"` or `"sequential"` | `"random"`       | How the port is picked when `appPort` is not set.                      |
-| `appPortRange`    | `[min, max]`                             | `[4000, 4999]`   | Inclusive range the strategy picks from. Must start at 1024 or higher. |
-| `path`            | string                                   | `"/"`            | Route path prefix.                                                     |
-| `proxy`           | boolean                                  | auto             | Whether to route through the proxy. Auto-detected.                     |
-| `worktreeFlat`    | boolean                                  | `false`          | Join worktree and app labels into one DNS label.                       |
-| `worktreeBranch`  | `"last-segment"` or `"full"`             | `"last-segment"` | How a branch name becomes the worktree prefix.                         |
-| `apps`            | object                                   |                  | Overrides for workspace packages, keyed by relative path.              |
-| `turbo`           | boolean                                  | `true`           | Set `false` to use direct spawning instead of turborepo.               |
+| Field             | Type                                        | Default          | Description                                                            |
+| ----------------- | ------------------------------------------- | ---------------- | ---------------------------------------------------------------------- |
+| `name`            | string                                      | inferred         | Base app name. Worktree prefix still applies.                          |
+| `script`          | string                                      | `"dev"`          | Name of a `package.json` script to run.                                |
+| `appPort`         | number                                      | auto             | Fixed port for the child process. Browser-blocked ports are rejected.  |
+| `appPortStrategy` | `"random"`, `"stable"` or `"sequential"`    | `"random"`       | How the port is picked when `appPort` is not set.                      |
+| `appPortRange`    | `[min, max]`                                | `[4000, 4999]`   | Inclusive range the strategy picks from. Must start at 1024 or higher. |
+| `path`            | string                                      | `"/"`            | Route path prefix.                                                     |
+| `proxy`           | boolean                                     | auto             | Whether to route through the proxy. Auto-detected.                     |
+| `worktreeFlat`    | boolean                                     | `false`          | Join worktree and app labels into one DNS label.                       |
+| `worktreeBranch`  | `"last-segment"`, `"full"` or `"directory"` | `"last-segment"` | How a branch name becomes the worktree prefix.                         |
+| `apps`            | object                                      |                  | Overrides for workspace packages, keyed by relative path.              |
+| `turbo`           | boolean                                     | `true`           | Set `false` to use direct spawning instead of turborepo.               |
 
 ### App port strategy
 
@@ -317,6 +317,8 @@ PORTLESS_WORKTREE_FLAT=1 portless run next dev
 
 ### Choosing the prefix
 
+Set `worktreeBranch` to `"directory"` to use the sanitized folder name of a linked worktree, including a detached checkout. Only the derived label goes into the route.
+
 By default the prefix is the last segment of the branch name, so `team-a/login` becomes `login`. Set `worktreeBranch` to `"full"` to sanitize the whole branch name instead (`team-a/login` becomes `team-a-login`). It is valid at the top level and per app, and an app's value overrides the top-level one:
 
 ```json
@@ -442,7 +444,7 @@ The mode promises no prompt of any kind, so it serves plain HTTP on port 80 by d
 
 It never writes the hosts file either, since that needs root: automatic hosts sync is off in this mode, and `PORTLESS_SYNC_HOSTS=1` together with it is refused. `.localhost` names resolve in browsers without it. For Safari or a custom TLD, run `sudo portless hosts sync` once yourself; a custom TLD says so when the proxy starts.
 
-The mode is remembered in the state directory, so auto-start reuses it, and `PORTLESS_UNPRIVILEGED=1` selects it without the flag. Use `PORTLESS_UNPRIVILEGED=0` for a start to switch back. It never asks for `sudo`, which also means the no-TTY exit does not apply: a proxy can be auto-started from a script or an agent on a fresh machine. In LAN mode the flag only removes the sudo step, since LAN mode wants remote peers. Under `service install` the service still runs as root, so the flag does not remove a prompt there, but it keeps its other effects: plain HTTP on port 80 unless `--https` is given, hosts sync off, and loopback peers only unless LAN mode is enabled.
+The mode is remembered in the state directory, so auto-start reuses it, and `PORTLESS_UNPRIVILEGED=1` selects it without the flag. Use `PORTLESS_UNPRIVILEGED=0` for a start to switch back. It never asks for `sudo`, which also means the no-TTY exit does not apply: a proxy can be auto-started from a script or an agent on a fresh machine. In LAN mode the flag only removes the sudo step, since LAN mode wants remote peers. Under `service install` the flag keeps its other effects, including plain HTTP on port 80 unless `--https` is given, hosts sync off, and loopback peers only unless LAN mode is enabled.
 
 On a Mac with the application firewall turned on, the first wildcard bind shows an "allow incoming connections" prompt for Node. No password, and the proxy still refuses non-loopback peers whatever you answer.
 
@@ -461,6 +463,8 @@ portless trust
 ```
 
 On Linux, `portless trust` supports Debian/Ubuntu, Arch, Fedora/RHEL/CentOS, and openSUSE (via `update-ca-certificates` or `update-ca-trust`). NixOS and unrecognized Linux distributions receive manual setup guidance instead of being written to an unsupported trust layout. On Windows, it uses `certutil` to add the CA to the system trust store. In WSL, portless also installs the CA into the Windows CurrentUser Root store so Windows browsers trust WSL-served portless HTTPS URLs. Linux containers on a WSL2 host use only the Linux trust store.
+
+New local CAs limit issuance to the configured development names and loopback addresses. Existing CAs and custom certificates stay in place. Before trusting a downloaded CA, check that it contains one certificate and compare its SHA-256 fingerprint with the local copy over an independent channel. If updating the Linux trust bundle fails, rerun `portless trust` to finish the pending refresh.
 
 On macOS, `portless clean` selects the local CA by its SHA-256 fingerprint. Certificates with the same name from other state directories are left in place.
 
@@ -524,7 +528,7 @@ portless service uninstall
 
 The service uses portless defaults unless install options or `PORTLESS_*` environment variables are provided: HTTPS on port 443 with `.localhost` names. `service install` accepts the proxy options you would use with `proxy start`, including `--port`, `--no-tls`, `--lan`, `--ip`, `--suffix`, `--tld`, `--wildcard`, `--cert`, and `--key`. Use `--state-dir <path>` or `PORTLESS_STATE_DIR=<path>` to choose where service state and logs are written.
 
-The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. Custom service suffix lists are persisted as `PORTLESS_SUFFIX`; `--suffix` and `--tld` may repeat. `portless service status` reports the installed port, HTTPS mode, configured suffixes, LAN mode, wildcard mode, state directory, and the Node binary the service pins, flagging it when that binary no longer exists (re-run `portless service install` to repair). macOS and Linux install a root-owned service so port 443 can bind at boot. Windows installs a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
+The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. Custom service suffix lists are persisted as `PORTLESS_SUFFIX`; `--suffix` and `--tld` may repeat. `portless service status` reports the installed port, HTTPS mode, configured suffixes, LAN mode, wildcard mode, state directory, and the Node binary the service pins, flagging it when that binary no longer exists (re-run `portless service install` to repair). macOS and system-wide Linux installations use a root-owned service. On Linux, Node installations under your home use a systemd user unit. Install without sudo and choose `--port 8443` if low ports require privileges. User units start at login. To start at boot, run `loginctl enable-linger <username>`. Windows installs a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
 
 ## LAN mode
 
@@ -536,7 +540,7 @@ portless proxy start --lan --ip 192.168.1.42
 
 `--lan` explicitly binds the proxy to the IPv4 and IPv6 unspecified addresses, `0.0.0.0` and `::`, and switches to mDNS discovery. This makes services available as `<name>.local` to devices on the same network. Portless auto-detects your LAN IP and follows Wi-Fi/IP changes automatically, but you can pin another address with `--ip <address>` or by exporting `PORTLESS_LAN_IP`. Set `PORTLESS_LAN=1` in your shell (0/1 boolean) to make LAN mode the default whenever the proxy starts.
 
-Portless remembers LAN mode via `proxy.lan`, so if you stop a LAN proxy and start it again, it stays in LAN mode. All proxy settings (port, TLS, suffix, LAN) are persisted and reused on auto-start unless overridden by explicit flags or env vars. Use `PORTLESS_LAN=0` for one start to switch back to `.localhost` mode. If a proxy is already running with different explicit LAN, TLS, or suffix settings, portless warns and asks you to stop it first.
+Portless stores proxy settings together in `proxy.state.json` and reads older marker files when migrating. An idle exit preserves the LAN session. An explicit `portless proxy stop` clears it. Use `PORTLESS_LAN=0` to override LAN mode. An explicit choice of HTTPS in unprivileged mode survives a stop. If publication fails on a running LAN proxy, `portless doctor` reports the error and the proxy retries.
 
 LAN mode depends on the system mDNS tools that portless already spawns: macOS ships with `dns-sd`, while Linux uses `avahi-publish-address` from `avahi-utils` (install via `sudo apt install avahi-utils` or your distro’s equivalent). If the command is missing or your network isn’t reachable, `portless proxy start --lan` prints the relevant error and exits.
 
@@ -731,6 +735,14 @@ portless never modifies your app's HTML or response headers — the selection li
 
 ## Commands
 
+Use `portless proxy start --idle-exit 60` to stop the proxy 60 seconds after the last app exits. Idle exit is disabled by default. The flag alone selects 5 seconds. Set `PORTLESS_IDLE_EXIT` to a number of seconds or pass `--idle-exit 0` to turn it off. The delay is saved across starts. A new proxy gets at least 30 seconds to acquire its first app. Foreground, background and multiplexed apps keep it running, as do static aliases. Installed services disable idle exit.
+
+For scripts, `portless --quiet --no-stdin run <command>` suppresses progress and disconnects the child's stdin. Child output, warnings and errors remain visible. Options that take values accept `--flag=value` before the child command. Arguments after the child command go to the child unchanged.
+
+- `portless get web --active` requires a registered route. Add `--path /api` for a specific path. `--port` prints the backend port and implies `--active`. Active JSON results add `target_port`. A registered route can still be starting.
+- `portless alias admin 8443 --https` uses verified TLS to the local backend with the name `localhost`. Use a certificate trusted by the proxy. This option conflicts with `--h2c`. Use `--force` to replace a conflicting alias. To remove an alias after changing suffixes, pass its exact former hostname and path to `portless alias --remove`.
+- `portless doctor --json` prints machine-readable diagnostics. `portless clean --dry-run` previews cleanup without making changes. Failed sharing cleanup reserves the affected port until cleanup succeeds. Use `portless prune` to retry.
+
 ```bash
 portless                        # Run dev script through proxy
 portless                        # From monorepo root: run all workspace packages
@@ -807,10 +819,10 @@ portless service uninstall       # Remove the startup service
 
 ```bash
 portless proxy status --json
-# {"running":true,"pid":1841,"port":443,"tls":true,"tlds":["localhost"],"lan":false,"unprivileged":false,"stateDir":"/Users/me/.portless","wildcard":false,"lanIp":null}
+# {"running":true,"pid":1841,"port":443,"tls":true,"tlds":["localhost"],"lan":false,"unprivileged":false,"stateDir":"/Users/me/.portless","wildcard":false,"lanIp":null,"idleExit":null}
 ```
 
-Every field is always present. The first eight keys match upstream portless, so launchers written against it keep working; `tlds` is the suffix list. `wildcard` (unregistered subdomains fall back to the parent) and `lanIp` (the LAN IP recorded for LAN mode) are fork additions. `pid`, `port`, `tls`, `tlds`, `lan`, `unprivileged`, `wildcard`, and `lanIp` are `null` while the proxy is not running (`pid` is also `null` when the pid file cannot be read, and `lanIp` outside LAN mode). `stateDir` holds `ca.pem` when HTTPS is on. The command exits 0 whether or not the proxy is running; read `running`. It is the proxy counterpart of `portless doctor`, which also runs trust checks. `portless status` is unrelated: it is an alias of `portless list` and shows routes.
+Every field is always present. `idleExit` is the delay in seconds or `null` when disabled or stopped. The first eight keys match upstream portless, so launchers written against it keep working; `tlds` is the suffix list. `wildcard` (unregistered subdomains fall back to the parent) and `lanIp` (the LAN IP recorded for LAN mode) are fork additions. `pid`, `port`, `tls`, `tlds`, `lan`, `unprivileged`, `wildcard`, and `lanIp` are `null` while the proxy is not running (`pid` is also `null` when the pid file cannot be read, and `lanIp` outside LAN mode). `stateDir` holds `ca.pem` when HTTPS is on. The command exits 0 whether or not the proxy is running; read `running`. It is the proxy counterpart of `portless doctor`, which also runs trust checks. `portless status` is unrelated: it is an alias of `portless list` and shows routes.
 
 ### Doctor
 
@@ -953,15 +965,17 @@ portless completion fish > ~/.config/fish/completions/portless.fish
 
 Tools are grouped into profiles. Pass a comma separated list with `--tools`; the default is `core`.
 
-| Profile       | Tools                                                                                                                                                             |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `core`        | `list`, `get`, `alias_add`, `alias_remove`, `bg_list`, `bg_status`, `bg_logs`, `proxy_status`, `tools_profiles` (all read-only for background apps and the proxy) |
-| `background`  | `bg_start`, `bg_stop`, `bg_restart` (opt in: `portless mcp --tools core,background`)                                                                              |
-| `proxy`       | `proxy_start`, `proxy_stop`, `proxy_status`                                                                                                                       |
-| `diagnostics` | `doctor`, `prune`, `version`                                                                                                                                      |
-| `all`         | Every tool. `default` aliases `core` and `full` aliases `all`.                                                                                                    |
+| Profile       | Tools                                                                                                                                                                             |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core`        | `list`, `get`, `wait_for_app`, `alias_add`, `alias_remove`, `bg_list`, `bg_status`, `bg_logs`, `proxy_status`, `tools_profiles` (all read-only for background apps and the proxy) |
+| `background`  | `bg_start`, `bg_stop`, `bg_restart` (opt in: `portless mcp --tools core,background`)                                                                                              |
+| `proxy`       | `proxy_start`, `proxy_stop`, `proxy_status`                                                                                                                                       |
+| `diagnostics` | `doctor`, `prune`, `version`                                                                                                                                                      |
+| `all`         | Every tool. `default` aliases `core` and `full` aliases `all`.                                                                                                                    |
 
-The app port strategy has no typed argument: the CLI each tool runs reads `PORTLESS_APP_PORT_STRATEGY` and `PORTLESS_APP_PORT_RANGE` from the MCP server's environment, `bg_start` saves them, and the `appPortStrategy` and `appPortRange` config keys apply as usual. Tool arguments follow the CLI: `proxy_start` takes `suffix` (repeatable, like `--suffix`), `unprivileged`, `skipTrust`, and `routesCleanupInterval`; `list`, `get`, and the `bg` tools take `json`; `get`, `alias_add`, and the `bg` tools take `path`; `get` and `bg_start` take `worktreePrefix` (same as `--worktree-prefix`) and `noWorktree` (same as `--no-worktree`). `prune` stops the verified process group of an orphaned dev server, and `bg_stop` with `force` kills the recorded group. Every tool also accepts `cwd`, `extraArgs` (appended to the command), and `timeoutMs`. `extraArgs` rejects the sharing flags listed below, so an MCP agent cannot open a public URL.
+Use `wait_for_app` with `name` and optionally `path`, `cwd`, `worktreePrefix` or `noWorktree` to wait for a registered backend to accept a loopback TCP connection. This checks connectivity only. The wait supports cancellation and a `timeoutMs` of 30000 by default, up to 120000. It does not accept `extraArgs`. Reads can run concurrently while mutations run in order. Other typed options include `get.active`, `get.port`, `alias_add.https`, `alias_remove.path`, `proxy_start.idleExit` and `doctor.json`.
+
+The app port strategy has no typed argument: the CLI each tool runs reads `PORTLESS_APP_PORT_STRATEGY` and `PORTLESS_APP_PORT_RANGE` from the MCP server's environment, `bg_start` saves them, and the `appPortStrategy` and `appPortRange` config keys apply as usual. Tool arguments follow the CLI: `proxy_start` takes `suffix` (repeatable, like `--suffix`), `unprivileged`, `skipTrust`, and `routesCleanupInterval`; `list`, `get`, and the `bg` tools take `json`; `get`, `alias_add`, and the `bg` tools take `path`; `get` and `bg_start` take `worktreePrefix` (same as `--worktree-prefix`) and `noWorktree` (same as `--no-worktree`). `prune` stops the verified process group of an orphaned dev server, and `bg_stop` with `force` kills the recorded group. CLI wrappers also accept `cwd`, `extraArgs` (appended to the command), and `timeoutMs`. `extraArgs` rejects the sharing flags listed below, so an MCP agent cannot open a public URL.
 
 Left out on purpose: foreground dev servers (`run`), commands that may prompt for sudo or a TTY (`trust`, `clean`, `hosts`, `service`), `bg clean`, and every sharing mode (`--tunnel`, `--cloudflare`, `--tailscale`, `--tailscale-http`, `--funnel`, `--ngrok`, `--netbird`, and `tunnel map`). Start shared apps from a shell.
 

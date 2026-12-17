@@ -273,6 +273,15 @@ describe("detectWorktreePrefix", () => {
     expect(result).toBeNull();
   });
 
+  it("uses the linked checkout directory when requested and honors an explicit prefix", () => {
+    setupWorktree(tmpDir, "feature/auth");
+    expect(detectWorktreePrefix(tmpDir, { branch: "directory", env: {} })?.prefix).toBe(
+      sanitizeForHostname(path.basename(tmpDir))
+    );
+    expect(detectWorktreePrefix(tmpDir, { branch: "directory", prefix: "chosen" })?.prefix).toBe(
+      "chosen"
+    );
+  });
   it("uses branch name as prefix from .git file", () => {
     setupWorktree(tmpDir, "feature-auth");
     const result = detectWorktreePrefix(tmpDir);

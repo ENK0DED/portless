@@ -10,9 +10,13 @@ export class ConfigValidationError extends Error {
 }
 
 /** How a linked worktree's branch name becomes its hostname prefix. */
-export type WorktreeBranchMode = "last-segment" | "full";
+export type WorktreeBranchMode = "last-segment" | "full" | "directory";
 
-export const WORKTREE_BRANCH_MODES: readonly WorktreeBranchMode[] = ["last-segment", "full"];
+export const WORKTREE_BRANCH_MODES: readonly WorktreeBranchMode[] = [
+  "last-segment",
+  "full",
+  "directory",
+];
 
 /**
  * How an app's port is chosen when `appPort` does not fix it.

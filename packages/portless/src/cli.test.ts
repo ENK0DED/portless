@@ -7337,3 +7337,100 @@ describe("single app proxy opt-out", () => {
     }
   );
 });
+
+describe("maintenance command contracts", () => {
+  let dir: string;
+  let env: Record<string, string>;
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-contract-"));
+    env = {
+      PORTLESS_STATE_DIR: dir,
+      PORTLESS_PORT: String(await getFreePort()),
+      PORTLESS_HTTPS: "0",
+      HOME: dir,
+      USERPROFILE: dir,
+    };
+  });
+  afterEach(() => fs.rmSync(dir, { force: true, recursive: true }));
+  it("passes child options verbatim and expands only launcher values", () => {
+    const child = ["--ip=127.0.0.1", "--path", "/child", "--quiet", "--no-stdin", "--name=xyz"];
+    for (const start of [["run", "--name=foo"], ["--name=run"], ["app"]]) {
+      const result = run(
+        [
+          ...start,
+          "--quiet",
+          "--no-stdin",
+          "node",
+          "-e",
+          "console.log(JSON.stringify(process.argv.slice(1)))",
+          "--",
+          ...child,
+        ],
+        { env: { ...env, PORTLESS: "0" } }
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual(child);
+    }
+  });
+  it("refuses unused global flags before any changes", () => {
+    for (const args of [
+      ["--lan", "list"],
+      ["doctor", "--ngrok"],
+      ["--script=dev", "clean"],
+      ["proxy", "stop", "--h2c"],
+      ["proxy", "start", "--idle-exit=-2"],
+      ["proxy", "start", "--unknown"],
+      ["prune", "--typo"],
+      ["--script=start", "web", "node"],
+    ]) {
+      expect(run(args, { env }).status).toBe(1);
+    }
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+  it("registers an explicit HTTPS backend and resolves only an active path", () => {
+    const added = run(["alias", "api", "4133", "--https", "--path=/v1"], { env });
+    expect(added.status, added.stderr).toBe(0);
+    expect(run(["get", "api", "--active"], { env }).status).toBe(1);
+    expect(run(["get", "api", "--port", "--path=/v1"], { env }).stdout).toBe("4133\n");
+    const listing = JSON.parse(run(["list", "--json"], { env }).stdout);
+    expect(listing[0].upstream_protocol).toBe("https");
+    expect(run(["alias", "api", "4101", "--https", "--h2c"], { env }).status).toBe(1);
+    const remove = run(["alias", "--remove", "api.localhost", "--path=/v1"], {
+      env: { ...env, PORTLESS_SUFFIX: "test" },
+    });
+    expect(remove.status, remove.stderr).toBe(0);
+  });
+  it("previews only managed cleanup and reports JSON diagnostics without changing state", () => {
+    const file = path.join(dir, "routes.json");
+    fs.writeFileSync(file, "[]", { mode: 0o600 });
+    const preview = run(["clean", "--dry-run"], { env });
+    expect(preview.status, preview.stderr).toBe(0);
+    expect(preview.stdout).toContain(file);
+    expect(fs.readFileSync(file, "utf8")).toBe("[]");
+    const doctor = run(["doctor", "--json"], { env });
+    expect(JSON.parse(doctor.stdout)).toMatchObject({
+      exitCode: doctor.status,
+      findings: expect.any(Array),
+    });
+  });
+  it("holds the proxy through an app lease and preserves the idle restart settings", async () => {
+    const port = Number(env.PORTLESS_PORT);
+    const start = run(["proxy", "start", "--no-tls", "--idle-exit=1"], { env });
+    try {
+      expect(start.status, start.stderr).toBe(0);
+      expect(JSON.parse(run(["proxy", "status", "--json"], { env }).stdout).idleExit).toBe(1);
+      const child = run(
+        ["app", "--quiet", "--no-stdin", "node", "-e", "console.log('child output')"],
+        { env }
+      );
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout.trim()).toBe("child output");
+      await waitForProxyGone(port, 7000);
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "proxy.state.json"), "utf8"))).toMatchObject(
+        { idleExit: 1, idlePort: port, pid: null }
+      );
+    } finally {
+      run(["proxy", "stop"], { env });
+    }
+  }, 25000);
+});

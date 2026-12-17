@@ -76,13 +76,8 @@ import {
   buildTailscaleServiceName,
   type ServeScheme,
 } from "./tailscale.js";
-import { ensureNgrokAvailable, startNgrok, stopNgrok, stopNgrokProcess } from "./ngrok.js";
-import {
-  ensureNetbirdReady,
-  startNetbirdExpose,
-  stopNetbird,
-  stopNetbirdExpose,
-} from "./netbird.js";
+import { ensureNgrokAvailable, startNgrok, stopNgrokProcess } from "./ngrok.js";
+import { ensureNetbirdReady, startNetbirdExpose, stopNetbirdExpose } from "./netbird.js";
 import {
   inferProjectName,
   applyWorktreePrefix,
@@ -163,7 +158,7 @@ import {
 import type { AppPortAllocation } from "./cli-utils.js";
 import {
   attemptCATrustRemovalForCleanup,
-  collectStateDirsForCleanup,
+  collectStateDirsForCleanupWithFailures,
   removePortlessStateFiles,
 } from "./clean-utils.js";
 import {
@@ -591,7 +586,11 @@ function recordChildProcessGroup(
   const childStartTime = getProcessStartTime(pgid) ?? undefined;
   for (const hostname of hostnames) {
     try {
-      store.updateRoute(hostname, { childPgid: pgid, childStartTime }, options);
+      store.updateRoute(
+        hostname,
+        { childPgid: pgid, childStartTime },
+        { ...options, ownerPid: process.pid }
+      );
     } catch {
       // Without the group, prune falls back to the route port; non-fatal.
     }
@@ -847,6 +846,9 @@ function startProxyServer(
     reloadRoutes();
     reloadTunnelAliases();
   }, [tunnelAliasStore.getAliasesPath()]);
+  // Catch any write between the initial read and observer registration.
+  reloadRoutes();
+  reloadTunnelAliases();
 
   // A SIGKILLed owner never touches the routes file, so no watcher event fires
   // and the cache would keep serving its route. Probe each cached owner with
@@ -1550,7 +1552,7 @@ async function ensureProxyRunning(
     process.exit(1);
   }
 
-  console.log(colors.gray("Starting proxy..."));
+  progress(colors.gray("Starting proxy..."));
   const proxyStartConfig = buildProxyStartConfig({
     useHttps: startConfig.useHttps,
     customCertPath: startConfig.customCertPath,
@@ -1570,7 +1572,7 @@ async function ensureProxyRunning(
   const startArgs = [getEntryScript(), "proxy", "start", ...proxyStartConfig.args];
 
   const result = spawnSync(process.execPath, startArgs, {
-    stdio: "inherit",
+    stdio: quiet ? ["inherit", "ignore", "inherit"] : "inherit",
     timeout: SUDO_SPAWN_TIMEOUT_MS,
   });
 
@@ -1630,7 +1632,7 @@ async function runApp(
   allocation: AppPortAllocation = resolveAppPortAllocation(null)
 ) {
   let store = initialStore;
-  console.log(chalk.blue.bold(`\nportless\n`));
+  progress(chalk.blue.bold(`\nportless\n`));
 
   // Check tailscale readiness early, before auto-starting the proxy.
   // No point starting the proxy if tailscale will fail afterward.
@@ -1793,7 +1795,7 @@ async function runApp(
     lanMode = runningConfig.lanMode;
     lanIp = runningConfig.lanIp;
     tlds = runningConfig.tlds;
-    console.log(chalk.gray("-- Proxy is running"));
+    progress(chalk.gray("-- Proxy is running"));
   }
 
   await leaseRunningProxy(stateDir, proxyPort, tls);
@@ -1819,15 +1821,15 @@ async function runApp(
   }
 
   if (lanIp) {
-    console.log(chalk.gray(`-- ${hostnames.join(", ")} (LAN: ${lanIp})`));
+    progress(chalk.gray(`-- ${hostnames.join(", ")} (LAN: ${lanIp})`));
   } else {
-    console.log(chalk.gray(`-- ${hostnames.join(", ")} (auto-resolves to 127.0.0.1)`));
+    progress(chalk.gray(`-- ${hostnames.join(", ")} (auto-resolves to 127.0.0.1)`));
   }
   if (autoInfo) {
     const baseName = autoInfo.prefix ? name.slice(autoInfo.prefix.length + 1) : name;
-    console.log(chalk.gray(`-- Name "${baseName}" (from ${autoInfo.nameSource})`));
+    progress(chalk.gray(`-- Name "${baseName}" (from ${autoInfo.nameSource})`));
     if (autoInfo.prefix) {
-      console.log(chalk.gray(`-- Prefix "${autoInfo.prefix}" (from ${autoInfo.prefixSource})`));
+      progress(chalk.gray(`-- Prefix "${autoInfo.prefix}" (from ${autoInfo.prefixSource})`));
     }
   }
 
@@ -1860,11 +1862,11 @@ async function runApp(
     throw err;
   }
   if (desiredPort) {
-    console.log(colors.green(`-- Using port ${port} (fixed)`));
+    progress(colors.green(`-- Using port ${port} (fixed)`));
   } else if (allocation.strategy === "random") {
-    console.log(colors.green(`-- Using port ${port}`));
+    progress(colors.green(`-- Using port ${port}`));
   } else {
-    console.log(
+    progress(
       colors.green(
         `-- Using port ${port} (${allocation.strategy} in ${allocation.range[0]}-${allocation.range[1]})`
       )
@@ -1873,19 +1875,17 @@ async function runApp(
 
   await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
   for (const killedPid of killedPids) {
-    console.log(colors.yellow(`Killed existing process (PID ${killedPid})`));
+    progress(colors.yellow(`Killed existing process (PID ${killedPid})`));
   }
 
   const finalUrl = formatUrl(hostname, proxyPort, tls, routePathPrefix);
-  console.log(chalk.cyan.bold(`\n  -> ${finalUrl}\n`));
+  progress(chalk.cyan.bold(`\n  -> ${finalUrl}\n`));
   for (const secondaryHostname of hostnames.slice(1)) {
-    console.log(
-      chalk.cyan(`  -> ${formatUrl(secondaryHostname, proxyPort, tls, routePathPrefix)}`)
-    );
+    progress(chalk.cyan(`  -> ${formatUrl(secondaryHostname, proxyPort, tls, routePathPrefix)}`));
   }
   if (lanIp) {
-    console.log(chalk.green(`  LAN -> ${finalUrl}`));
-    console.log(chalk.gray("  (accessible from other devices on the same WiFi network)\n"));
+    progress(chalk.green(`  LAN -> ${finalUrl}`));
+    progress(chalk.gray("  (accessible from other devices on the same WiFi network)\n"));
   }
 
   // Tailscale sharing: register with tailscale serve (or funnel).
@@ -2027,12 +2027,12 @@ async function runApp(
     }
 
     const pending = tailscaleServicePending ? " (pending admin approval)" : "";
-    console.log(
+    progress(
       chalk.green(
         `  Tailscale Service -> ${formatSharedUrl(tailscaleServiceUrl, routePathPrefix)}${pending}`
       )
     );
-    console.log(chalk.gray("  (accessible from your tailnet after service approval)\n"));
+    progress(chalk.gray("  (accessible from your tailnet after service approval)\n"));
 
     try {
       store.updateRoute(
@@ -2080,11 +2080,11 @@ async function runApp(
       : wantsTailscaleHttp
         ? "Tailscale (HTTP)"
         : "Tailscale";
-    console.log(chalk.green(`  ${label} -> ${formatSharedUrl(tailscaleUrl, routePathPrefix)}`));
+    progress(chalk.green(`  ${label} -> ${formatSharedUrl(tailscaleUrl, routePathPrefix)}`));
     if (wantsFunnel) {
-      console.log(chalk.gray("  (accessible from the public internet via Tailscale Funnel)\n"));
+      progress(chalk.gray("  (accessible from the public internet via Tailscale Funnel)\n"));
     } else {
-      console.log(chalk.gray("  (accessible from your tailnet)\n"));
+      progress(chalk.gray("  (accessible from your tailnet)\n"));
     }
 
     try {
@@ -2125,8 +2125,8 @@ async function runApp(
         onExit: handleNetbirdExit,
       });
       netbirdUrl = netbirdProcess.info.url;
-      console.log(chalk.green(`  NetBird -> ${formatSharedUrl(netbirdUrl, routePathPrefix)}`));
-      console.log(chalk.gray("  (accessible from the public internet via NetBird)\n"));
+      progress(chalk.green(`  NetBird -> ${formatSharedUrl(netbirdUrl, routePathPrefix)}`));
+      progress(chalk.gray("  (accessible from the public internet via NetBird)\n"));
 
       try {
         store.updateRoute(
@@ -2194,9 +2194,10 @@ async function runApp(
         onExit: handleNgrokExit,
       });
       ngrokUrl = ngrokProcess.url;
-      if (routePathPrefix !== "/") console.log(colors.yellow(WHOLE_APP_TUNNEL_NOTICE));
-      console.log(chalk.green(`  ngrok -> ${formatSharedUrl(ngrokUrl, routePathPrefix)}`));
-      console.log(chalk.gray("  (accessible from the public internet via ngrok)\n"));
+      if (routePathPrefix !== "/")
+        (quiet ? console.warn : progress)(colors.yellow(WHOLE_APP_TUNNEL_NOTICE));
+      progress(chalk.green(`  ngrok -> ${formatSharedUrl(ngrokUrl, routePathPrefix)}`));
+      progress(chalk.gray("  (accessible from the public internet via ngrok)\n"));
 
       try {
         store.updateRoute(
@@ -2221,9 +2222,6 @@ async function runApp(
       console.error(colors.red(`Error: ${message}`));
       if (message.includes("not found")) {
         console.error(colors.blue("Install ngrok: https://ngrok.com/download"));
-      } else if (message.includes("authentication")) {
-        console.error(colors.blue("Configure ngrok authentication:"));
-        console.error(colors.cyan("  ngrok config add-authtoken <token>"));
       }
       stoppingNetbird = true;
       stopNetbirdExpose(netbirdProcess);
@@ -2268,10 +2266,11 @@ async function runApp(
         onExit: handleTunnelExit,
       });
       tunnelUrl = managedTunnel.url;
-      if (routePathPrefix !== "/") console.log(colors.yellow(WHOLE_APP_TUNNEL_NOTICE));
+      if (routePathPrefix !== "/")
+        (quiet ? console.warn : progress)(colors.yellow(WHOLE_APP_TUNNEL_NOTICE));
       const label = managedTunnel.provider === "cloudflare" ? "Cloudflare Tunnel" : "ngrok tunnel";
-      console.log(chalk.green(`  ${label} -> ${formatSharedUrl(tunnelUrl, routePathPrefix)}`));
-      console.log(chalk.gray("  (accessible from the public internet directly at the app)\n"));
+      progress(chalk.green(`  ${label} -> ${formatSharedUrl(tunnelUrl, routePathPrefix)}`));
+      progress(chalk.gray("  (accessible from the public internet directly at the app)\n"));
 
       try {
         store.updateRoute(
@@ -2394,7 +2393,7 @@ async function runApp(
   if (!usedPlaceholders) {
     // Inject --port for frameworks that ignore the PORT env var (e.g. Vite)
     injectPackageScriptFrameworkFlags(commandArgs, port, scriptContext?.packageDir);
-    injectFrameworkFlags(commandArgs, port);
+    injectFrameworkFlags(commandArgs, port, scriptContext?.packageDir);
   }
 
   // Point Node.js at the portless CA so server-side fetches (e.g. Next.js
@@ -2419,7 +2418,7 @@ async function runApp(
   const caFragment = caEnv.NODE_EXTRA_CA_CERTS
     ? ` NODE_EXTRA_CA_CERTS="${caEnv.NODE_EXTRA_CA_CERTS}"`
     : "";
-  console.log(
+  progress(
     chalk.gray(
       `Running: PORT=${port}${hostBind ? ` HOST=${hostBind}` : ""} PORTLESS_URL=${finalUrl}${caFragment} ${commandArgs.join(" ")}\n`
     )
@@ -2429,6 +2428,7 @@ async function runApp(
   // exact route its `portless run` registered, so it keeps that route.
   const preexistingListeners = bgId && bgReadyPath ? [] : await findPreexistingListeners(port);
   spawnCommand(commandArgs, {
+    noStdin,
     onSpawn: (pid) =>
       recordChildProcessGroup(store, hostnames, pid, {
         pathPrefix: routePathPrefix,
@@ -2455,7 +2455,7 @@ async function runApp(
       PORTLESS_URL: finalUrl,
       __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: formatViteAllowedHosts(tlds, viteRouteMetadata, {
         packageDir: scriptContext?.packageDir ?? process.cwd(),
-        onNotice: (message) => console.log(chalk.gray(message)),
+        onNotice: (message) => progress(chalk.gray(message)),
       }),
       // Note: EXPO_PACKAGER_PROXY_URL is not used — expo-dev-client removed
       // baked-in pinging, making this env var ineffective. Expo handles its
@@ -2888,6 +2888,8 @@ ${colors.bold("Usage:")}
   from package.json.
 
 ${colors.bold("Options:")}
+  --quiet                Hide launcher progress, preserving child output and warnings
+  --no-stdin             Disconnect the child from terminal input
   --name <name>          Override the inferred base name (worktree prefix still applies)
   --force                Kill the existing process and take over its route
   --app-port <number>    Use a fixed app port; browser-blocked ports are rejected
@@ -3184,9 +3186,11 @@ function parseAppArgs(args: string[]): ParsedAppArgs {
 const COMPLETION_SHELLS = ["bash", "zsh", "fish"] as const;
 type CompletionShell = (typeof COMPLETION_SHELLS)[number];
 
-interface CompletionCommand {
+interface Command {
   name: string;
   description: string;
+  usage: string[];
+  dispatch: (args: string[], script?: string) => Promise<void> | void;
 }
 
 interface CompletionFlag {
@@ -3196,26 +3200,167 @@ interface CompletionFlag {
   short?: string;
 }
 
-const TOP_LEVEL_COMPLETION_COMMANDS: CompletionCommand[] = [
-  { name: "run", description: "Infer project name and run through the proxy" },
-  { name: "get", description: "Print URL for a service" },
-  { name: "url", description: "Alias for get" },
-  { name: "alias", description: "Register or remove a static route" },
-  { name: "tunnel", description: "Manage public tunnel aliases" },
-  { name: "hosts", description: "Manage hosts file entries" },
-  { name: "list", description: "Show active routes" },
-  { name: "ls", description: "Alias for list" },
-  { name: "status", description: "Alias for list" },
-  { name: "doctor", description: "Check local portless health" },
-  { name: "trust", description: "Add local CA to system trust store" },
-  { name: "clean", description: "Remove portless artifacts from this machine" },
-  { name: "prune", description: "Kill orphaned dev servers from crashed sessions" },
-  { name: "proxy", description: "Manage proxy lifecycle" },
-  { name: "bg", description: "Manage portless apps running in the background" },
-  { name: "service", description: "Manage startup service" },
-  { name: "mcp", description: "Start a stdio MCP server for agents" },
-  { name: "completion", description: "Generate shell completion script" },
+const COMMANDS: Command[] = [
+  {
+    name: "run",
+    description: "Infer project name and run through the proxy",
+    dispatch: (args, script) => handleRunMode(args.slice(1), script),
+    usage: [
+      `  ${colors.cyan("portless run")}                     Same as above`,
+      `  ${colors.cyan("portless run <cmd>")}               Run a command through the proxy`,
+    ],
+  },
+  {
+    name: "get",
+    description: "Print URL for a service",
+    dispatch: handleGet,
+    usage: [
+      `  ${colors.cyan("portless get <name>")}              Print URL for a service (for cross-service refs)`,
+      `  ${colors.cyan("portless get <name> --json")}       Print service info as JSON`,
+    ],
+  },
+  {
+    name: "url",
+    description: "Alias for get",
+    dispatch: (args) => handleGet(["get", ...args.slice(1)]),
+    usage: [`  ${colors.cyan("portless url <name>")}              Alias for portless get`],
+  },
+  {
+    name: "alias",
+    description: "Register or remove a static route",
+    dispatch: handleAlias,
+    usage: [
+      `  ${colors.cyan("portless alias <name> <port>")}     Register a static route (e.g. for Docker)`,
+      `  ${colors.cyan("portless alias --remove <name>")}   Remove a static route`,
+    ],
+  },
+  {
+    name: "tunnel",
+    description: "Manage public tunnel aliases",
+    dispatch: handleTunnel,
+    usage: [
+      `  ${colors.cyan("portless tunnel map <route> <host>")} Manage exact public tunnel aliases`,
+    ],
+  },
+  {
+    name: "hosts",
+    description: "Manage hosts file entries",
+    dispatch: handleHosts,
+    usage: [
+      `  ${colors.cyan("portless hosts sync")}              Add routes to ${HOSTS_DISPLAY} (fixes Safari)`,
+      `  ${colors.cyan("portless hosts clean")}             Remove portless entries from ${HOSTS_DISPLAY}`,
+    ],
+  },
+  {
+    name: "list",
+    description: "Show active routes",
+    dispatch: handleList,
+    usage: [
+      `  ${colors.cyan("portless list")}                    Show active routes and uptime`,
+      `  ${colors.cyan("portless list --json")}             Show active routes as JSON`,
+    ],
+  },
+  {
+    name: "ls",
+    description: "Alias for list",
+    dispatch: (args) => handleList(["list", ...args.slice(1)]),
+    usage: [
+      `  ${colors.cyan("portless ls")} / ${colors.cyan("portless status")}   Aliases for portless list`,
+    ],
+  },
+  {
+    name: "status",
+    description: "Alias for list",
+    dispatch: (args) => handleList(["list", ...args.slice(1)]),
+    usage: [],
+  },
+  {
+    name: "doctor",
+    description: "Check local portless health",
+    dispatch: handleDoctor,
+    usage: [`  ${colors.cyan("portless doctor")}                  Check local portless health`],
+  },
+  {
+    name: "trust",
+    description: "Add local CA to system trust store",
+    dispatch: (args) => {
+      if (args.length > 1) throw new Error("Unexpected argument to trust: " + args[1]);
+      return handleTrust();
+    },
+    usage: [
+      `  ${colors.cyan("portless trust")}                   Add local CA to system trust store`,
+    ],
+  },
+  {
+    name: "clean",
+    description: "Remove portless artifacts from this machine",
+    dispatch: handleClean,
+    usage: [
+      `  ${colors.cyan("portless clean")}                   Remove portless state, trust entry, and hosts block`,
+    ],
+  },
+  {
+    name: "prune",
+    description: "Kill orphaned dev servers from crashed sessions",
+    dispatch: handlePrune,
+    usage: [
+      `  ${colors.cyan("portless prune")}                   Kill orphaned dev servers from crashed sessions`,
+    ],
+  },
+  {
+    name: "proxy",
+    description: "Manage proxy lifecycle",
+    dispatch: handleProxy,
+    usage: [
+      `  ${colors.cyan("portless proxy start")}             Start the proxy (HTTPS on port 443, daemon); rarely needed since it auto-starts on first run`,
+      `  ${colors.cyan("portless proxy stop")}              Stop the proxy`,
+      `  ${colors.cyan("portless proxy status [--json]")}   Show whether the proxy is running and its settings`,
+    ],
+  },
+  {
+    name: "bg",
+    description: "Manage portless apps running in the background",
+    dispatch: (args) => handleBg(args, { entryScript: getEntryScript() }),
+    usage: [
+      `  ${colors.cyan("portless bg start")}                Start an app in the background`,
+      `  ${colors.cyan("portless bg status [name]")}        Show background app status`,
+      `  ${colors.cyan("portless bg list")}                 List background apps`,
+      `  ${colors.cyan("portless bg logs [name]")}          Print background app logs`,
+      `  ${colors.cyan("portless bg stop [name]")}          Stop a background app`,
+      `  ${colors.cyan("portless bg restart [name]")}       Restart a background app`,
+      `  ${colors.cyan("portless bg clean [name]")}         Remove dead background entries`,
+    ],
+  },
+  {
+    name: "service",
+    description: "Manage startup service",
+    dispatch: (args) => handleService(args, { entryScript: getEntryScript() }),
+    usage: [
+      `  ${colors.cyan("portless service install")}         Start proxy automatically when the OS starts`,
+    ],
+  },
+  {
+    name: "mcp",
+    description: "Start a stdio MCP server for agents",
+    dispatch: (args) => runMcp(args.slice(1)),
+    usage: [
+      `  ${colors.cyan("portless mcp")}                     Start a stdio MCP server for agents`,
+    ],
+  },
+  {
+    name: "completion",
+    description: "Generate shell completion script",
+    dispatch: handleCompletion,
+    usage: [`  ${colors.cyan("portless completion <shell>")}      Print shell completion script`],
+  },
 ];
+const byName = new Map(COMMANDS.map((command) => [command.name, command]));
+function commandFor(args: string[]): Command | undefined {
+  const [name, next] = args;
+  if ((name === "status" || name === "ls") && next && !next.startsWith("-")) return undefined;
+  if (name === "url" && next && commandExists(next)) return undefined;
+  return byName.get(name);
+}
 
 const GLOBAL_COMPLETION_FLAGS: CompletionFlag[] = [
   { name: "--help", short: "-h", description: "Show help" },
@@ -3233,6 +3378,7 @@ const GLOBAL_COMPLETION_FLAGS: CompletionFlag[] = [
   { name: "--ip", description: "Pin a specific LAN IP", value: "address" },
   { name: "--cert", description: "TLS certificate path", value: "path" },
   { name: "--key", description: "TLS private key path", value: "path" },
+  { name: "--skip-trust", description: "Skip local CA trust installation" },
   { name: "--foreground", description: "Run proxy in foreground" },
   { name: "--suffix", description: "Add a custom suffix (repeatable)", value: "suffix" },
   { name: "--tld", description: "Compatibility alias for suffix", value: "suffix" },
@@ -3272,6 +3418,8 @@ const GLOBAL_COMPLETION_FLAGS: CompletionFlag[] = [
   { name: "--netbird-password", description: "Require NetBird password", value: "password" },
   { name: "--netbird-pin", description: "Require NetBird PIN", value: "pin" },
   { name: "--netbird-groups", description: "Restrict NetBird user groups", value: "groups" },
+  { name: "--quiet", description: "Hide launcher progress" },
+  { name: "--no-stdin", description: "Detach child standard input" },
   { name: "--force", description: "Kill existing process and take over route" },
 ];
 
@@ -3279,6 +3427,8 @@ const RUN_COMPLETION_FLAGS = GLOBAL_COMPLETION_FLAGS.filter((flag) =>
   [
     "--help",
     "--name",
+    "--quiet",
+    "--no-stdin",
     "--force",
     "--app-port",
     "--h2c",
@@ -3305,6 +3455,8 @@ const RUN_COMPLETION_FLAGS = GLOBAL_COMPLETION_FLAGS.filter((flag) =>
 
 const APP_COMPLETION_FLAGS = GLOBAL_COMPLETION_FLAGS.filter((flag) =>
   [
+    "--quiet",
+    "--no-stdin",
     "--force",
     "--app-port",
     "--h2c",
@@ -3344,7 +3496,7 @@ const PROXY_START_COMPLETION_FLAGS = GLOBAL_COMPLETION_FLAGS.filter((flag) =>
     "--wildcard",
     "--idle-exit",
     "--routes-cleanup-interval",
-    "--state-dir",
+    "--skip-trust",
   ].includes(flag.name)
 );
 
@@ -3376,7 +3528,7 @@ function completionFlagWords(flags: CompletionFlag[]): string {
   return flags.flatMap((flag) => [flag.name, ...(flag.short ? [flag.short] : [])]).join(" ");
 }
 
-function completionCommandWords(commands = TOP_LEVEL_COMPLETION_COMMANDS): string {
+function completionCommandWords(commands = COMMANDS): string {
   return commands.map((command) => command.name).join(" ");
 }
 
@@ -3440,13 +3592,13 @@ _portless_completions() {
       COMPREPLY=( $(compgen -W "${completionFlagWords(RUN_COMPLETION_FLAGS)} --" -- "$cur") )
       ;;
     get|url)
-      COMPREPLY=( $(compgen -W "--json --path --worktree-prefix --no-worktree --help -h" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--json --active --port --path --worktree-prefix --no-worktree --help -h" -- "$cur") )
       ;;
     list|ls|status)
       COMPREPLY=( $(compgen -W "--json --help -h" -- "$cur") )
       ;;
     alias)
-      COMPREPLY=( $(compgen -W "--remove --force --h2c --path --help -h" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--remove --force --https --h2c --path --help -h" -- "$cur") )
       ;;
     tunnel)
       if [[ $COMP_CWORD -eq 2 ]]; then
@@ -3462,8 +3614,11 @@ _portless_completions() {
         COMPREPLY=( $(compgen -W "--help -h" -- "$cur") )
       fi
       ;;
-    doctor|clean)
-      COMPREPLY=( $(compgen -W "--help -h" -- "$cur") )
+    doctor)
+      COMPREPLY=( $(compgen -W "--json --help -h" -- "$cur") )
+      ;;
+    clean)
+      COMPREPLY=( $(compgen -W "--dry-run --help -h" -- "$cur") )
       ;;
     mcp)
       COMPREPLY=( $(compgen -W "--tools --help -h" -- "$cur") )
@@ -3514,9 +3669,9 @@ complete -F _portless_completions portless
 }
 
 function getZshCompletionScript(): string {
-  const commands = TOP_LEVEL_COMPLETION_COMMANDS.map(
-    (command) => `'${command.name}:${command.description}'`
-  ).join("\n    ");
+  const commands = COMMANDS.map((command) => `'${command.name}:${command.description}'`).join(
+    "\n    "
+  );
   return `#compdef portless
 
 _portless() {
@@ -3540,13 +3695,13 @@ _portless() {
           _arguments ${RUN_COMPLETION_FLAGS.map(zshFlag).join(" ")}
           ;;
         get|url)
-          _arguments '--json[Print JSON]' '--path[Scope URL to path prefix]:prefix' '--worktree-prefix[Use this worktree prefix]:prefix' '--no-worktree[Skip the worktree prefix]' '--help[Show help]' '-h[Show help]'
+          _arguments '--port[Print backend port]' '--active[Require active route]' '--json[Print JSON]' '--path[Scope URL to path prefix]:prefix' '--worktree-prefix[Use this worktree prefix]:prefix' '--no-worktree[Skip the worktree prefix]' '--help[Show help]' '-h[Show help]'
           ;;
         list|ls|status)
           _arguments '--json[Print JSON]' '--help[Show help]' '-h[Show help]'
           ;;
         alias)
-          _arguments '--remove[Remove route]' '--force[Override existing route]' '--h2c[Forward to HTTP/2 cleartext upstream]' '--path[Scope route to path prefix]:prefix' '--help[Show help]' '-h[Show help]'
+          _arguments '--https[Verify TLS backend]' '--remove[Remove route]' '--force[Override existing route]' '--h2c[Forward to HTTP/2 cleartext upstream]' '--path[Scope route to path prefix]:prefix' '--help[Show help]' '-h[Show help]'
           ;;
         tunnel)
           if (( CURRENT == 3 )); then
@@ -3558,8 +3713,11 @@ _portless() {
         hosts)
           _values 'hosts command' sync clean
           ;;
-        doctor|clean)
-          _arguments '--help[Show help]' '-h[Show help]'
+        doctor)
+          _arguments '--json[Print JSON]' '--help[Show help]' '-h[Show help]'
+          ;;
+        clean)
+          _arguments '--dry-run[Preview cleanup]' '--help[Show help]' '-h[Show help]'
           ;;
         mcp)
           _arguments '--tools[Tool profiles to expose]:profiles:' '--help[Show help]' '-h[Show help]'
@@ -3610,7 +3768,7 @@ compdef _portless portless
 }
 
 function getFishCompletionScript(): string {
-  const commandLines = TOP_LEVEL_COMPLETION_COMMANDS.map(
+  const commandLines = COMMANDS.map(
     (command) =>
       `complete -c portless -n "__fish_is_nth_token 1" -a "${command.name}" -d "${command.description}"`
   ).join("\n");
@@ -3622,7 +3780,11 @@ ${commandLines}
 ${fishFlagLines(GLOBAL_COMPLETION_FLAGS)}
 ${fishFlagLines(RUN_COMPLETION_FLAGS, "__fish_seen_subcommand_from run")}
 ${fishFlagLines(APP_COMPLETION_FLAGS, "not __fish_seen_subcommand_from run get url list ls status doctor alias tunnel hosts clean prune proxy bg service mcp completion")}
-complete -c portless -n "__fish_seen_subcommand_from get url list ls status" -l json -d "Print JSON"
+complete -c portless -n "__fish_seen_subcommand_from get url" -l active -d "Require active route"
+complete -c portless -n "__fish_seen_subcommand_from get url" -l port -d "Print backend port"
+complete -c portless -n "__fish_seen_subcommand_from alias" -l https -d "Verify TLS backend"
+complete -c portless -n "__fish_seen_subcommand_from clean" -l dry-run -d "Preview cleanup"
+complete -c portless -n "__fish_seen_subcommand_from get url list ls status doctor" -l json -d "Print JSON"
 complete -c portless -n "__fish_seen_subcommand_from get url" -l path -d "Scope URL to path prefix" -r
 complete -c portless -n "__fish_seen_subcommand_from get url" -l worktree-prefix -d "Use this worktree prefix" -r
 complete -c portless -n "__fish_seen_subcommand_from get url" -l no-worktree -d "Skip the worktree prefix"
@@ -3699,37 +3861,8 @@ ${colors.bold("Requirements:")}
 ${colors.bold("Usage:")}
   ${colors.cyan("portless")}                         Run dev script through proxy
   ${colors.cyan("portless")}                         From monorepo root: run all workspace packages
-  ${colors.cyan("portless run")}                     Same as above
-  ${colors.cyan("portless run <cmd>")}               Run a command through the proxy
   ${colors.cyan("portless <name> <cmd>")}            Run with an explicit app name
-  ${colors.cyan("portless proxy start")}             Start the proxy (HTTPS on port 443, daemon); rarely needed since it auto-starts on first run
-  ${colors.cyan("portless proxy stop")}              Stop the proxy
-  ${colors.cyan("portless proxy status [--json]")}   Show whether the proxy is running and its settings
-  ${colors.cyan("portless service install")}         Start proxy automatically when the OS starts
-  ${colors.cyan("portless bg start")}                Start an app in the background
-  ${colors.cyan("portless bg status [name]")}        Show background app status
-  ${colors.cyan("portless bg list")}                 List background apps
-  ${colors.cyan("portless bg logs [name]")}          Print background app logs
-  ${colors.cyan("portless bg stop [name]")}          Stop a background app
-  ${colors.cyan("portless bg restart [name]")}       Restart a background app
-  ${colors.cyan("portless bg clean [name]")}         Remove dead background entries
-  ${colors.cyan("portless get <name>")}              Print URL for a service (for cross-service refs)
-  ${colors.cyan("portless get <name> --json")}       Print service info as JSON
-  ${colors.cyan("portless url <name>")}              Alias for portless get
-  ${colors.cyan("portless alias <name> <port>")}     Register a static route (e.g. for Docker)
-  ${colors.cyan("portless alias --remove <name>")}   Remove a static route
-  ${colors.cyan("portless tunnel map <route> <host>")} Manage exact public tunnel aliases
-  ${colors.cyan("portless list")}                    Show active routes and uptime
-  ${colors.cyan("portless list --json")}             Show active routes as JSON
-  ${colors.cyan("portless ls")} / ${colors.cyan("portless status")}   Aliases for portless list
-  ${colors.cyan("portless doctor")}                  Check local portless health
-  ${colors.cyan("portless trust")}                   Add local CA to system trust store
-  ${colors.cyan("portless clean")}                   Remove portless state, trust entry, and hosts block
-  ${colors.cyan("portless prune")}                   Kill orphaned dev servers from crashed sessions
-  ${colors.cyan("portless completion <shell>")}      Print shell completion script
-  ${colors.cyan("portless mcp")}                     Start a stdio MCP server for agents
-  ${colors.cyan("portless hosts sync")}              Add routes to ${HOSTS_DISPLAY} (fixes Safari)
-  ${colors.cyan("portless hosts clean")}             Remove portless entries from ${HOSTS_DISPLAY}
+${COMMANDS.flatMap((command) => command.usage).join("\n")}
 
 ${colors.bold("Examples:")}
   portless                            # Run dev script through proxy
@@ -3772,12 +3905,13 @@ ${colors.bold("Configuration (portless.json or .config/portless.json):")}
   Override script: { "name": "myapp", "script": "start" }
   Route path:      { "name": "myapp", "path": "/api" }
   Flat worktree:   { "worktreeFlat": true }
+  Directory:       { "worktreeBranch": "directory" } uses the linked checkout folder
   Whole branch:    { "worktreeBranch": "full" }  (team-a/login -> team-a-login)
   Monorepo split:  { "apps": { "apps/web": { "name": "myapp", "path": "/" },
                                 "apps/api": { "name": "myapp", "path": "/api" } } }
   Path precedence: --path, then PORTLESS_PATH, then config
   Worktree prefix: --worktree-prefix or --no-worktree, then PORTLESS_WORKTREE_PREFIX,
-                   then git detection (worktreeBranch picks last segment or full branch)
+                   then git detection (worktreeBranch picks last segment, full branch or directory)
 
 ${colors.bold("In package.json:")}
   {
@@ -3861,7 +3995,7 @@ ${colors.bold("LAN mode:")}
   Useful for testing React Native / Expo apps on real devices.
   Expo keeps Metro's default LAN host behavior in this mode.
   Auto-detected LAN IPs follow network changes automatically.
-  Stopped LAN proxies keep LAN mode for the next start via proxy.lan.
+  Idle exit preserves LAN mode. An explicit stop clears the LAN session.
   All proxy settings are persisted and reused on auto-start unless
   overridden by explicit flags or env vars.
   Use PORTLESS_LAN=0 for one start to switch back to .localhost mode.
@@ -3959,6 +4093,9 @@ ${colors.bold("Options:")}
                                 Local proxy mode only; mDNS LAN mode cannot resolve wildcards
                                 Proxy-level only; restart proxy to change this mode
   --idle-exit [seconds]         Stop after the last app exits (5s if omitted, 0 disables)
+  --quiet, --no-stdin           Hide launch progress or detach child input
+  --active, --port              Require an active route or print its port with get
+  --dry-run                     Preview clean without changing state
   --routes-cleanup-interval <s> Sweep dead routes every <s> seconds (default 300, 0 disables)
   --state-dir <path>            Use a custom state directory with service install
   --app-port <number>           Use a fixed app port; browser-blocked ports are rejected
@@ -4200,7 +4337,7 @@ async function handleTrust(): Promise<void> {
 async function handleClean(args: string[]): Promise<void> {
   if (args[1] === "--help" || args[1] === "-h") {
     console.log(`
-${colors.bold("portless clean")} - Remove portless artifacts from this machine.
+${colors.bold("portless clean [--dry-run]")} - Remove portless artifacts from this machine.
 
 Stops the proxy if it is running, uninstalls the startup service if installed,
 removes the local CA from the OS trust store when it was installed by portless,
@@ -4217,19 +4354,40 @@ macOS/Linux may prompt for sudo when the proxy, trust store, or ${HOSTS_DISPLAY}
 require elevated privileges. On Windows, run as Administrator if needed.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless clean")}
+  ${colors.cyan("portless clean [--dry-run]")}
 
 ${colors.bold("Options:")}
+  --dry-run              Preview cleanup without stopping, deleting or elevating
   --help, -h             Show this help
 `);
     process.exit(0);
   }
 
-  if (args.length > 1) {
-    console.error(colors.red(`Error: Unknown argument "${args[1]}".`));
+  const dryRun = args[1] === "--dry-run";
+  if (args.length > (dryRun ? 2 : 1)) {
+    console.error(colors.red(`Error: Unknown argument "${args[dryRun ? 2 : 1]}".`));
     console.error(colors.cyan("  portless clean --help"));
     process.exit(1);
   }
+
+  const plan = collectStateDirsForCleanupWithFailures();
+  if (dryRun) {
+    console.log("Dry run. No changes will be made.");
+    console.log(
+      "Would remove any installed startup service, stop tracked proxies, background apps and shares, remove local CA trust if present and clean the managed hosts block."
+    );
+    for (const filename of plan.files) console.log(`Would remove ${filename}`);
+    if (!plan.files.length) console.log("No state files selected.");
+  }
+  if (plan.failures.length) {
+    for (const file of plan.failures)
+      console.error(
+        colors.red(`Cannot safely clean ${file}. Check ownership, permissions and active locks.`)
+      );
+    process.exitCode = 1;
+    return;
+  }
+  if (dryRun) return;
 
   const serviceResult = tryUninstallService(getEntryScript());
   if (serviceResult.removed) {
@@ -4244,119 +4402,110 @@ ${colors.bold("Options:")}
   } else if (serviceResult.error) {
     const adminHint = isWindows ? " Run as Administrator and try again." : "";
     const message = `Could not remove startup service: ${serviceResult.error}${adminHint}`;
-    if (serviceResult.installed) {
-      console.error(colors.red(message));
-      process.exit(1);
-    }
-    console.warn(colors.yellow(message));
+    console.error(colors.red(message));
+    process.exitCode = 1;
+    return;
   }
 
-  console.log(colors.cyan("Stopping proxy if it is running..."));
-  const { dir, port, tls } = await discoverState();
-  const store = new RouteStore(dir, {
-    onWarning: (msg) => console.warn(colors.yellow(msg)),
-  });
-  const tunnelAliasStore = new TunnelAliasStore(dir, {
-    onWarning: (msg) => console.warn(colors.yellow(msg)),
-  });
-  await stopProxy(store, port, tls);
+  let failed = false;
+  function reportFailure(message: string) {
+    failed = true;
+    console.error(colors.red(message));
+  }
 
-  // Clean up any tailscale serve/funnel/service registrations tied to stale routes
-  const routesForClean = store.loadRoutesRaw();
-  for (const route of routesForClean) {
-    if (route.tailscaleHttpsPort || route.tailscaleServiceName) {
-      try {
-        unregisterTailscale(route);
-        const label = route.tailscaleServiceName
-          ? `service ${route.tailscaleServiceName}`
-          : `serve on port ${route.tailscaleHttpsPort}`;
-        console.log(colors.green(`Removed tailscale ${label}.`));
-      } catch {
-        // Tailscale may not be installed; non-fatal
+  for (const dir of plan.dirs) {
+    try {
+      const store = new RouteStore(dir);
+      const state = new ProxyState(dir).read();
+      if (state.port !== null) {
+        if (state.pid === null && (await isProxyRunning(state.port))) {
+          reportFailure(`Cannot verify the proxy owner on port ${state.port}. Retaining ${dir}.`);
+          continue;
+        }
+        if (state.pid !== null) {
+          if (isProcessAlive(state.pid)) {
+            if (
+              !(await isProxyRunning(state.port)) ||
+              (state.startTime && getProcessStartTime(state.pid) !== state.startTime)
+            ) {
+              reportFailure(`Cannot verify proxy PID ${state.pid}. Retaining ${dir}.`);
+              continue;
+            }
+            await stopProxy(store, state.port, state.tls);
+            const deadline = Date.now() + 5000;
+            while (Date.now() < deadline && (await isProxyRunning(state.port))) {
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            if (await isProxyRunning(state.port)) {
+              reportFailure(`Proxy still running on port ${state.port}. Retaining ${dir}.`);
+              continue;
+            }
+          }
+        }
+      } else if (state.pid !== null && isProcessAlive(state.pid)) {
+        reportFailure(`Cannot verify the port for proxy PID ${state.pid}. Retaining ${dir}.`);
+        continue;
       }
-    }
-    if (route.ngrokPid) {
-      stopNgrok(route);
-      console.log(colors.green(`Stopped ngrok tunnel for ${route.hostname}.`));
-    }
-    if (route.tunnelPid) {
-      stopTunnelPid(route.tunnelPid);
-      console.log(colors.green(`Stopped managed tunnel for ${route.hostname}.`));
-    }
-    if (route.netbirdPid) {
-      stopNetbird(route);
-      console.log(colors.green(`Stopped NetBird expose for ${route.hostname}.`));
-    }
-  }
-  for (const alias of tunnelAliasStore.loadAliases()) {
-    if (alias.managed && alias.tunnelPid) {
-      stopTunnelPid(alias.tunnelPid);
-      console.log(colors.green(`Stopped managed tunnel for ${alias.externalHostname}.`));
-    }
-  }
 
-  const stateDirs = collectStateDirsForCleanup();
-  const bgStopFailedStateDirs = new Set<string>();
-  for (const stateDir of stateDirs) {
-    const result = await stopBgEntriesForState(stateDir);
-    if (result.stopped > 0) {
-      console.log(colors.green(`Stopped ${result.stopped} background app(s).`));
-    }
-    if (result.failed > 0) {
-      bgStopFailedStateDirs.add(stateDir);
-      console.warn(
-        colors.yellow(
-          `Could not stop ${result.failed} background app(s) in ${stateDir}. Leaving that state directory intact.`
-        )
+      const result = await stopBgEntriesForState(dir);
+      if (result.stopped > 0)
+        console.log(colors.green(`Stopped ${result.stopped} background app(s).`));
+      if (result.failed > 0) {
+        reportFailure(`Could not stop ${result.failed} background app(s). Retaining ${dir}.`);
+        continue;
+      }
+
+      const tunnelAliasStore = new TunnelAliasStore(dir);
+      const aliases = tunnelAliasStore.loadAliases(true);
+      const stopped = new Set<number>();
+      for (const route of store.loadRoutesRaw(true)) {
+        cleanupRouteSharing(route, {
+          tunnelAliasStore,
+          stopTunnels: !route.tunnelPid || !stopped.has(route.tunnelPid),
+        });
+        if (route.tunnelPid) stopped.add(route.tunnelPid);
+      }
+      for (const alias of aliases) {
+        if (alias.managed && alias.tunnelPid && !stopped.has(alias.tunnelPid)) {
+          stopTunnelPid(alias.tunnelPid);
+          stopped.add(alias.tunnelPid);
+        }
+      }
+
+      const trust = attemptCATrustRemovalForCleanup([dir], untrustCA).get(dir);
+      if (trust?.removed)
+        console.log(colors.green("Removed local CA from the system trust store."));
+      else if (trust)
+        reportFailure(
+          `Could not remove CA trust in ${dir}: ${trust.error ?? "unknown error"}. Retained CA identity files for retry.`
+        );
+      const failures = removePortlessStateFiles(dir, {
+        preserveCAIdentity: !!trust && !trust.removed,
+      });
+      for (const file of failures) reportFailure(`Could not remove ${file}.`);
+      if (!failures.length && (!trust || trust.removed))
+        console.log(colors.green(`Removed portless state files from ${dir}.`));
+    } catch (error) {
+      reportFailure(
+        `Could not finish cleanup in ${dir}. Retaining state for retry. ${String(error)}`
       );
     }
-  }
-
-  const failedCAStateDirs = new Set<string>();
-  const caRemovalResults = attemptCATrustRemovalForCleanup(stateDirs, untrustCA);
-  for (const [stateDir, untrustResult] of caRemovalResults) {
-    if (untrustResult.removed) {
-      console.log(colors.green("Removed local CA from the system trust store."));
-    } else {
-      failedCAStateDirs.add(stateDir);
-      console.warn(
-        colors.yellow(
-          `Could not remove CA from trust store: ${untrustResult.error ?? "unknown error"}\n` +
-            `Try: sudo portless clean (Linux), or delete the certificate manually.`
-        )
-      );
-    }
-  }
-
-  for (const stateDir of stateDirs) {
-    if (bgStopFailedStateDirs.has(stateDir)) continue;
-    removePortlessStateFiles(stateDir, {
-      preserveCAIdentity: failedCAStateDirs.has(stateDir),
-    });
-  }
-  console.log(colors.green("Removed portless state files from known state directories."));
-  if (failedCAStateDirs.size > 0) {
-    console.warn(
-      colors.yellow("Retained CA identity files so trust removal can be retried safely.")
-    );
   }
 
   if (cleanHostsFile()) {
     console.log(colors.green(`Removed portless entries from ${HOSTS_DISPLAY}.`));
-  } else if (!isWindows && process.getuid?.() !== 0) {
+  } else if (!failed && !isWindows && process.getuid?.() !== 0) {
     if (!runCleanWithSudo(`Updating ${HOSTS_DISPLAY} requires elevated privileges.`)) {
-      console.error(colors.red(`Failed to update ${HOSTS_DISPLAY}. Run: sudo portless clean`));
-      process.exit(1);
+      reportFailure(`Failed to update ${HOSTS_DISPLAY}. Run: sudo portless clean`);
     }
   } else {
-    console.warn(
-      colors.yellow(
-        `Could not remove portless entries from ${HOSTS_DISPLAY}${isWindows ? " (run as Administrator)." : "."}`
-      )
+    reportFailure(
+      `Could not remove portless entries from ${HOSTS_DISPLAY}${isWindows ? " (run as Administrator)." : "."}`
     );
   }
 
-  console.log(colors.green("Clean finished."));
+  if (failed) process.exitCode = 1;
+  else console.log(colors.green("Clean finished."));
 }
 
 async function handlePrune(args: string[]): Promise<void> {
@@ -4386,6 +4535,9 @@ ${colors.bold("Options:")}
     process.exit(0);
   }
 
+  for (const arg of args.slice(1)) {
+    if (arg !== "--force") throw new Error(`Unknown prune argument "${arg}".`);
+  }
   const forceKill = args.includes("--force");
 
   const { dir } = await discoverState();
@@ -4503,18 +4655,24 @@ Doctor never starts, stops, trusts, syncs, prunes, cleans, or modifies portless
 state.
 
 ${colors.bold("Options:")}
+  --json                 Write the diagnostic report as JSON
   --help, -h             Show this help
 `);
     process.exit(0);
   }
 
-  if (args.length > 1) {
+  if (args.length > 1 && !(args.length === 2 && args[1] === "--json")) {
     console.error(colors.red(`Error: Unknown argument "${args[1]}".`));
     console.error(colors.cyan("  portless doctor --help"));
     process.exit(1);
   }
 
   const report = evaluateDoctor(await collectDoctorSnapshot({ version: __VERSION__ }));
+  if (args[1] === "--json") {
+    process.stdout.write(JSON.stringify(report) + "\n");
+    process.exitCode = report.exitCode;
+    return;
+  }
   const { snapshot } = report;
   console.log(colors.blue.bold("\nportless doctor\n"));
   console.log(`Version: ${snapshot.version}`);
@@ -4616,6 +4774,8 @@ ${colors.bold("Options:")}
   --worktree-prefix <p>  Use <p> as the worktree prefix, in a linked worktree or not
   --no-worktree          Skip worktree prefix detection
   --path <prefix>        Append a route path prefix, e.g. /api
+  --active               Require one current registration for this name and path
+  --port                 Print its backend port (implies --active)
   --json                 Output a JSON object to stdout
   --help, -h             Show this help
 
@@ -4634,6 +4794,7 @@ ${colors.bold("JSON fields:")}
   hostname               Resolved hostname (with any worktree prefix)
   url                    Full URL served by the proxy
   path_prefix            Route path prefix
+  target_port            Backend port with --active or --port
   proxy_port             Proxy port
   tls                    Whether HTTPS is enabled
   tld                    Configured suffix
@@ -4643,6 +4804,8 @@ ${colors.bold("JSON fields:")}
 
   const worktreeFlags: WorktreeFlagState = { ...globalWorktreeFlags };
   let asJson = false;
+  let active = false,
+    portOnly = false;
   let pathPrefix = pathPrefixFromEnv();
   const positional: string[] = [];
 
@@ -4650,6 +4813,11 @@ ${colors.bold("JSON fields:")}
     const consumedWorktree = consumeWorktreeFlag(args, i, worktreeFlags);
     if (consumedWorktree !== null) {
       i = consumedWorktree;
+    } else if (args[i] === "--active") {
+      active = true;
+    } else if (args[i] === "--port") {
+      portOnly = true;
+      active = true;
     } else if (args[i] === "--json") {
       asJson = true;
     } else if (args[i] === "--path") {
@@ -4658,7 +4826,9 @@ ${colors.bold("JSON fields:")}
     } else if (args[i].startsWith("-")) {
       console.error(colors.red(`Error: Unknown flag "${args[i]}".`));
       console.error(
-        colors.blue("Known flags: --worktree-prefix, --no-worktree, --path, --json, --help")
+        colors.blue(
+          "Known flags: --worktree-prefix, --no-worktree, --path, --active, --port, --json, --help"
+        )
       );
       process.exit(1);
     } else {
@@ -4675,6 +4845,7 @@ ${colors.bold("JSON fields:")}
     process.exit(1);
   }
 
+  if (positional.length !== 1) throw new Error("Expected one service name.");
   const name = positional[0];
   const normalizedPathPrefix = normalizePathPrefix(pathPrefix);
   if (worktreeFlags.disabled && worktreeFlags.prefix !== undefined) {
@@ -4695,6 +4866,26 @@ ${colors.bold("JSON fields:")}
     }
     throw err;
   }
+  let backend: number | undefined;
+  if (active) {
+    const state = await discoverState();
+    const matches = new RouteStore(state.dir)
+      .loadRoutes(false, true)
+      .filter(
+        (route) =>
+          route.hostname === serviceUrl.hostname &&
+          normalizePathPrefix(route.pathPrefix) === normalizedPathPrefix
+      );
+    if (!matches.length)
+      throw new Error(`No active route for ${serviceUrl.hostname}${normalizedPathPrefix}.`);
+    if (matches.length > 1)
+      throw new Error("Multiple active routes match. Select a unique app name or path.");
+    backend = matches[0]!.port;
+    if (portOnly && !asJson) {
+      process.stdout.write(String(backend) + "\n");
+      return;
+    }
+  }
   if (asJson) {
     process.stdout.write(
       JSON.stringify(
@@ -4704,6 +4895,7 @@ ${colors.bold("JSON fields:")}
           url: serviceUrl.url,
           path_prefix: normalizedPathPrefix,
           proxy_port: serviceUrl.port,
+          ...(active ? { target_port: backend } : {}),
           tls: serviceUrl.tls,
           tld: serviceUrl.tld,
         },
@@ -4861,11 +5053,11 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless alias <name> <port> --force")} Override existing route
 
 ${colors.bold("Examples:")}
-  portless alias my-postgres 5432     # -> https://my-postgres.localhost
-  portless alias redis 6379           # -> https://redis.localhost
+  portless alias admin 8081     # -> https://admin.localhost
+  portless alias api 4100           # -> https://api.localhost
   portless alias grpc 50051 --h2c     # HTTP/2 cleartext upstream
   portless alias api 4100 --path /v1  # Path-scoped route
-  portless alias --remove my-postgres # Remove the alias
+  portless alias --remove admin # Remove the alias
 `);
     process.exit(0);
   }
@@ -4917,7 +5109,7 @@ ${colors.bold("Examples:")}
     console.error(colors.cyan("  portless alias <name> <port>"));
     console.error(colors.cyan("  portless alias --remove <name>"));
     console.error(colors.blue("Example:"));
-    console.error(colors.cyan("  portless alias my-postgres 5432"));
+    console.error(colors.cyan("  portless alias admin 8081"));
     process.exit(1);
   }
 
@@ -4947,7 +5139,7 @@ ${colors.bold("Examples:")}
       pathPrefix = parsePathPrefix(args[i], "--path");
     } else {
       console.error(colors.red(`Error: Unknown flag "${arg}".`));
-      console.error(colors.blue("Known flags: --force, --h2c, --path, --help"));
+      console.error(colors.blue("Known flags: --force, --h2c, --https, --path, --help"));
       process.exit(1);
     }
   }
@@ -5277,7 +5469,7 @@ ${colors.bold("LAN mode (--lan):")}
   via mDNS (.local domains). Useful for testing on real mobile devices.
   Auto-detects your LAN IP and follows changes automatically, or use
   --ip to pin one.
-  Stopped LAN proxies keep LAN mode for the next start via proxy.lan.
+  Idle exit preserves LAN mode. An explicit stop clears the LAN session.
   Use PORTLESS_LAN=0 for one start to switch back to .localhost mode.
   Note: --wildcard is not supported in LAN mode. mDNS does not resolve
   wildcard subdomains, so only explicitly registered routes work on other devices.
@@ -5285,6 +5477,14 @@ ${colors.bold("LAN mode (--lan):")}
     process.exit(isProxyHelp || !args[1] ? 0 : 1);
   }
 
+  for (let i = 2; i < args.length; i++) {
+    const arg = args[i]!;
+    const flag = PROXY_START_COMPLETION_FLAGS.find(
+      (entry) => entry.name === arg || entry.short === arg
+    );
+    if (!flag) throw new Error(`Unknown proxy start argument "${arg}".`);
+    if (flag.value && args[i + 1] && !args[i + 1]!.startsWith("-")) i++;
+  }
   const isForeground = args.includes("--foreground");
   const skipTrust = args.includes("--skip-trust");
   const routesCleanupIntervalSeconds = resolveRoutesCleanupIntervalSeconds(args);
@@ -5531,6 +5731,11 @@ ${colors.bold("LAN mode (--lan):")}
   if (proxyRunning) {
     const runningConfig = readCurrentProxyConfig(stateDir);
     const mismatchMessages = getProxyConfigMismatchMessages(desiredConfig, runningConfig, explicit);
+    if (idleRaw !== undefined && new ProxyState(stateDir).read().idleExit !== idleSeconds) {
+      mismatchMessages.push(
+        `Idle exit was requested with ${idleSeconds}s. Stop the proxy before changing it.`
+      );
+    }
     if (mismatchMessages.length > 0) {
       printProxyConfigMismatch(proxyPort, desiredConfig, mismatchMessages);
     }
@@ -5957,7 +6162,7 @@ async function handleDefaultSingle(
   }
 
   if (appConfig?.config.proxy === false) {
-    spawnCommand(resolved, { env: process.env });
+    spawnCommand(resolved, { noStdin, env: process.env });
     return;
   }
   let baseName: string;
@@ -6077,7 +6282,7 @@ function spawnUnguardedChildProcess(
   inherit = false
 ): ReturnType<typeof spawn> {
   const stdio: ["ignore" | "inherit", "pipe" | "inherit", "pipe" | "inherit"] = inherit
-    ? ["inherit", "inherit", "inherit"]
+    ? [noStdin ? "ignore" : "inherit", "inherit", "inherit"]
     : ["ignore", "pipe", "pipe"];
   if (isWindows) {
     const resolved = resolveWindowsExecutable(commandArgs[0], env.PATH ?? env.Path ?? "");
@@ -6223,7 +6428,7 @@ async function spawnProxiedApp(
 
   if (assignedAppPort !== undefined) {
     injectPackageScriptFrameworkFlags(app.commandArgs, assignedAppPort, app.pkg.dir);
-    injectFrameworkFlags(app.commandArgs, assignedAppPort);
+    injectFrameworkFlags(app.commandArgs, assignedAppPort, app.pkg.dir);
   }
 
   const preexistingListeners =
@@ -6455,7 +6660,7 @@ async function handleDefaultMulti(
   const proxiedApps = apps.filter((a) => a.proxied);
   const taskApps = apps.filter((a) => !a.proxied);
 
-  console.log(chalk.blue.bold(`\nportless\n`));
+  progress(chalk.blue.bold(`\nportless\n`));
 
   let { dir, port, tls, tlds, lanMode } = await discoverState();
 
@@ -6567,7 +6772,7 @@ async function runWithTurbo(
       PORTLESS_URL: url,
       __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: formatViteAllowedHosts(tlds, viteRouteMetadata, {
         packageDir: app.pkg.dir,
-        onNotice: (message) => console.log(colors.gray(`[${app.name}] ${message}`)),
+        onNotice: (message) => progress(colors.gray(`[${app.name}] ${message}`)),
       }),
     };
     if (ca) entry.NODE_EXTRA_CA_CERTS = ca;
@@ -6588,10 +6793,10 @@ async function runWithTurbo(
     const maxLabel = Math.max(...appUrls.map((a) => a.label.length));
     for (const { label, url } of appUrls) {
       const pad = " ".repeat(maxLabel - label.length);
-      console.log(`  ${label}${pad}  ${chalk.dim(url)}`);
+      progress(`  ${label}${pad}  ${chalk.dim(url)}`);
     }
   }
-  console.log("");
+  progress("");
 
   const pm = detectPackageManager(wsRoot);
   const useRootScript = canRunRootScript(scriptName, wsRoot);
@@ -6713,10 +6918,10 @@ async function runWithDirectSpawn(
     const maxLabel = Math.max(...appUrls.map((a) => a.label.length));
     for (const { label, url } of appUrls) {
       const pad = " ".repeat(maxLabel - label.length);
-      console.log(`  ${label}${pad}  ${chalk.dim(url)}`);
+      progress(`  ${label}${pad}  ${chalk.dim(url)}`);
     }
   }
-  console.log("");
+  progress("");
 
   const SIGKILL_TIMEOUT_MS = 5_000;
 
@@ -6793,7 +6998,7 @@ async function handleRunMode(args: string[], globalScript?: string): Promise<voi
   }
 
   if (appConfig?.config.proxy === false) {
-    spawnCommand(parsed.commandArgs, { env: { ...process.env, ...parsed.childEnv } });
+    spawnCommand(parsed.commandArgs, { noStdin, env: { ...process.env, ...parsed.childEnv } });
     return;
   }
   let baseName: string;
@@ -6916,6 +7121,68 @@ async function handleNamedMode(args: string[]): Promise<void> {
 // Main
 // ---------------------------------------------------------------------------
 
+let quiet = false;
+let noStdin = false;
+function progress(...values: unknown[]) {
+  if (!quiet) console.log(...values);
+}
+
+/** Expand value flags only in the portless option region. Child argv is opaque. */
+function normalizeOptions(raw: string[]) {
+  const values = new Set([
+    ...GLOBAL_COMPLETION_FLAGS.filter((flag) => flag.value).map((flag) => flag.name),
+    "-p",
+    "--wait",
+    "--tail",
+    "--tools",
+    INTERNAL_LAN_IP_FLAG,
+  ]);
+  const args: string[] = [];
+  let command: string | undefined;
+  let named = false;
+  let optionEnd = 0;
+  let bgStart = false;
+  for (let i = 0; i < raw.length; i++) {
+    const token = raw[i]!;
+    if (token === "--") {
+      args.push(...raw.slice(i));
+      break;
+    }
+    if (!token.startsWith("-")) {
+      if (named || command === "run" || bgStart) {
+        args.push(...raw.slice(i));
+        break;
+      }
+      if (!command) {
+        command = commandFor(raw.slice(i))?.name;
+        named = command === undefined;
+      } else if (command === "bg" && token === "start") bgStart = true;
+      args.push(token);
+    } else {
+      const equals = token.indexOf("=");
+      const flag = equals > 0 ? token.slice(0, equals) : token;
+      if (!named && !command && flag === "--name") named = true;
+      if (equals > 0) {
+        if (!values.has(flag)) throw new Error(`Unknown flag or unexpected value for "${flag}".`);
+        const value = token.slice(equals + 1);
+        if (!value) throw new Error(`${flag} requires a value.`);
+        args.push(flag, value);
+      } else {
+        args.push(token);
+        if (
+          values.has(flag) &&
+          raw[i + 1] !== undefined &&
+          !raw[i + 1]!.startsWith("-") &&
+          (!(flag === "--wait" || flag === "--idle-exit") || /^\d+$/.test(raw[i + 1]!))
+        )
+          args.push(raw[++i]!);
+      }
+    }
+    optionEnd = args.length;
+  }
+  return { args, command, optionEnd };
+}
+
 async function main() {
   if (process.stdin.isTTY) {
     process.on("exit", () => {
@@ -6927,9 +7194,9 @@ async function main() {
     });
   }
 
-  const args = process.argv.slice(2);
+  const { args, optionEnd, command } = normalizeOptions(process.argv.slice(2));
   if (args[0] === "mcp") {
-    await runMcp(args.slice(1));
+    await byName.get("mcp")!.dispatch(args);
     return;
   }
 
@@ -6947,20 +7214,24 @@ async function main() {
     process.exit(1);
   }
 
-  // --lan / --ip / --lan-ip-auto: global flags that enable LAN mode.
-  // Strip from args and convert to env vars so all downstream code paths
-  // see them regardless of where the user placed them (e.g.
-  // `portless --lan run ...`, `portless proxy start --lan`).
-  // Only scan before the `--` separator to avoid consuming flags meant
-  // for the child command (e.g. `portless run tool -- --ip 0.0.0.0`).
-  //
-  // Helper: find a flag before `--`, strip it (and optionally its value)
-  // from args, and return the value (or true for boolean flags).
+  let boundary = optionEnd;
   const stripGlobalFlag = (flag: string, hasValue: boolean): string | boolean | null => {
-    const sep = args.indexOf("--");
-    const end = sep === -1 ? args.length : sep;
     const idx = args.indexOf(flag);
-    if (idx === -1 || idx >= end) return null;
+    if (idx < 0 || idx >= boundary) return null;
+    const allowed =
+      command === undefined ||
+      command === "run" ||
+      (command === "alias" && ["--path", "--h2c"].includes(flag)) ||
+      (["get", "url", "tunnel"].includes(command) && flag === "--path") ||
+      (command === "proxy" &&
+        args.includes("start") &&
+        ["--lan", "--ip", INTERNAL_LAN_IP_FLAG].includes(flag));
+    // Background and service commands parse their own options.
+    if (command === "bg" || command === "service") {
+      if (idx > args.indexOf(command)) return null;
+    }
+    if (!allowed) throw new Error(`${flag} does not apply to ${command}.`);
+    boundary -= hasValue ? 2 : 1;
     if (!hasValue) {
       args.splice(idx, 1);
       return true;
@@ -6970,6 +7241,9 @@ async function main() {
     args.splice(idx, 2);
     return value;
   };
+
+  quiet = !!stripGlobalFlag("--quiet", false);
+  noStdin = !!stripGlobalFlag("--no-stdin", false);
 
   if (stripGlobalFlag("--lan", false)) {
     process.env.PORTLESS_LAN = "1";
@@ -7113,6 +7387,9 @@ async function main() {
     }
   }
 
+  if (globalScript && !command && args.length && args[0] !== "--")
+    throw new Error("--script applies to bare mode or run without a child command.");
+
   // --name flag: treat the next arg as an explicit app name, bypassing
   // subcommand dispatch. Useful when the app name collides with a reserved
   // subcommand (run, alias, tunnel, hosts, list, doctor, trust, clean, prune, proxy, bg, service, completion).
@@ -7133,7 +7410,7 @@ async function main() {
         console.error(colors.red("Error: No command provided."));
         process.exit(1);
       }
-      spawnCommand(commandArgs, { env: { ...process.env, ...childEnv } });
+      spawnCommand(commandArgs, { noStdin, env: { ...process.env, ...childEnv } });
       return;
     }
     await handleNamedMode(args);
@@ -7174,7 +7451,7 @@ async function main() {
       console.error(colors.red("Error: No command provided."));
       process.exit(1);
     }
-    spawnCommand(commandArgs, { env: { ...process.env, ...parsed.childEnv } });
+    spawnCommand(commandArgs, { noStdin, env: { ...process.env, ...parsed.childEnv } });
     return;
   }
 
@@ -7197,70 +7474,16 @@ async function main() {
       printVersion();
       return;
     }
-    if (args[0] === "trust") {
-      await handleTrust();
-      return;
-    }
-    if (args[0] === "clean") {
-      await handleClean(args);
-      return;
-    }
-    if (args[0] === "prune") {
-      await handlePrune(args);
-      return;
-    }
-    if (args[0] === "completion") {
-      handleCompletion(args);
-      return;
-    }
-    if (args[0] === "doctor") {
-      await handleDoctor(args);
-      return;
-    }
-    if (
-      args[0] === "list" ||
-      ((args[0] === "ls" || args[0] === "status") &&
-        (args.length === 1 || args[1]?.startsWith("-")))
-    ) {
-      await handleList(args[0] === "list" ? args : ["list", ...args.slice(1)]);
-      return;
-    }
-    if (
-      args[0] === "get" ||
-      (args[0] === "url" && (args.length === 1 || !commandExists(args[1])))
-    ) {
-      await handleGet(args[0] === "url" ? ["get", ...args.slice(1)] : args);
-      return;
-    }
-    if (args[0] === "alias") {
-      await handleAlias(args);
-      return;
-    }
-    if (args[0] === "tunnel") {
-      await handleTunnel(args);
-      return;
-    }
-    if (args[0] === "hosts") {
-      await handleHosts(args);
-      return;
-    }
-    if (args[0] === "proxy") {
-      await handleProxy(args);
-      return;
-    }
-    if (args[0] === "bg") {
-      await handleBg(args, { entryScript: getEntryScript() });
-      return;
-    }
-    if (args[0] === "service") {
-      await handleService(args, { entryScript: getEntryScript() });
+    const command = commandFor(args);
+    if (command) {
+      await command.dispatch(args, globalScript);
       return;
     }
   }
 
   // Run app (either `portless run <cmd>` or `portless <name> <cmd>`)
   if (isRunCommand) {
-    await handleRunMode(args, globalScript);
+    await byName.get("run")!.dispatch(["run", ...args], globalScript);
   } else {
     await handleNamedMode(args);
   }

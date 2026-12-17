@@ -343,6 +343,11 @@ function branchToPrefix(branch: string, mode: WorktreeBranchMode): WorktreePrefi
   return { prefix, source: mode === "full" ? "git branch (full name)" : "git branch" };
 }
 
+function directoryPrefix(root: string): WorktreePrefix | null {
+  const prefix = sanitizeForHostname(path.basename(root));
+  return prefix ? { prefix, source: "worktree directory" } : null;
+}
+
 function explicitWorktreePrefix(value: string, source: string): WorktreePrefix {
   const prefix = sanitizeForHostname(value);
   if (!prefix) {
@@ -458,6 +463,7 @@ function detectWorktreeViaCli(
     );
 
     if (gitDir === gitCommonDir) return null;
+    if (mode === "directory") return directoryPrefix(findGitRoot(cwd) ?? cwd);
 
     const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
       cwd,
@@ -501,6 +507,7 @@ function detectWorktreeViaFilesystem(
         // Submodules point to /modules/ instead.
         if (!gitdir.match(/[/\\]worktrees[/\\][^/\\]+$/)) return null;
 
+        if (mode === "directory") return directoryPrefix(dir);
         // Read the branch name from the worktree's HEAD file
         const branch = readBranchFromHead(path.resolve(dir, gitdir));
         return branchToPrefix(branch ?? "", mode);
