@@ -480,11 +480,15 @@ export class RouteStore {
     const all = this.loadAndMigrateRoutes(strict, handle, !!handle);
     const routes: RouteMapping[] = [];
     const orphans: RouteMapping[] = [];
+    let changed = false;
     for (const r of all) {
       if (isRouteOwnerAlive(r)) routes.push(r);
-      else if (hasSharing(r) || this.isOrphaned(r)) orphans.push({ ...r, retired: true });
+      else if (hasSharing(r) || this.isOrphaned(r)) {
+        if (!r.retired) changed = true;
+        orphans.push({ ...r, retired: true });
+      } else changed = true;
     }
-    if (handle && persistCleanup && routes.length + orphans.length !== all.length) {
+    if (handle && persistCleanup && changed) {
       try {
         this.saveRoutes(handle, routes, orphans);
       } catch {
@@ -726,7 +730,11 @@ export class RouteStore {
    * Update metadata on an existing route entry. Only provided fields are
    * merged; the route must already exist (matched by hostname and path prefix).
    */
-  updateRoute(hostname: string, fields: RouteMetadataPatch, options: RouteKeyOptions = {}): void {
+  updateRoute(
+    hostname: string,
+    fields: RouteMetadataPatch,
+    options: RouteKeyOptions = {}
+  ): boolean {
     return this.withLock((handle) => {
       const { routes, orphans } = this.loadRoutesForWrite(true, true, handle);
       const pathPrefix = normalizePathPrefix(options.pathPrefix);
@@ -737,7 +745,7 @@ export class RouteStore {
           (options.ownerPid === undefined || options.ownerPid === r.pid) &&
           (label === undefined || r.label === label)
       );
-      if (!route) return;
+      if (!route) return false;
       if ("childPgid" in fields) {
         if (fields.childPgid === null) delete route.childPgid;
         else if (fields.childPgid !== undefined) route.childPgid = fields.childPgid;
@@ -821,6 +829,7 @@ export class RouteStore {
         else if (fields.cloudflarePid !== undefined) route.cloudflarePid = fields.cloudflarePid;
       }
       this.saveRoutes(handle, routes, orphans);
+      return true;
     });
   }
 

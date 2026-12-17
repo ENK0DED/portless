@@ -91,6 +91,8 @@ describe("RouteStore", () => {
       store.getRoutesPath(),
       JSON.stringify([{ hostname: "a.test", port: 4321, pid: 99999999, tailscaleHttpsPort: 443 }])
     );
+    expect(store.loadRoutes(true)).toEqual([]);
+    expect(store.loadRoutesRaw()[0]).toMatchObject({ retired: true });
     const registration = await store.registerRoutes(
       ["a.test"],
       async (excluded) => {
@@ -991,10 +993,14 @@ describe("RouteStore", () => {
 
   it("ignores late sharing updates after a retired owner has been replaced", () => {
     store.addRoute("share.test", 4200, process.pid);
-    store.updateRoute("share.test", { tailscaleHttpsPort: 443 }, { ownerPid: process.pid });
+    expect(
+      store.updateRoute("share.test", { tailscaleHttpsPort: 443 }, { ownerPid: process.pid })
+    ).toBe(true);
     store.retireRoute("share.test", process.pid);
     store.addRoute("share.test", 4201, process.ppid);
-    store.updateRoute("share.test", { tailscaleHttpsPort: 8443 }, { ownerPid: process.pid });
+    expect(
+      store.updateRoute("share.test", { tailscaleHttpsPort: 8443 }, { ownerPid: process.pid })
+    ).toBe(false);
     expect(store.loadRoutes()).toMatchObject([{ port: 4201 }]);
     expect(store.loadRoutes()[0].tailscaleHttpsPort).toBeUndefined();
     expect(store.loadRoutesRaw().find((r) => r.retired)?.tailscaleHttpsPort).toBe(443);
