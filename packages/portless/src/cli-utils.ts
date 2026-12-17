@@ -2154,7 +2154,10 @@ type FrameworkInvocation = {
  * Find the framework command inside `commandArgs`, looking past known package
  * runners and preserving the insertion point before a framework `--` marker.
  */
-function parseFrameworkInvocation(commandArgs: string[]): FrameworkInvocation | null {
+function parseFrameworkInvocation(
+  commandArgs: string[],
+  packageDir: string
+): FrameworkInvocation | null {
   if (commandArgs.length === 0) return null;
 
   const first = path.basename(commandArgs[0]);
@@ -2221,6 +2224,13 @@ function parseFrameworkInvocation(commandArgs: string[]): FrameworkInvocation | 
   }
 
   if (frameworkIndex === null) return null;
+  if (first === "bun" && commandArgs.slice(1, frameworkIndex).includes("run")) {
+    // Bun prefers a script to a binary with the same name. The direct pass
+    // must not bypass the script pass's safety checks or follow a delegation.
+    const invocation = resolvePackageScriptInvocation(commandArgs, packageDir);
+    if (!invocation || invocation.rawScript || invocation.scriptIndex !== frameworkIndex)
+      return null;
+  }
   const basename = path.basename(commandArgs[frameworkIndex]!);
   const framework = FRAMEWORKS_NEEDING_PORT[basename];
   if (!framework) return null;
@@ -2260,10 +2270,6 @@ function parseFrameworkInvocation(commandArgs: string[]): FrameworkInvocation | 
     insertionIndex,
     ...(needsSeparator && optionEnd === -1 ? { separator: "--" } : {}),
   };
-}
-
-function findFrameworkBasename(commandArgs: string[]): string | null {
-  return parseFrameworkInvocation(commandArgs)?.basename ?? null;
 }
 
 /**
@@ -2351,7 +2357,7 @@ export function injectFrameworkFlags(
   port: number,
   packageDir = process.cwd()
 ): string[] {
-  const invocation = parseFrameworkInvocation(commandArgs);
+  const invocation = parseFrameworkInvocation(commandArgs, packageDir);
   if (!invocation) return [];
   const { basename, framework, frameworkArgs, insertionIndex, separator } = invocation;
 
@@ -2534,7 +2540,7 @@ function resolvePackageScriptInvocation(commandArgs: string[], packageDir: strin
     }
   }
   const rawScript = resolveScript(scriptName, packageDir);
-  return rawScript ? { scriptName, scriptIndex: index, runner, rawScript } : null;
+  return { scriptName, scriptIndex: index, runner, rawScript };
 }
 
 function isSafeToInjectIntoScript(
@@ -2547,7 +2553,7 @@ function isSafeToInjectIntoScript(
   // A `--` after the framework name ends its option list, so appended flags
   // would arrive as positional data. A `--` before it (`npm exec -- vite dev`)
   // belongs to the runner and is fine.
-  const invocation = parseFrameworkInvocation(rawScript);
+  const invocation = parseFrameworkInvocation(rawScript, packageDir);
   if (invocation && rawScript.includes("--", invocation.frameworkIndex + 1)) return false;
   return true;
 }
@@ -2562,10 +2568,8 @@ export function resolveFrameworkBasename(
   commandArgs: string[],
   packageDir: string = process.cwd()
 ): string | null {
-  const direct = findFrameworkBasename(commandArgs);
-  if (direct) return direct;
   const script = resolvePackageScriptInvocation(commandArgs, packageDir);
-  return script ? findFrameworkBasename(script.rawScript) : null;
+  return parseFrameworkInvocation(script?.rawScript ?? commandArgs, packageDir)?.basename ?? null;
 }
 
 /**
@@ -2579,7 +2583,7 @@ export function injectPackageScriptFrameworkFlags(
   packageDir: string = process.cwd()
 ): void {
   const script = resolvePackageScriptInvocation(commandArgs, packageDir);
-  if (!script) return;
+  if (!script?.rawScript) return;
   const { scriptName, scriptIndex, runner, rawScript } = script;
   if (!isSafeToInjectIntoScript(scriptName, rawScript, packageDir)) return;
 

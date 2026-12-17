@@ -1723,6 +1723,20 @@ describe("injectPackageScriptFrameworkFlags", () => {
     expect(args).toEqual(input);
   });
 
+  it("does not mistake a Bun script or delegated script named vite for a framework binary", () => {
+    writeScripts({ dev: "bun run vite", vite: "vite dev && vite build" });
+    for (const args of [
+      ["bun", "run", "--silent", "vite"],
+      ["bun", "run", "dev"],
+      ["bun", "run", "--filter=other", "vite"],
+    ]) {
+      const original = [...args];
+      injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+      injectFrameworkFlags(args, 4567, packageDir);
+      expect(args).toEqual(original);
+    }
+  });
+
   it("preserves the framework option terminator after the npm separator", () => {
     writeScript("vite dev");
     const args = [
