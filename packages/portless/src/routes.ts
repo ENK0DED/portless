@@ -1,21 +1,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import {
+  openTrustedStateDir,
+  requireStateDir,
+  StateDirLockError,
+  withEnsuredStateDir,
+  type TrustedStateDir,
+} from "./state-dir.js";
 import type { RouteInfo, RouteProtocol, TunnelProviderName } from "./types.js";
 import { isRecordedProcessGroupAlive } from "./process-group.js";
-import { fixOwnership, isErrnoException, isProcessAlive, normalizePathPrefix } from "./utils.js";
-
-/** How long (ms) before a lock directory is considered stale and forcibly removed. */
-const STALE_LOCK_THRESHOLD_MS = 10_000;
-
-/** Total time budget (ms) for acquiring the file lock before giving up. */
-const LOCK_TIMEOUT_MS = 15_000;
-
-/** Initial delay (ms) between lock acquisition retries (doubles each attempt). */
-const LOCK_RETRY_BASE_MS = 10;
-
-/** Maximum delay (ms) between lock acquisition retries. */
-const LOCK_RETRY_CAP_MS = 100;
+import { isErrnoException, isProcessAlive, normalizePathPrefix } from "./utils.js";
 
 /** File permission mode for route and state files. */
 export const FILE_MODE = 0o644;
@@ -32,6 +26,8 @@ export function isRetryableLockError(err: unknown): boolean {
 
 export interface RouteMapping extends RouteInfo {
   pid: number;
+  /** Preserve a failed cleanup without making the route live again on PID reuse. */
+  retired?: boolean;
   /** Distinguishing label when several routes multiplex one hostname. */
   label?: string;
   /** Process group of the command portless spawned for this route. */
@@ -255,12 +251,14 @@ export class RouteConflictError extends Error {
  * (EPERM) count as alive, so a route owned by another account is never judged
  * dead by a daemon that cannot signal it. Read-only: it sends signal 0 only.
  */
-export function isRouteOwnerAlive(route: Pick<RouteMapping, "pid">): boolean {
-  return route.pid === 0 || isProcessAlive(route.pid);
+export function isRouteOwnerAlive(route: Pick<RouteMapping, "pid" | "retired">): boolean {
+  return route.pid === 0 || (!route.retired && isProcessAlive(route.pid));
 }
 
 /** True when any route's owner has died since the routes were loaded. */
-export function hasDeadRouteOwner(routes: readonly Pick<RouteMapping, "pid">[]): boolean {
+export function hasDeadRouteOwner(
+  routes: readonly Pick<RouteMapping, "pid" | "retired">[]
+): boolean {
   return routes.some((route) => !isRouteOwnerAlive(route));
 }
 
@@ -272,89 +270,75 @@ export class RouteStore {
   /** The state directory path. */
   readonly dir: string;
   private readonly routesPath: string;
-  private readonly lockPath: string;
   readonly pidPath: string;
   readonly portFilePath: string;
   private readonly onWarning: ((message: string) => void) | undefined;
-  private lockDepth = 0;
 
   constructor(dir: string, options?: { onWarning?: (message: string) => void }) {
     this.dir = dir;
     this.routesPath = path.join(dir, "routes.json");
-    this.lockPath = path.join(dir, "routes.lock");
     this.pidPath = path.join(dir, "proxy.pid");
     this.portFilePath = path.join(dir, "proxy.port");
     this.onWarning = options?.onWarning;
   }
 
   ensureDir(): void {
-    if (!fs.existsSync(this.dir)) {
-      fs.mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    }
-    try {
-      fs.chmodSync(this.dir, DIR_MODE);
-    } catch {
-      // May fail if directory is owned by another user; non-fatal
-    }
-    fixOwnership(this.dir);
+    requireStateDir(this.dir);
   }
 
   getRoutesPath(): string {
     return this.routesPath;
   }
 
-  // Locking
-  // ---------------------------------------------------------------------------
-
-  private static readonly sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
-
-  private syncSleep(ms: number): void {
-    Atomics.wait(RouteStore.sleepBuffer, 0, 0, ms);
+  ensureRoutesFile(): void {
+    this.withLock((handle) => {
+      if (handle.readFile("routes.json") === null) this.saveRoutes(handle, []);
+    });
   }
 
-  private acquireLock(): boolean {
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    let delay = LOCK_RETRY_BASE_MS;
-
-    while (Date.now() < deadline) {
+  /** Watch the directory so atomic replacement never detaches a file watcher. */
+  watch(onChange: () => void, extraFiles: readonly string[] = []): () => void {
+    return withEnsuredStateDir(this.dir, (handle) => {
+      const names = new Set(["routes.json", ...extraFiles.map((file) => path.basename(file))]);
+      let debounce: ReturnType<typeof setTimeout> | undefined;
+      let poll: ReturnType<typeof setInterval> | undefined;
+      let watcher: fs.FSWatcher | undefined;
+      let closed = false;
+      const fallback = () => {
+        if (closed || poll) return;
+        watcher?.close();
+        this.onWarning?.("fs.watch unavailable; falling back to polling for route changes");
+        poll = setInterval(onChange, 3000);
+      };
       try {
-        fs.mkdirSync(this.lockPath);
-        return true;
-      } catch (err: unknown) {
-        if (isRetryableLockError(err)) {
-          try {
-            const stat = fs.statSync(this.lockPath);
-            if (Date.now() - stat.mtimeMs > STALE_LOCK_THRESHOLD_MS) {
-              fs.rmSync(this.lockPath, { recursive: true, force: true });
-              continue;
-            }
-          } catch {
-            // The lock may have disappeared or be temporarily inaccessible.
-          }
-          const jitter = Math.floor(Math.random() * delay);
-          this.syncSleep(delay + jitter);
-          delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
-        } else {
-          return false;
-        }
+        watcher = fs.watch(handle.basePath, (_event, file) => {
+          if (closed || (file && !names.has(file.toString()))) return;
+          clearTimeout(debounce);
+          debounce = setTimeout(onChange, 100);
+        });
+        watcher.on("error", fallback);
+      } catch {
+        fallback();
       }
-    }
-    return false;
+      return () => {
+        closed = true;
+        clearTimeout(debounce);
+        clearInterval(poll);
+        watcher?.close();
+      };
+    });
   }
 
-  private releaseLock(): void {
-    try {
-      fs.rmSync(this.lockPath, { recursive: true, force: true });
-    } catch {
-      // Lock may already be removed; non-fatal
-    }
-  }
-
-  // Route I/O
-  // ---------------------------------------------------------------------------
-
-  private isProcessAlive(pid: number): boolean {
-    return isRouteOwnerAlive({ pid });
+  private withLock<T>(run: (handle: TrustedStateDir) => T): T {
+    return withEnsuredStateDir(this.dir, (handle) => {
+      try {
+        return handle.withLock("routes.lock", () => run(handle));
+      } catch (error) {
+        if (error instanceof StateDirLockError)
+          throw new Error("Failed to acquire route lock", { cause: error });
+        throw error;
+      }
+    });
   }
 
   /**
@@ -364,14 +348,28 @@ export class RouteStore {
    * next `run` or `prune` stop the orphaned dev server.
    */
   isOrphaned(route: RouteMapping): boolean {
-    if (route.pid === 0 || this.isProcessAlive(route.pid)) return false;
+    if (isRouteOwnerAlive(route)) return false;
     return isRecordedProcessGroupAlive(route.childPgid, route.childStartTime);
   }
 
-  private loadAndMigrateRoutes(strict = false): RouteMapping[] {
-    if (!fs.existsSync(this.routesPath)) {
-      return [];
+  private loadAndMigrateRoutes(
+    strict = false,
+    handle?: TrustedStateDir,
+    locked = false
+  ): RouteMapping[] {
+    if (!handle) {
+      const opened = openTrustedStateDir(this.dir);
+      if (opened.status === "missing") return [];
+      if (opened.status !== "ok")
+        throw new Error(`Cannot use state directory ${this.dir}: ${opened.error}`);
+      try {
+        return this.loadAndMigrateRoutes(strict, opened.handle);
+      } finally {
+        opened.handle.close();
+      }
     }
+    const raw = handle.readFile("routes.json")?.toString("utf8");
+    if (raw === undefined) return [];
     const strictError = new Error(
       `Refusing to modify a corrupt routes file: ${this.routesPath}. ` +
         `Move or delete the file to reset routing state.`
@@ -381,7 +379,6 @@ export class RouteStore {
       return [];
     };
     try {
-      const raw = fs.readFileSync(this.routesPath, "utf-8");
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
@@ -442,9 +439,9 @@ export class RouteStore {
         }
         routes.push(route);
       }
-      if (migrationChanged && this.lockDepth > 0) {
+      if (migrationChanged && locked) {
         try {
-          this.saveRoutes(routes);
+          this.saveRoutes(handle, routes);
         } catch {
           // Write may fail (permissions); non-fatal
         }
@@ -463,7 +460,9 @@ export class RouteStore {
    * unprotected concurrent writes.
    */
   loadRoutes(persistCleanup = false, strict = false): RouteMapping[] {
-    return this.loadRoutesForWrite(persistCleanup, strict).routes;
+    return persistCleanup
+      ? this.withLock((handle) => this.loadRoutesForWrite(true, strict, handle).routes)
+      : this.loadRoutesForWrite(false, strict).routes;
   }
 
   /**
@@ -473,18 +472,19 @@ export class RouteStore {
    */
   private loadRoutesForWrite(
     persistCleanup = false,
-    strict = false
+    strict = false,
+    handle?: TrustedStateDir
   ): { routes: RouteMapping[]; orphans: RouteMapping[] } {
-    const all = this.loadAndMigrateRoutes(strict);
+    const all = this.loadAndMigrateRoutes(strict, handle, !!handle);
     const routes: RouteMapping[] = [];
     const orphans: RouteMapping[] = [];
     for (const r of all) {
-      if (r.pid === 0 || this.isProcessAlive(r.pid)) routes.push(r);
-      else if (this.isOrphaned(r)) orphans.push(r);
+      if (isRouteOwnerAlive(r)) routes.push(r);
+      else if (hasSharing(r) || this.isOrphaned(r)) orphans.push({ ...r, retired: true });
     }
-    if (persistCleanup && routes.length + orphans.length !== all.length) {
+    if (handle && persistCleanup && routes.length + orphans.length !== all.length) {
       try {
-        this.saveRoutes(routes, orphans);
+        this.saveRoutes(handle, routes, orphans);
       } catch {
         // Write may fail (permissions); non-fatal
       }
@@ -497,56 +497,16 @@ export class RouteStore {
     return this.loadAndMigrateRoutes().filter((r) => this.isOrphaned(r));
   }
 
-  private saveRoutes(routes: RouteMapping[], orphans: RouteMapping[] = []): void {
-    const content = JSON.stringify([...routes, ...orphans], null, 2);
-    const tempPrefix = `${path.basename(this.routesPath)}.tmp-${process.pid}-`;
-    let tempPath: string | undefined;
-
-    try {
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const candidate = path.join(this.dir, `${tempPrefix}${randomUUID()}`);
-        let fd: number | undefined;
-        try {
-          fd = fs.openSync(
-            candidate,
-            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-            FILE_MODE
-          );
-          tempPath = candidate;
-          fs.writeFileSync(fd, content, "utf-8");
-          break;
-        } catch (err: unknown) {
-          if (isErrnoException(err) && err.code === "EEXIST" && tempPath === undefined) {
-            continue;
-          }
-          throw err;
-        } finally {
-          if (fd !== undefined) fs.closeSync(fd);
-        }
-      }
-
-      if (tempPath === undefined) {
-        throw new Error(`Failed to create a unique temporary routes file in ${this.dir}`);
-      }
-
-      try {
-        fs.chmodSync(tempPath, FILE_MODE);
-      } catch {
-        // May fail if the file is owned by another user; non-fatal
-      }
-      fixOwnership(tempPath);
-      fs.renameSync(tempPath, this.routesPath);
-      tempPath = undefined;
-      fixOwnership(this.routesPath);
-    } finally {
-      if (tempPath !== undefined) {
-        try {
-          fs.rmSync(tempPath, { force: true });
-        } catch {
-          // Best-effort cleanup; non-fatal
-        }
-      }
-    }
+  private saveRoutes(
+    handle: TrustedStateDir,
+    routes: RouteMapping[],
+    orphans: RouteMapping[] = []
+  ): void {
+    handle.writeAtomicFile(
+      "routes.json",
+      JSON.stringify([...routes, ...orphans], null, 2),
+      FILE_MODE
+    );
   }
 
   private buildEntry(
@@ -609,7 +569,11 @@ export class RouteStore {
     if (automatic) {
       const pathPrefix = normalizePathPrefix(options.pathPrefix);
       const label = normalizeLabel(options.label);
-      for (const route of this.loadRoutes(false, true)) {
+      const { routes, orphans } = this.loadRoutesForWrite(false, true);
+      for (const route of orphans) {
+        if (hasSharing(route)) excluded.add(route.port);
+      }
+      for (const route of routes) {
         if (!replacesRoute(route, hostnames, pathPrefix, label, pid)) excluded.add(route.port);
       }
     }
@@ -631,13 +595,16 @@ export class RouteStore {
     options: AddRouteOptions,
     automatic: boolean
   ): number[] | null {
-    this.ensureDir();
-    if (!this.acquireLock()) throw new Error("Failed to acquire route lock");
-    this.lockDepth++;
-    try {
-      const { routes, orphans } = this.loadRoutesForWrite(false, true);
+    return this.withLock((handle) => {
+      const { routes, orphans } = this.loadRoutesForWrite(false, true, handle);
       const pathPrefix = normalizePathPrefix(options.pathPrefix);
       const label = normalizeLabel(options.label);
+      if (orphans.some((r) => r.port === port && hasSharing(r))) {
+        if (automatic) return null;
+        throw new Error(
+          `Port ${port} is reserved by a stale share. Run portless prune before reusing it.`
+        );
+      }
       const displaced = new Set<number>();
       const retained: RouteMapping[] = [];
       for (const route of routes) {
@@ -667,8 +634,12 @@ export class RouteStore {
         retained.push(this.buildEntry(hostname, port, pid, pathPrefix, options.protocol, label));
       }
       this.saveRoutes(
+        handle,
         retained,
-        orphans.filter((r) => !hostnames.includes(r.hostname) || routePathPrefix(r) !== pathPrefix)
+        orphans.filter(
+          (r) =>
+            hasSharing(r) || !hostnames.includes(r.hostname) || routePathPrefix(r) !== pathPrefix
+        )
       );
 
       // Do not signal a displaced owner until the entire registration succeeded.
@@ -682,10 +653,7 @@ export class RouteStore {
         }
       }
       return killedPids;
-    } finally {
-      this.lockDepth--;
-      this.releaseLock();
-    }
+    });
   }
 
   /**
@@ -703,24 +671,36 @@ export class RouteStore {
    *
    * With `keepOrphaned`, a route whose spawned process group still runs (see
    * isOrphaned) stays in the file so the next `run` or `prune` can stop that
-   * group. Its public exposure is stripped from the stored entry, and the
-   * pre-strip entry is returned so the caller tears the sharing down once.
+   * group. A shared record is retired and reserves its port until the caller
+   * confirms cleanup succeeded, even when the owner PID has been reused.
    */
-  pruneStaleRoutes(options: { keepOrphaned?: boolean } = {}): RouteMapping[] {
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire route lock");
-    }
-    this.lockDepth++;
-    try {
-      const all = this.loadRoutesRaw();
+  pruneStaleRoutes(
+    options: { keepOrphaned?: boolean; cleanupSharing?: (route: RouteMapping) => boolean } = {}
+  ): RouteMapping[] {
+    return this.withLock((handle) => {
+      const all = this.loadAndMigrateRoutes(true, handle);
       const kept: RouteMapping[] = [];
       const stale: RouteMapping[] = [];
       let changed = false;
       for (const r of all) {
-        if (r.pid === 0 || this.isProcessAlive(r.pid)) {
+        if (isRouteOwnerAlive(r)) {
           kept.push(r);
-        } else if (options.keepOrphaned && this.isOrphaned(r)) {
+          continue;
+        }
+        if (hasSharing(r)) {
+          let cleaned = false;
+          try {
+            cleaned = options.cleanupSharing?.(r) ?? false;
+          } catch (error) {
+            this.onWarning?.(`Sharing cleanup failed for ${r.hostname}: ${String(error)}`);
+          }
+          if (!cleaned) {
+            kept.push({ ...r, retired: true });
+            if (!r.retired) changed = true;
+            continue;
+          }
+        }
+        if (options.keepOrphaned && this.isOrphaned(r)) {
           if (hasSharing(r)) {
             stale.push(r);
             kept.push(withoutSharing(r));
@@ -734,13 +714,10 @@ export class RouteStore {
         }
       }
       if (changed) {
-        this.saveRoutes(kept);
+        this.saveRoutes(handle, kept);
       }
       return stale;
-    } finally {
-      this.lockDepth--;
-      this.releaseLock();
-    }
+    });
   }
 
   /**
@@ -748,13 +725,8 @@ export class RouteStore {
    * merged; the route must already exist (matched by hostname and path prefix).
    */
   updateRoute(hostname: string, fields: RouteMetadataPatch, options: RouteKeyOptions = {}): void {
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire route lock");
-    }
-    this.lockDepth++;
-    try {
-      const { routes, orphans } = this.loadRoutesForWrite(true, true);
+    return this.withLock((handle) => {
+      const { routes, orphans } = this.loadRoutesForWrite(true, true, handle);
       const pathPrefix = normalizePathPrefix(options.pathPrefix);
       const label = normalizeLabel(options.label);
       const route = routes.find(
@@ -844,11 +816,8 @@ export class RouteStore {
         if (fields.cloudflarePid === null) delete route.cloudflarePid;
         else if (fields.cloudflarePid !== undefined) route.cloudflarePid = fields.cloudflarePid;
       }
-      this.saveRoutes(routes, orphans);
-    } finally {
-      this.lockDepth--;
-      this.releaseLock();
-    }
+      this.saveRoutes(handle, routes, orphans);
+    });
   }
 
   /**
@@ -872,15 +841,10 @@ export class RouteStore {
     toPid: number,
     options: RouteKeyOptions = {}
   ): { hadSharing: boolean } | null {
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire route lock");
-    }
-    this.lockDepth++;
-    try {
+    return this.withLock((handle) => {
       const pathPrefix = normalizePathPrefix(options.pathPrefix);
       const label = normalizeLabel(options.label);
-      const loaded = this.loadRoutesForWrite(true, true);
+      const loaded = this.loadRoutesForWrite(true, true, handle);
       const index = loaded.routes.findIndex(
         (r) =>
           routeMatchesKey(r, hostname, pathPrefix) &&
@@ -895,12 +859,60 @@ export class RouteStore {
       delete moved.childStartTime;
       moved.pid = toPid;
       loaded.routes[index] = moved;
-      this.saveRoutes(loaded.routes, loaded.orphans);
+      this.saveRoutes(handle, loaded.routes, loaded.orphans);
       return { hadSharing };
-    } finally {
-      this.lockDepth--;
-      this.releaseLock();
-    }
+    });
+  }
+
+  /** Preserve the recovery record if the share outlives its owner. */
+  retireRoute(hostname: string, ownerPid: number, options: RouteKeyOptions = {}): void {
+    if (!ownerPid) throw new Error("Static aliases cannot be retired");
+    this.withLock((handle) => {
+      const routes = this.loadAndMigrateRoutes(true, handle);
+      const prefix = normalizePathPrefix(options.pathPrefix);
+      const label = normalizeLabel(options.label);
+      const match = routes.find(
+        (r) =>
+          !r.retired &&
+          r.pid === ownerPid &&
+          routeMatchesKey(r, hostname, prefix) &&
+          (label === undefined || r.label === label)
+      );
+      if (!match) return;
+      match.retired = true;
+      this.saveRoutes(handle, routes);
+    });
+  }
+
+  /** Remove exact static aliases in one transaction, even after a suffix change. */
+  removeStaticAliases(name: string, hostnames: readonly string[], pathPrefix = "/"): string[] {
+    return this.withLock((handle) => {
+      const prefix = normalizePathPrefix(pathPrefix);
+      const exact = name
+        .trim()
+        .replace(/^https?:\/\//i, "")
+        .split("/")[0]
+        .toLowerCase();
+      const routes = this.loadAndMigrateRoutes(true, handle);
+      const aliases = routes.filter((r) => r.pid === 0 && routePathPrefix(r) === prefix);
+      const selected = aliases.filter((r) => hostnames.includes(r.hostname));
+      if (!hostnames.includes(exact)) {
+        const former = aliases.filter((r) => r.hostname === exact);
+        if (former.length && selected.length) {
+          throw new Error(
+            `Ambiguous alias "${exact}". Specify the full hostname of the current alias first.`
+          );
+        }
+        selected.push(...former);
+      }
+      const removed = new Set(selected);
+      if (removed.size)
+        this.saveRoutes(
+          handle,
+          routes.filter((r) => !removed.has(r))
+        );
+      return selected.map((r) => r.hostname);
+    });
   }
 
   /**
@@ -910,25 +922,17 @@ export class RouteStore {
    * otherwise deregister the route the new owner just registered.
    */
   removeRoute(hostname: string, ownerPid?: number, options: RouteKeyOptions = {}): void {
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire route lock");
-    }
-    this.lockDepth++;
-    try {
+    return this.withLock((handle) => {
       const pathPrefix = normalizePathPrefix(options.pathPrefix);
       const label = normalizeLabel(options.label);
-      const loaded = this.loadRoutesForWrite(true, true);
+      const loaded = this.loadRoutesForWrite(true, true, handle);
       const routes = loaded.routes.filter((r) => {
         if (!routeMatchesKey(r, hostname, pathPrefix)) return true;
         if (ownerPid !== undefined && r.pid !== ownerPid) return true;
         if (label !== undefined && r.label !== label) return true;
         return false;
       });
-      this.saveRoutes(routes, loaded.orphans);
-    } finally {
-      this.lockDepth--;
-      this.releaseLock();
-    }
+      this.saveRoutes(handle, routes, loaded.orphans);
+    });
   }
 }

@@ -19,6 +19,10 @@ vi.mock("node:fs", async (importOriginal) => {
   return { ...actual, renameSync: vi.fn(actual.renameSync) };
 });
 
+function writeFixture(filename: string, value: string): void {
+  fs.writeFileSync(filename, value, { mode: FILE_MODE });
+}
+
 describe("RouteStore", () => {
   let tmpDir: string;
   let store: RouteStore;
@@ -46,6 +50,96 @@ describe("RouteStore", () => {
     });
   });
 
+  it("watches atomic replacements and alias changes until stopped", async () => {
+    store.ensureRoutesFile();
+    const onChange = vi.fn();
+    const aliases = path.join(tmpDir, "aliases.json");
+    const stop = store.watch(onChange, [aliases]);
+    try {
+      store.addRoute("app.localhost", 4033, process.pid);
+      await vi.waitFor(() => expect(onChange).toHaveBeenCalled());
+      onChange.mockClear();
+      writeFixture(aliases, "[]");
+      await vi.waitFor(() => expect(onChange).toHaveBeenCalled());
+      onChange.mockClear();
+      store.removeRoute("app.localhost");
+    } finally {
+      stop();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("removes exact former suffix aliases by path but leaves app owners untouched", () => {
+    store.addRoute("app.old", 4000, 0, false, { pathPrefix: "/api" });
+    store.addRoute("app.old", 4001, process.pid);
+    store.addRoute("app.old.test", 4002, process.pid, false, { pathPrefix: "/api" });
+    expect(store.removeStaticAliases("app.old", ["app.old.test"], "/api/")).toEqual(["app.old"]);
+    expect(store.removeStaticAliases("app.old", ["app.old.test"])).toEqual([]);
+    expect(store.loadRoutes().map((r) => r.port)).toEqual([4001, 4002]);
+  });
+
+  it("does not guess between a full former hostname and a current alias", () => {
+    store.addRoute("app.old", 4000, 0);
+    store.addRoute("app.old.test", 4001, 0);
+    expect(() => store.removeStaticAliases("app.old", ["app.old.test"])).toThrow(/Ambiguous/);
+    expect(store.loadRoutes()).toHaveLength(2);
+  });
+
+  it("holds stale share ports through writes and failed cleanup without routing them", async () => {
+    writeFixture(
+      store.getRoutesPath(),
+      JSON.stringify([{ hostname: "a.test", port: 4321, pid: 99999999, tailscaleHttpsPort: 443 }])
+    );
+    const registration = await store.registerRoutes(
+      ["a.test"],
+      async (excluded) => {
+        expect(excluded.has(4321)).toBe(true);
+        return 4322;
+      },
+      process.pid
+    );
+    expect(registration.port).toBe(4322);
+    expect(store.loadRoutes()).toHaveLength(1);
+    expect(store.pruneStaleRoutes({ cleanupSharing: () => false })).toEqual([]);
+    expect(
+      store.pruneStaleRoutes({
+        cleanupSharing: () => {
+          throw new Error("offline");
+        },
+      })
+    ).toEqual([]);
+    expect(() => store.addRoute("b.test", 4321, 0)).toThrow(/stale share/);
+    await expect(store.registerRoutes(["b.test"], 4321, process.pid, true)).rejects.toThrow(
+      /stale share/
+    );
+    expect(store.pruneStaleRoutes({ cleanupSharing: () => true })).toHaveLength(1);
+    store.addRoute("b.test", 4321, 0);
+    expect(store.loadRoutes()).toHaveLength(2);
+  });
+
+  it("checks share reservations again under lock and keeps a retired PID out of dispatch", async () => {
+    store.addRoute("published.test", 4511, process.pid);
+    store.updateRoute("published.test", { tunnelPid: 123 });
+    let tries = 0;
+    await store.registerRoutes(
+      ["new.test"],
+      async () => {
+        if (++tries === 1) {
+          store.addRoute("other.test", 4512, process.pid);
+          store.updateRoute("other.test", { tailscaleHttpsPort: 443 });
+          store.retireRoute("other.test", process.pid);
+          return 4512;
+        }
+        return 4513;
+      },
+      process.pid
+    );
+    expect(tries).toBe(2);
+    expect(store.loadRoutes().map((r) => r.port)).toEqual([4511, 4513]);
+    expect(store.loadRoutesRaw()).toHaveLength(3);
+  });
+
   describe("loadRoutes", () => {
     it("returns empty array when routes file does not exist", () => {
       expect(store.loadRoutes()).toEqual([]);
@@ -53,14 +147,14 @@ describe("RouteStore", () => {
 
     it("returns empty array for invalid JSON", () => {
       store.ensureDir();
-      fs.writeFileSync(store.getRoutesPath(), "not json");
+      writeFixture(store.getRoutesPath(), "not json");
       expect(store.loadRoutes()).toEqual([]);
     });
 
     it("aborts a route mutation on corrupt JSON without changing the file", () => {
       store.ensureDir();
       const raw = "{ not json";
-      fs.writeFileSync(store.getRoutesPath(), raw);
+      writeFixture(store.getRoutesPath(), raw);
 
       expect(() => store.addRoute("new.localhost", 4001, process.pid)).toThrow(
         `Refusing to modify a corrupt routes file: ${store.getRoutesPath()}`
@@ -70,7 +164,7 @@ describe("RouteStore", () => {
 
     it("keeps routes owned by a process the caller cannot signal (EPERM)", () => {
       store.ensureDir();
-      fs.writeFileSync(
+      writeFixture(
         store.getRoutesPath(),
         JSON.stringify([{ hostname: "other-user.localhost", port: 4001, pid: 999999 }])
       );
@@ -95,7 +189,7 @@ describe("RouteStore", () => {
       const raw = JSON.stringify([
         { hostname: "api.localhost", port: 4001, pid: process.pid, pathPrefix: "/api/" },
       ]);
-      fs.writeFileSync(store.getRoutesPath(), raw);
+      writeFixture(store.getRoutesPath(), raw);
 
       expect(store.loadRoutesRaw()).toEqual([
         { hostname: "api.localhost", port: 4001, pid: process.pid, pathPrefix: "/api" },
@@ -109,7 +203,7 @@ describe("RouteStore", () => {
         onWarning: (msg) => warnings.push(msg),
       });
       warnStore.ensureDir();
-      fs.writeFileSync(warnStore.getRoutesPath(), "not json");
+      writeFixture(warnStore.getRoutesPath(), "not json");
       warnStore.loadRoutes();
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toContain("invalid JSON");
@@ -121,7 +215,7 @@ describe("RouteStore", () => {
         onWarning: (msg) => warnings.push(msg),
       });
       warnStore.ensureDir();
-      fs.writeFileSync(warnStore.getRoutesPath(), JSON.stringify({ not: "array" }));
+      writeFixture(warnStore.getRoutesPath(), JSON.stringify({ not: "array" }));
       warnStore.loadRoutes();
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toContain("expected array");
@@ -136,7 +230,7 @@ describe("RouteStore", () => {
         "not an object",
         null,
       ];
-      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+      writeFixture(store.getRoutesPath(), JSON.stringify(routes));
       const loaded = store.loadRoutes();
       expect(loaded).toHaveLength(1);
       expect(loaded[0].hostname).toBe("valid.localhost");
@@ -144,7 +238,7 @@ describe("RouteStore", () => {
 
     it("rewrites representational path-prefix differences in place", () => {
       store.ensureDir();
-      fs.writeFileSync(
+      writeFixture(
         store.getRoutesPath(),
         JSON.stringify([
           { hostname: "api.localhost", port: 4001, pid: process.pid, pathPrefix: "/api///" },
@@ -169,7 +263,7 @@ describe("RouteStore", () => {
         onWarning: (message) => warnings.push(message),
       });
       warnStore.ensureDir();
-      fs.writeFileSync(
+      writeFixture(
         warnStore.getRoutesPath(),
         JSON.stringify([
           {
@@ -199,7 +293,7 @@ describe("RouteStore", () => {
     it("loads routes from file", () => {
       const routes = [{ hostname: "app.localhost", port: 4001, pid: process.pid }];
       store.ensureDir();
-      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+      writeFixture(store.getRoutesPath(), JSON.stringify(routes));
       const loaded = store.loadRoutes();
       expect(loaded).toHaveLength(1);
       expect(loaded[0].hostname).toBe("app.localhost");
@@ -214,7 +308,7 @@ describe("RouteStore", () => {
         { hostname: "dead.localhost", port: 4002, pid: deadPid },
       ];
       store.ensureDir();
-      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+      writeFixture(store.getRoutesPath(), JSON.stringify(routes));
       const loaded = store.loadRoutes();
       expect(loaded).toHaveLength(1);
       expect(loaded[0].hostname).toBe("alive.localhost");
@@ -227,7 +321,7 @@ describe("RouteStore", () => {
         { hostname: "dead.localhost", port: 4002, pid: deadPid },
       ];
       store.ensureDir();
-      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+      writeFixture(store.getRoutesPath(), JSON.stringify(routes));
       store.loadRoutes();
 
       // Re-read the file directly; stale entries should still be on disk
@@ -242,7 +336,7 @@ describe("RouteStore", () => {
         { hostname: "dead.localhost", port: 4002, pid: deadPid },
       ];
       store.ensureDir();
-      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+      writeFixture(store.getRoutesPath(), JSON.stringify(routes));
       const events: string[] = [];
       // Watch the canonical spelling: Windows 8.3 short temp paths make
       // libuv's fs-event assert and abort the vitest worker.
@@ -252,10 +346,10 @@ describe("RouteStore", () => {
       try {
         store.loadRoutes(true);
         for (let attempt = 0; attempt < 20; attempt++) {
-          if (events.some((entry) => entry.startsWith("routes.json.tmp-"))) break;
+          if (events.some((entry) => entry.startsWith(".routes.json."))) break;
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
-        expect(events.some((entry) => entry.startsWith("routes.json.tmp-"))).toBe(true);
+        expect(events.some((entry) => entry.startsWith(".routes.json."))).toBe(true);
       } finally {
         watcher.close();
       }
@@ -300,14 +394,14 @@ describe("RouteStore", () => {
           "simulated rename failure"
         );
         for (let attempt = 0; attempt < 20; attempt++) {
-          if (events.some((entry) => entry.startsWith("routes.json.tmp-"))) break;
+          if (events.some((entry) => entry.startsWith(".routes.json."))) break;
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
-        expect(events.some((entry) => entry.startsWith("routes.json.tmp-"))).toBe(true);
+        expect(events.some((entry) => entry.startsWith(".routes.json."))).toBe(true);
         expect(fs.existsSync(store.getRoutesPath())).toBe(false);
-        expect(
-          fs.readdirSync(tmpDir).filter((entry) => entry.startsWith("routes.json.tmp-"))
-        ).toEqual([]);
+        expect(fs.readdirSync(tmpDir).filter((entry) => entry.startsWith(".routes.json."))).toEqual(
+          []
+        );
       } finally {
         watcher.close();
       }
@@ -788,7 +882,7 @@ describe("RouteStore", () => {
     it("handles stale lock by recovering and completing the operation", () => {
       store.ensureDir();
       const lockPath = path.join(tmpDir, "routes.lock");
-      fs.mkdirSync(lockPath);
+      fs.mkdirSync(lockPath, { mode: 0o700 });
       const staleTime = new Date(Date.now() - 11_000);
       fs.utimesSync(lockPath, staleTime, staleTime);
       expect(() => store.addRoute("test.localhost", 4001, process.pid)).not.toThrow();
@@ -869,7 +963,7 @@ describe("RouteStore", () => {
           [
             `const fs = require("fs");`,
             `const lockPath = ${JSON.stringify(lockPath)};`,
-            `fs.mkdirSync(lockPath, { recursive: true });`,
+            `fs.mkdirSync(lockPath, { recursive: true, mode: 0o700 });`,
             `console.log("holding");`,
             `setTimeout(() => { try { fs.rmSync(lockPath, { recursive: true }); } catch {} console.log("released"); }, ${holdMs});`,
           ].join("\n"),
@@ -1230,7 +1324,7 @@ describe.skipIf(process.platform === "win32")("orphaned routes", () => {
       ...overrides,
     };
     store.ensureDir();
-    fs.writeFileSync(store.getRoutesPath(), JSON.stringify([route]));
+    writeFixture(store.getRoutesPath(), JSON.stringify([route]));
     return route;
   }
 
@@ -1317,7 +1411,7 @@ describe.skipIf(process.platform === "win32")("orphaned routes", () => {
     it("keeps orphaned routes when asked, and strips their sharing once", () => {
       writeOrphan({ ngrokPid: 99_999_991, ngrokUrl: "https://x.ngrok.app" });
 
-      const first = store.pruneStaleRoutes({ keepOrphaned: true });
+      const first = store.pruneStaleRoutes({ keepOrphaned: true, cleanupSharing: () => true });
       expect(first.map((r) => r.ngrokPid)).toEqual([99_999_991]);
       expect(raw()).toHaveLength(1);
       expect(raw()[0].ngrokPid).toBeUndefined();
