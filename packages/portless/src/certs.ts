@@ -514,26 +514,30 @@ function generateServerCert(stateDir: string): { certPath: string; keyPath: stri
       crypto.randomUUID().replace(/-/g, "").slice(0, 16).toUpperCase() + "\n"
     );
   }
-  openssl([
-    "x509",
-    "-req",
-    "-sha256",
-    "-in",
-    csrPath,
-    "-CA",
-    caCertPath,
-    "-CAkey",
-    caKeyPath,
-    "-CAserial",
-    srlPath,
-    "-out",
-    serverCertPath,
-    ...backdatedNotBeforeArgs(),
-    "-days",
-    SERVER_VALIDITY_DAYS.toString(),
-    "-extfile",
-    extPath,
-  ]);
+  // Publish only after OpenSSL has updated the serial successfully.
+  try {
+    const signed = openssl([
+      "x509",
+      "-req",
+      "-sha256",
+      "-in",
+      csrPath,
+      "-CA",
+      caCertPath,
+      "-CAkey",
+      caKeyPath,
+      "-CAserial",
+      srlPath,
+      ...backdatedNotBeforeArgs(),
+      "-days",
+      SERVER_VALIDITY_DAYS.toString(),
+      "-extfile",
+      extPath,
+    ]);
+    fs.writeFileSync(serverCertPath, signed);
+  } finally {
+    fixOwnership(srlPath);
+  }
 
   // Clean up temporary files (keep ca.srl for serial number tracking)
   for (const tmp of [csrPath, extPath]) {
@@ -593,6 +597,9 @@ export function ensureCerts(stateDir: string): {
     !isCertSansComplete(serverCertPath)
   ) {
     generateServerCert(stateDir);
+  } else {
+    // Repair a serial left root-owned by an older privileged start.
+    fixOwnership(path.join(stateDir, "ca.srl"));
   }
 
   return {
@@ -1092,26 +1099,30 @@ async function generateHostCertAsync(
       crypto.randomUUID().replace(/-/g, "").slice(0, 16).toUpperCase() + "\n"
     );
   }
-  await opensslAsync([
-    "x509",
-    "-req",
-    "-sha256",
-    "-in",
-    csrPath,
-    "-CA",
-    caCertPath,
-    "-CAkey",
-    caKeyPath,
-    "-CAserial",
-    srlPath,
-    "-out",
-    certPath,
-    ...(await backdatedNotBeforeArgsAsync()),
-    "-days",
-    SERVER_VALIDITY_DAYS.toString(),
-    "-extfile",
-    extPath,
-  ]);
+  // Publish only after OpenSSL has updated the serial successfully.
+  try {
+    const signed = await opensslAsync([
+      "x509",
+      "-req",
+      "-sha256",
+      "-in",
+      csrPath,
+      "-CA",
+      caCertPath,
+      "-CAkey",
+      caKeyPath,
+      "-CAserial",
+      srlPath,
+      ...(await backdatedNotBeforeArgsAsync()),
+      "-days",
+      SERVER_VALIDITY_DAYS.toString(),
+      "-extfile",
+      extPath,
+    ]);
+    await fs.promises.writeFile(certPath, signed);
+  } finally {
+    fixOwnership(srlPath);
+  }
 
   // Clean up temporary files (keep ca.srl for serial number tracking)
   for (const tmp of [csrPath, extPath]) {

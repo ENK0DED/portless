@@ -372,6 +372,33 @@ describe("ensureCerts", () => {
     expect(fs.existsSync(srlPath)).toBe(true);
   });
 
+  it.skipIf(process.platform === "win32")(
+    "returns serial file ownership after server and SNI signing under sudo",
+    async () => {
+      vi.stubEnv("SUDO_UID", "1234");
+      vi.stubEnv("SUDO_GID", "5678");
+      const uid = vi.spyOn(process, "getuid").mockReturnValue(0);
+      const chown = vi.spyOn(fs, "chownSync").mockImplementation(() => {});
+      try {
+        const serial = path.join(tmpDir, "ca.srl");
+        const { certPath, keyPath } = ensureCerts(tmpDir);
+        expect(chown).toHaveBeenCalledWith(serial, 1234, 5678);
+        chown.mockClear();
+        ensureCerts(tmpDir);
+        expect(chown).toHaveBeenCalledWith(serial, 1234, 5678);
+        chown.mockClear();
+        const sni = createSNICallback(tmpDir, fs.readFileSync(certPath), fs.readFileSync(keyPath));
+        await new Promise<void>((resolve, reject) => {
+          sni("app.localhost", (err) => (err ? reject(err) : resolve()));
+        });
+        expect(chown).toHaveBeenCalledWith(serial, 1234, 5678);
+      } finally {
+        chown.mockRestore();
+        uid.mockRestore();
+      }
+    }
+  );
+
   it("reuses existing certs on second call", () => {
     const first = ensureCerts(tmpDir);
     expect(first.caGenerated).toBe(true);
@@ -490,6 +517,23 @@ describe("createSNICallback", () => {
     });
 
     expect(ctx).toBeDefined();
+  });
+
+  it("retries SNI after a failed serial update without caching partial output", async () => {
+    const sni = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const request = () =>
+      new Promise<void>((resolve, reject) => {
+        sni("retry.localhost", (err) => (err ? reject(err) : resolve()));
+      });
+    const serial = path.join(tmpDir, "ca.srl");
+    const previous = fs.readFileSync(serial);
+    const hostCert = path.join(tmpDir, "host-certs", "retry_localhost.pem");
+    fs.writeFileSync(serial, "invalid serial");
+    await expect(request()).rejects.toThrow("openssl failed");
+    expect(fs.existsSync(hostCert)).toBe(false);
+    fs.writeFileSync(serial, previous);
+    await request();
+    expect(fs.existsSync(hostCert)).toBe(true);
   });
 
   it("generates per-hostname cert for single-level subdomains", async () => {
