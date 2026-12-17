@@ -2054,7 +2054,8 @@ export function spawnCommand(
   commandArgs: string[],
   options?: {
     env?: NodeJS.ProcessEnv;
-    onCleanup?: () => void;
+    onCleanup?: () => void | Promise<void>;
+    noStdin?: boolean;
     /**
      * Awaited after the command exits on its own (not after a signal), before
      * cleanup runs and the process exits. Best-effort: failures are ignored.
@@ -2092,13 +2093,19 @@ export function spawnCommand(
   // On Unix, spawn detached so the child gets its own process group. This
   // lets us kill the entire tree (shell + grandchild dev server) with a
   // single process.kill(-pid, signal) instead of only the immediate child.
+  const stdio: ["ignore" | "inherit", "inherit", "inherit"] = [
+    options?.noStdin ? "ignore" : "inherit",
+    "inherit",
+    "inherit",
+  ];
   let child: ReturnType<typeof spawn>;
   if (isWindows) {
     const resolved = resolveWindowsExecutable(commandArgs[0]!, env.PATH ?? "");
     if (resolved === null) {
       console.error(`Failed to run command: "${commandArgs[0]}" not found in PATH`);
       console.error(`Is "${commandArgs[0]}" installed and in your PATH?`);
-      process.exit(1);
+      void Promise.resolve(options?.onCleanup?.()).finally(() => process.exit(1));
+      return;
     }
 
     const ext = path.extname(resolved).toLowerCase();
@@ -2106,19 +2113,19 @@ export function spawnCommand(
       const cmdline =
         '"' + [cmdEscapeCommand(resolved), ...commandArgs.slice(1).map(cmdEscape)].join(" ") + '"';
       child = spawn("cmd.exe", ["/d", "/v:off", "/s", "/c", cmdline], {
-        stdio: "inherit",
+        stdio,
         env,
         windowsVerbatimArguments: true,
       });
     } else {
       child = spawn(resolved, commandArgs.slice(1), {
-        stdio: "inherit",
+        stdio,
         env,
       });
     }
   } else {
     child = spawn("/bin/sh", ["-c", commandArgs.map(shellEscape).join(" ")], {
-      stdio: "inherit",
+      stdio,
       env,
       detached: true,
     });
@@ -2139,17 +2146,30 @@ export function spawnCommand(
     if (graceTimer) clearTimeout(graceTimer);
     if (forceTimer) clearTimeout(forceTimer);
     if (shutdownPoll) clearInterval(shutdownPoll);
-    process.removeListener("SIGHUP", onSigHup);
-    process.removeListener("SIGINT", onSigInt);
-    process.removeListener("SIGTERM", onSigTerm);
-    options?.onCleanup?.();
   };
+
+  function awaitCleanup(code: number) {
+    // Keep signal handlers installed until the owned routes and providers are released.
+    const timeout = setTimeout(() => process.exit(code), COMMAND_SHUTDOWN_FORCE_MS);
+    Promise.resolve()
+      .then(() => options?.onCleanup?.())
+      .catch((error: unknown) => {
+        console.warn("Cleanup failed:", error);
+      })
+      .finally(() => {
+        clearTimeout(timeout);
+        process.removeListener("SIGHUP", onSigHup);
+        process.removeListener("SIGINT", onSigInt);
+        process.removeListener("SIGTERM", onSigTerm);
+        process.exit(code);
+      });
+  }
 
   const finish = (code: number) => {
     if (exiting) return;
     exiting = true;
     cleanup();
-    process.exit(code);
+    awaitCleanup(code);
   };
 
   const finishShutdownIfComplete = () => {
@@ -2158,6 +2178,7 @@ export function spawnCommand(
   };
 
   const handleSignal = (signal: NodeJS.Signals) => {
+    if (exiting) return;
     if (shutdownSignal) {
       if (child.pid) trackProcessTree(child.pid, trackedProcesses);
       signalTrackedProcesses(trackedProcesses, signal);
@@ -2189,7 +2210,9 @@ export function spawnCommand(
   process.on("SIGTERM", onSigTerm);
 
   child.on("error", (err) => {
-    if (exiting || shutdownSignal) return;
+    if (exiting) return;
+    childExited = true;
+    if (shutdownSignal) return finishShutdownIfComplete();
     console.error(`Failed to run command: ${err.message}`);
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       console.error(`Is "${commandArgs[0]}" installed and in your PATH?`);
@@ -2217,7 +2240,9 @@ export function spawnCommand(
       .catch(() => {
         // Exit hooks are best-effort.
       })
-      .finally(() => finish(code ?? 1));
+      .finally(() =>
+        finish(shutdownSignal ? 128 + (SIGNAL_CODES[shutdownSignal] || 15) : (code ?? 1))
+      );
   });
 }
 
