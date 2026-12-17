@@ -27,7 +27,7 @@ export function normalizeTlds(tlds: readonly string[]): string[] {
   return [...new Set(tlds.length > 0 ? tlds : [DEFAULT_TLD])];
 }
 
-function mergeLanTlds(tlds: readonly string[]): string[] {
+export function mergeLanTlds(tlds: readonly string[]): string[] {
   const normalized = normalizeTlds(tlds);
   return normalized.includes("local") ? normalized : [...normalized, "local"];
 }

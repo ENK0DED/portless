@@ -13,6 +13,7 @@ vi.mock("node:fs", async (importOriginal) => {
   return {
     ...mod,
     chmodSync: vi.fn(),
+    realpathSync: vi.fn(mod.realpathSync),
     existsSync: vi.fn(mod.existsSync),
     mkdirSync: vi.fn(),
     readFileSync: vi.fn(mod.readFileSync),
@@ -20,6 +21,12 @@ vi.mock("node:fs", async (importOriginal) => {
     writeFileSync: vi.fn(),
   };
 });
+
+vi.mock("./state-dir.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./state-dir.js")>()),
+  requireStateDir: vi.fn(),
+}));
+import { requireStateDir } from "./state-dir.js";
 
 vi.mock("./certs.js", () => ({
   ensureCerts: vi.fn(() => ({
@@ -66,7 +73,18 @@ const { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await imp
 const { isMdnsSupported } = await import("./mdns.js");
 const { findUserWritableLocation, resolveOpensslBinary } = await import("./openssl-path.js");
 const { discoverState, isProxyRunning } = await import("./cli-utils.js");
-const actualCliUtils = await vi.importActual<typeof import("./cli-utils.js")>("./cli-utils.js");
+beforeEach(() => {
+  vi.mocked(discoverState).mockResolvedValue({
+    dir: "/tmp/portless-mock",
+    tls: true,
+    port: 443,
+    lanMode: false,
+    lanIp: null,
+    tld: "localhost",
+    tlds: ["localhost"],
+  });
+  vi.mocked(isProxyRunning).mockResolvedValue(false);
+});
 
 const originalPlatform = process.platform;
 const originalGetuid = process.getuid;
@@ -106,9 +124,8 @@ afterEach(() => {
   vi.mocked(findUserWritableLocation).mockReturnValue(null);
   delete process.env.PORTLESS_SERVICE_OPENSSL;
   vi.mocked(discoverState).mockReset();
-  vi.mocked(discoverState).mockImplementation(actualCliUtils.discoverState);
+
   vi.mocked(isProxyRunning).mockReset();
-  vi.mocked(isProxyRunning).mockImplementation(actualCliUtils.isProxyRunning);
 });
 
 describe("buildServiceSpec", () => {
@@ -176,6 +193,51 @@ describe("buildServiceSpec", () => {
     );
     expect(spec.unit).toContain("WantedBy=multi-user.target");
   });
+
+  it("uses the user manager and pins executables when Node lives under home", () => {
+    const spec = buildServiceSpec({
+      platform: "linux",
+      nodePath: "/home/alice/.local/bin/node",
+      entryScript: "/home/alice/.local/bin/portless",
+      userHome: "/home/alice",
+      uid: "1000",
+      xdgConfigHome: "/home/alice/config",
+      opensslPath: "/usr/bin/openssl",
+    });
+    if (spec.platform !== "linux") throw new Error("Expected Linux");
+    expect(spec.scope).toBe("user");
+    expect(spec.unitPath).toBe("/home/alice/config/systemd/user/portless.service");
+    expect(spec.unit).toContain("WantedBy=default.target");
+    expect(spec.unit).toContain("StartLimitBurst=5");
+    expect(spec.unit).toContain('PORTLESS_IDLE_EXIT="0"');
+    expect(spec.unit).not.toContain("SUDO_UID");
+    expect(spec.execStart[0]).toBe("/home/alice/.local/bin/node");
+    expect(spec.unit).toContain('PORTLESS_SERVICE_OPENSSL="/usr/bin/openssl"');
+  });
+  it.each([true, false])(
+    "pins Homebrew opt only for an identical resolved executable (%s)",
+    async (same) => {
+      const fs = await import("node:fs");
+      const nodePath = "/opt/homebrew/Cellar/node/24/bin/node";
+      const opt = "/opt/homebrew/opt/node/bin/node";
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(fs.realpathSync).mockImplementation((p) =>
+        String(p) === opt && same ? nodePath : String(p)
+      );
+      try {
+        const spec = buildServiceSpec({
+          platform: "darwin",
+          nodePath,
+          entryScript: "/opt/portless/cli.js",
+          userHome: "/Users/alice",
+        });
+        if (spec.platform !== "darwin") throw new Error("Expected macOS");
+        expect(spec.programArguments[0]).toBe(same ? opt : nodePath);
+      } finally {
+        vi.mocked(fs.realpathSync).mockRestore();
+      }
+    }
+  );
 
   it("builds a Windows startup task for the HTTPS proxy", () => {
     const spec = buildServiceSpec({
@@ -542,7 +604,7 @@ describe("tryUninstallService", () => {
 
   it("marks installed services that need elevation", () => {
     setPlatform("linux");
-    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(existsSync).mockImplementation((p) => p === "/etc/systemd/system/portless.service");
     vi.mocked(rmSync).mockImplementation(() => {
       const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
       err.code = "EACCES";
@@ -1054,7 +1116,7 @@ describe("handleService", () => {
       .mock.calls.find(([file]) => file === "/etc/systemd/system/portless.service");
     const unit = String(unitWrite?.[1] ?? "");
 
-    expect(mkdirSync).toHaveBeenCalledWith(stateDir, { recursive: true });
+    expect(requireStateDir).toHaveBeenCalledWith(stateDir);
     expect(unit).toContain(`Environment=PORTLESS_STATE_DIR="${systemdStateDir}"`);
     expect(unit).toContain(`"--cert" "${systemdCertPath}" "--key" "${systemdKeyPath}"`);
   });
@@ -1118,6 +1180,7 @@ describe("handleService", () => {
         nodePath,
         entryScript: "/fake/cli.js",
         userHome: "/home/alice",
+        uid: "0",
         installConfig: { stateDir: "/srv/portless", proxyPort: 8443, useHttps: false },
       });
       if (installedSpec.platform !== "linux") throw new Error("Expected Linux service spec");

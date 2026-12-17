@@ -11,6 +11,7 @@ import {
 } from "./openssl-path.js";
 import {
   buildProxyStartConfig,
+  canBindWithoutRoot,
   DEFAULT_TLD,
   discoverState,
   getProtocolPort,
@@ -20,7 +21,9 @@ import {
   SUFFIX_ENV,
 } from "./cli-utils.js";
 import { isMdnsSupported } from "./mdns.js";
-import { fixOwnership, parsePort, resolveUserHome } from "./utils.js";
+import { requireStateDir } from "./state-dir.js";
+import { resolveProxyConfig, normalizeTlds, primaryTld, mergeLanTlds } from "./proxy-mode.js";
+import { parsePort, resolveUserHome } from "./utils.js";
 
 const DEFAULT_SERVICE_PORT = getProtocolPort(true);
 const SERVICE_LABEL = "sh.portless.proxy";
@@ -31,18 +34,7 @@ const SERVICE_ENV_KEYS = new Set(["PORTLESS_SYNC_HOSTS"]);
 
 type SupportedPlatform = "darwin" | "linux" | "win32";
 
-function normalizeTlds(tlds: readonly string[]): string[] {
-  return [...new Set(tlds.length > 0 ? tlds : [DEFAULT_TLD])];
-}
-
-function mergeLanTlds(tlds: readonly string[]): string[] {
-  const normalized = normalizeTlds(tlds);
-  return normalized.includes("local") ? normalized : [...normalized, "local"];
-}
-
-function primaryTld(tlds: readonly string[]): string {
-  return tlds[0] ?? DEFAULT_TLD;
-}
+type LinuxServiceScope = "system" | "user";
 
 function formatTldList(tlds: readonly string[]): string {
   return tlds.map((tld) => `.${tld}`).join(", ");
@@ -64,6 +56,7 @@ type UserContext = {
   uid?: string;
   gid?: string;
   username?: string;
+  xdgConfigHome?: string;
 };
 
 type ServiceContext = {
@@ -127,6 +120,7 @@ export type ServiceSpec =
     }
   | {
       platform: "linux";
+      scope: LinuxServiceScope;
       serviceName: string;
       unitPath: string;
       unit: string;
@@ -417,22 +411,25 @@ function parseServiceInstallConfig(
     throw new Error("--cert and --key must be used together.");
   }
 
-  // Match proxy start: unprivileged mode serves plain HTTP on 80 unless
-  // HTTPS was asked for.
-  if (config.unprivileged && !httpsExplicit) {
-    config.useHttps = false;
-  }
-
+  Object.assign(
+    config,
+    resolveProxyConfig({
+      ...config,
+      defaultTlds: [DEFAULT_TLD],
+      persistedLanMode: false,
+      explicit: {
+        lanMode: true,
+        lanIp: config.lanIpExplicit,
+        useHttps: httpsExplicit,
+        customCert: !!config.customCertPath,
+        tld: config.tldsExplicit,
+        useWildcard: true,
+        unprivileged: true,
+      },
+    })
+  );
   if (!env.PORTLESS_PORT && !tokens.includes("--port") && !tokens.includes("-p")) {
     config.proxyPort = getProtocolPort(config.useHttps);
-  }
-
-  if (!config.lanMode) {
-    config.lanIp = null;
-    config.lanIpExplicit = false;
-  } else {
-    config.tlds = config.tldsExplicit ? mergeLanTlds(config.tlds) : ["local"];
-    config.tld = primaryTld(config.tlds);
   }
 
   return config;
@@ -455,6 +452,7 @@ function resolveUserContext(platform: SupportedPlatform): UserContext {
   const userInfo = os.userInfo();
   return {
     home: os.homedir(),
+    xdgConfigHome: process.env.XDG_CONFIG_HOME,
     uid: process.getuid?.()?.toString(),
     gid: process.getgid?.()?.toString(),
     username: userInfo.username,
@@ -482,7 +480,90 @@ function buildProxyCommand(entryScript: string, serviceConfig: ServiceInstallCon
   return [entryScript, "proxy", "start", ...proxyConfig.args];
 }
 
-function buildServiceEnv(ctx: ServiceContext): Record<string, string> {
+function realPathOrNull(value: string): string | null {
+  try {
+    return fs.realpathSync(value);
+  } catch {
+    return null;
+  }
+}
+
+function isPathInside(targetPath: string, parentDir: string): boolean {
+  if (!targetPath || !parentDir) return false;
+  const isContained = (target: string, parent: string): boolean => {
+    const relative = path.posix.relative(path.posix.resolve(parent), path.posix.resolve(target));
+    return (
+      relative !== "" &&
+      relative !== ".." &&
+      !relative.startsWith("../") &&
+      !path.posix.isAbsolute(relative)
+    );
+  };
+  if (isContained(targetPath, parentDir)) return true;
+  const realTarget = realPathOrNull(targetPath);
+  const realParent = realPathOrNull(parentDir);
+  return realTarget !== null && realParent !== null && isContained(realTarget, realParent);
+}
+
+function selectLinuxServiceScope(ctx: {
+  nodePath: string;
+  userHome: string;
+  uid?: string;
+  username?: string;
+}): LinuxServiceScope {
+  if (ctx.uid === "0" || ctx.username === "root" || path.posix.resolve(ctx.userHome) === "/root") {
+    return "system";
+  }
+  return isPathInside(ctx.nodePath, ctx.userHome) ? "user" : "system";
+}
+
+function linuxUnitPath(scope: LinuxServiceScope, userHome: string, xdgConfigHome?: string): string {
+  if (scope === "system") return `/etc/systemd/system/${SYSTEMD_SERVICE}`;
+  const configRoot =
+    xdgConfigHome && path.posix.isAbsolute(xdgConfigHome)
+      ? xdgConfigHome
+      : path.posix.join(userHome, ".config");
+  return path.posix.join(configRoot, "systemd", "user", SYSTEMD_SERVICE);
+}
+
+function systemctlArgs(scope: LinuxServiceScope, args: string[]): string[] {
+  return scope === "user" ? ["--user", ...args] : args;
+}
+
+function findInstalledLinuxScopes(
+  preferred: LinuxServiceScope,
+  userHome: string,
+  xdgConfigHome?: string
+): LinuxServiceScope[] {
+  const scopes: LinuxServiceScope[] = [preferred, preferred === "user" ? "system" : "user"];
+  return scopes.filter((scope) => fs.existsSync(linuxUnitPath(scope, userHome, xdgConfigHome)));
+}
+
+function warnAboutLinuxUnit(scope: LinuxServiceScope, unitPath: string): void {
+  const message =
+    scope === "system"
+      ? `A root systemd unit already exists at ${unitPath}. Remove it with \`sudo portless service uninstall\` to avoid port conflicts.`
+      : `A systemd user unit already exists at ${unitPath}. Remove it with \`portless service uninstall\` (without sudo) to avoid port conflicts.`;
+  console.warn(colors.yellow(message));
+}
+
+/** Uses an existing Homebrew opt path unless it points to a different keg. */
+function resolveHomebrewStablePath(targetPath: string): string {
+  if (!path.posix.isAbsolute(targetPath)) return targetPath;
+  const resolved = path.posix.resolve(targetPath);
+  const match = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/(.+)$/.exec(resolved);
+  if (!match) return targetPath;
+  const optPath = path.posix.join(match[1] || "/", "opt", match[2], match[3]);
+  if (!fs.existsSync(optPath)) return targetPath;
+  const optReal = realPathOrNull(optPath);
+  const targetReal = realPathOrNull(resolved);
+  if (optReal === null || targetReal === null || optReal !== targetReal) {
+    return targetPath;
+  }
+  return optPath;
+}
+
+function buildServiceEnv(ctx: ServiceContext, scope?: LinuxServiceScope): Record<string, string> {
   const env: Record<string, string> = {
     PORTLESS_STATE_DIR: ctx.stateDir,
     PORTLESS_PORT: ctx.config.proxyPort.toString(),
@@ -491,6 +572,7 @@ function buildServiceEnv(ctx: ServiceContext): Record<string, string> {
     PORTLESS_WILDCARD: ctx.config.useWildcard ? "1" : "0",
     PORTLESS_UNPRIVILEGED: ctx.config.unprivileged ? "1" : "0",
     ...ctx.config.extraEnv,
+    PORTLESS_IDLE_EXIT: "0",
   };
 
   if (ctx.config.lanMode && ctx.config.lanIpExplicit && ctx.config.lanIp) {
@@ -512,8 +594,8 @@ function buildServiceEnv(ctx: ServiceContext): Record<string, string> {
     env.PATH = ctx.pathEnv;
   } else {
     env.HOME = ctx.user.home;
-    if (ctx.user.uid) env.SUDO_UID = ctx.user.uid;
-    if (ctx.user.gid) env.SUDO_GID = ctx.user.gid;
+    if (scope !== "user" && ctx.user.uid) env.SUDO_UID = ctx.user.uid;
+    if (scope !== "user" && ctx.user.gid) env.SUDO_GID = ctx.user.gid;
   }
 
   return env;
@@ -553,6 +635,8 @@ ${envEntries}
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ThrottleInterval</key>
+  <integer>12</integer>
   <key>StandardOutPath</key>
   <string>${xmlEscape(path.posix.join(ctx.stateDir, "service.log"))}</string>
   <key>StandardErrorPath</key>
@@ -562,16 +646,24 @@ ${envEntries}
 `;
 }
 
-function buildSystemdUnit(ctx: ServiceContext, execStart: string[]): string {
-  const env = buildServiceEnv(ctx);
+function buildSystemdUnit(
+  ctx: ServiceContext,
+  execStart: string[],
+  scope: LinuxServiceScope
+): string {
+  const env = buildServiceEnv(ctx, scope);
   const envLines = Object.entries(env)
     .map(([key, value]) => `Environment=${key}=${systemdEscape(value)}`)
     .join("\n");
 
+  const networkTargets =
+    scope === "system" ? "After=network-online.target\nWants=network-online.target\n" : "";
+  const wantedBy = scope === "user" ? "default.target" : "multi-user.target";
+
   return `[Unit]
 Description=Portless HTTPS proxy
-After=network-online.target
-Wants=network-online.target
+${networkTargets}StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -584,7 +676,7 @@ KillSignal=SIGTERM
 TimeoutStopSec=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=${wantedBy}
 `;
 }
 
@@ -648,6 +740,7 @@ export function buildServiceSpec(options: {
   uid?: string;
   gid?: string;
   username?: string;
+  xdgConfigHome?: string;
   stateDir?: string;
   pathEnv?: string;
   opensslPath?: string;
@@ -696,6 +789,11 @@ export function buildServiceSpec(options: {
     programData: options.programData || "C:\\ProgramData",
     config: normalizedConfig,
   };
+  if (ctx.platform === "darwin") {
+    ctx.nodePath = resolveHomebrewStablePath(ctx.nodePath);
+    ctx.entryScript = resolveHomebrewStablePath(ctx.entryScript);
+    if (ctx.opensslPath) ctx.opensslPath = resolveHomebrewStablePath(ctx.opensslPath);
+  }
   const proxyCommand = buildProxyCommand(ctx.entryScript, ctx.config);
 
   if (ctx.platform === "darwin") {
@@ -712,12 +810,19 @@ export function buildServiceSpec(options: {
   }
 
   if (ctx.platform === "linux") {
+    const scope = selectLinuxServiceScope({
+      nodePath: ctx.nodePath,
+      userHome: ctx.user.home,
+      uid: ctx.user.uid,
+      username: ctx.user.username,
+    });
     const execStart = [ctx.nodePath, ...proxyCommand];
     return {
       platform: "linux",
       serviceName: SYSTEMD_SERVICE,
-      unitPath: `/etc/systemd/system/${SYSTEMD_SERVICE}`,
-      unit: buildSystemdUnit(ctx, execStart),
+      scope,
+      unitPath: linuxUnitPath(scope, ctx.user.home, options.xdgConfigHome),
+      unit: buildSystemdUnit(ctx, execStart, scope),
       stateDir: ctx.stateDir,
       config: ctx.config,
       execStart,
@@ -765,7 +870,7 @@ function currentServiceSpec(
     stateDir,
     extraEnv: collectServiceExtraEnv(process.env),
   };
-  return buildServiceSpec({
+  const spec = buildServiceSpec({
     platform: process.platform,
     nodePath: process.execPath,
     entryScript,
@@ -773,12 +878,20 @@ function currentServiceSpec(
     uid: user.uid,
     gid: user.gid,
     username: user.username,
+    xdgConfigHome: user.xdgConfigHome,
     stateDir,
     pathEnv: process.env.PATH,
     opensslPath,
     programData: process.env.ProgramData,
     installConfig: config,
   });
+  if (!installConfig && spec.platform === "linux") {
+    const preferred = process.getuid?.() === 0 ? "system" : spec.scope;
+    const scope =
+      findInstalledLinuxScopes(preferred, user.home, user.xdgConfigHome)[0] ?? preferred;
+    return { ...spec, scope, unitPath: linuxUnitPath(scope, user.home, user.xdgConfigHome) };
+  }
+  return spec;
 }
 
 type InstalledServiceSnapshot = {
@@ -1083,14 +1196,9 @@ async function stopExistingProxy(
   }
 }
 
-function prepareServiceState(stateDir: string): void {
-  fs.mkdirSync(stateDir, { recursive: true });
-  fixOwnership(stateDir);
-}
-
-function prepareTrust(stateDir: string): void {
+function prepareTrust(stateDir: string, tlds: readonly string[]): void {
   try {
-    ensureCerts(stateDir);
+    ensureCerts(stateDir, tlds);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
@@ -1149,17 +1257,35 @@ async function installService(
 ): Promise<void> {
   const installConfig = normalizeServiceInstallPaths(parseServiceInstallConfig(args));
   ensureServiceConfigSupported(installConfig);
-  requireUnixElevation([entryScript, ...args], runner);
-  const opensslPath = resolveOpensslBinary();
-  warnIfOpensslUserWritable(opensslPath);
+  const candidate = currentServiceSpec(entryScript, installConfig);
+  const userService = candidate.platform === "linux" && candidate.scope === "user";
+  if (userService) {
+    if (process.getuid?.() === 0)
+      throw new Error(
+        "A home installation needs a systemd user unit. Run portless service install without sudo."
+      );
+    const bind = canBindWithoutRoot(installConfig.proxyPort);
+    if (!bind.ok)
+      throw new Error(
+        "Cannot bind this port as a systemd user service. " + bind.reason + " Try --port 8443."
+      );
+    if (installConfig.extraEnv.PORTLESS_SYNC_HOSTS === undefined)
+      installConfig.extraEnv.PORTLESS_SYNC_HOSTS = "0";
+  } else {
+    requireUnixElevation([entryScript, ...args], runner);
+  }
+  const resolved = resolveOpensslBinary();
+  const opensslPath =
+    process.platform === "darwin" ? resolveHomebrewStablePath(resolved) : resolved;
+  if (!userService) warnIfOpensslUserWritable(opensslPath);
   // Certificate generation during this install must use the same binary the
   // service will be pinned to.
   process.env[SERVICE_OPENSSL_ENV] = opensslPath;
   const spec = currentServiceSpec(entryScript, installConfig, opensslPath);
-  prepareServiceState(spec.stateDir);
+  requireStateDir(spec.stateDir);
 
   if (spec.config.useHttps && !spec.config.customCertPath) {
-    prepareTrust(spec.stateDir);
+    prepareTrust(spec.stateDir, spec.config.tlds);
   }
 
   if (spec.platform === "darwin") {
@@ -1172,13 +1298,33 @@ async function installService(
     runRequired(runner, "launchctl", ["enable", `system/${spec.label}`]);
     runRequired(runner, "launchctl", ["kickstart", "-k", `system/${spec.label}`]);
   } else if (spec.platform === "linux") {
-    runOptional(runner, "systemctl", ["disable", "--now", spec.serviceName]);
+    const user = resolveUserContext("linux");
+    const other = spec.scope === "user" ? "system" : "user";
+    const otherUnitPath = linuxUnitPath(other, user.home, user.xdgConfigHome);
+    if (fs.existsSync(otherUnitPath)) warnAboutLinuxUnit(other, otherUnitPath);
+    runOptional(
+      runner,
+      "systemctl",
+      systemctlArgs(spec.scope, ["disable", "--now", spec.serviceName])
+    );
     await stopExistingProxy(entryScript, runner, spec.config.proxyPort);
+    if (spec.scope === "user") fs.mkdirSync(path.dirname(spec.unitPath), { recursive: true });
     fs.writeFileSync(spec.unitPath, spec.unit);
     fs.chmodSync(spec.unitPath, 0o644);
-    runRequired(runner, "systemctl", ["daemon-reload"]);
-    runRequired(runner, "systemctl", ["enable", spec.serviceName]);
-    runRequired(runner, "systemctl", ["restart", spec.serviceName]);
+    runRequired(runner, "systemctl", systemctlArgs(spec.scope, ["daemon-reload"]));
+    runRequired(runner, "systemctl", systemctlArgs(spec.scope, ["enable", spec.serviceName]));
+    runRequired(runner, "systemctl", systemctlArgs(spec.scope, ["restart", spec.serviceName]));
+    if (
+      spec.scope === "user" &&
+      user.username &&
+      !fs.existsSync(`/var/lib/systemd/linger/${user.username}`)
+    ) {
+      console.log(
+        colors.gray(
+          `User services start at login. Run \`loginctl enable-linger ${user.username}\` to start at boot before login.`
+        )
+      );
+    }
   } else {
     fs.mkdirSync(spec.scriptDir, { recursive: true });
     fs.writeFileSync(spec.scriptPath, spec.script);
@@ -1195,16 +1341,25 @@ async function installService(
 }
 
 async function uninstallService(entryScript: string, runner: CommandRunner): Promise<void> {
-  requireUnixElevation([entryScript, "service", "uninstall"], runner);
   const spec = currentServiceSpec(entryScript);
+  if (spec.platform === "linux" && spec.scope === "user") {
+    if (process.getuid?.() === 0)
+      throw new Error("Run portless service uninstall without sudo for a user unit.");
+  } else {
+    requireUnixElevation([entryScript, "service", "uninstall"], runner);
+  }
 
   if (spec.platform === "darwin") {
     runOptional(runner, "launchctl", ["bootout", "system", spec.plistPath]);
     fs.rmSync(spec.plistPath, { force: true });
   } else if (spec.platform === "linux") {
-    runOptional(runner, "systemctl", ["disable", "--now", spec.serviceName]);
+    runOptional(
+      runner,
+      "systemctl",
+      systemctlArgs(spec.scope, ["disable", "--now", spec.serviceName])
+    );
     fs.rmSync(spec.unitPath, { force: true });
-    runOptional(runner, "systemctl", ["daemon-reload"]);
+    runOptional(runner, "systemctl", systemctlArgs(spec.scope, ["daemon-reload"]));
   } else {
     runOptional(runner, "schtasks", ["/End", "/TN", spec.taskName]);
     runOptional(runner, "schtasks", spec.deleteArgs);
@@ -1224,6 +1379,7 @@ export function tryUninstallService(
   runner: CommandRunner = defaultRunner
 ): ServiceUninstallResult {
   let installed = false;
+  let userUnit = false;
   try {
     const spec = currentServiceSpec(entryScript);
 
@@ -1233,11 +1389,18 @@ export function tryUninstallService(
       runOptional(runner, "launchctl", ["bootout", "system", spec.plistPath]);
       fs.rmSync(spec.plistPath, { force: true });
     } else if (spec.platform === "linux") {
+      userUnit = spec.scope === "user";
       installed = fs.existsSync(spec.unitPath);
+      if (installed && userUnit && process.getuid?.() === 0)
+        throw new Error("Run portless service uninstall without sudo for a user unit.");
       if (!installed) return { removed: false, installed: false };
-      runOptional(runner, "systemctl", ["disable", "--now", spec.serviceName]);
+      runOptional(
+        runner,
+        "systemctl",
+        systemctlArgs(spec.scope, ["disable", "--now", spec.serviceName])
+      );
       fs.rmSync(spec.unitPath, { force: true });
-      runOptional(runner, "systemctl", ["daemon-reload"]);
+      runOptional(runner, "systemctl", systemctlArgs(spec.scope, ["daemon-reload"]));
     } else {
       const query = runner("schtasks", ["/Query", "/TN", spec.taskName, "/FO", "LIST"]);
       installed = query.status === 0;
@@ -1253,7 +1416,7 @@ export function tryUninstallService(
       removed: false,
       installed,
       error: err instanceof Error ? err.message : String(err),
-      needsElevation: installed && isPermissionError(err),
+      needsElevation: installed && !userUnit && isPermissionError(err),
     };
   }
 }
@@ -1290,8 +1453,11 @@ async function getServiceStatus(
   }
 
   if (spec.platform === "linux") {
-    const enabled = runner("systemctl", ["is-enabled", spec.serviceName]);
-    const active = runner("systemctl", ["is-active", spec.serviceName]);
+    const enabled = runner(
+      "systemctl",
+      systemctlArgs(spec.scope, ["is-enabled", spec.serviceName])
+    );
+    const active = runner("systemctl", systemctlArgs(spec.scope, ["is-active", spec.serviceName]));
     const installed = enabled.status === 0 || active.status === 0 || fs.existsSync(spec.unitPath);
     const activeText = (active.stdout || "").trim();
     return {
@@ -1375,7 +1541,9 @@ ${colors.bold("Install options:")}
 ${colors.bold("Notes:")}
   The service uses the default clean URL mode unless options or PORTLESS_*
   environment variables are provided during install.
-  macOS and Linux install a root-owned service so port 443 can bind at boot.
+  macOS and system-wide Linux installations use a root-owned service.
+  Linux Node installations under your home use a systemd user unit at login.
+  Choose a port the user can bind. Idle exit is disabled for installed services.
   Windows installs a Task Scheduler startup task that runs as SYSTEM.
 `);
 }
