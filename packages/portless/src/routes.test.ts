@@ -989,6 +989,17 @@ describe("RouteStore", () => {
     }, 10_000);
   });
 
+  it("ignores late sharing updates after a retired owner has been replaced", () => {
+    store.addRoute("share.test", 4200, process.pid);
+    store.updateRoute("share.test", { tailscaleHttpsPort: 443 }, { ownerPid: process.pid });
+    store.retireRoute("share.test", process.pid);
+    store.addRoute("share.test", 4201, process.ppid);
+    store.updateRoute("share.test", { tailscaleHttpsPort: 8443 }, { ownerPid: process.pid });
+    expect(store.loadRoutes()).toMatchObject([{ port: 4201 }]);
+    expect(store.loadRoutes()[0].tailscaleHttpsPort).toBeUndefined();
+    expect(store.loadRoutesRaw().find((r) => r.retired)?.tailscaleHttpsPort).toBe(443);
+  });
+
   describe("tailscale metadata", () => {
     it("persists and loads tailscale fields via updateRoute", () => {
       store.addRoute("myapp.localhost", 4123, process.pid);

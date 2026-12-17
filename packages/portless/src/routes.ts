@@ -117,6 +117,8 @@ interface AddRouteOptions {
 }
 
 interface RouteKeyOptions {
+  /** Ignore metadata from a launcher displaced by a more recent registration. */
+  ownerPid?: number;
   pathPrefix?: string;
   /** When set, only the multiplexed member with this label is targeted. */
   label?: string;
@@ -731,7 +733,9 @@ export class RouteStore {
       const label = normalizeLabel(options.label);
       const route = routes.find(
         (r) =>
-          routeMatchesKey(r, hostname, pathPrefix) && (label === undefined || r.label === label)
+          routeMatchesKey(r, hostname, pathPrefix) &&
+          (options.ownerPid === undefined || options.ownerPid === r.pid) &&
+          (label === undefined || r.label === label)
       );
       if (!route) return;
       if ("childPgid" in fields) {
