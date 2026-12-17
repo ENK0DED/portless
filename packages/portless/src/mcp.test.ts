@@ -496,6 +496,9 @@ function cliHelp(...args: string[]): string[] {
     timeout: 10_000,
     env,
   });
+  expect(res.error).toBeUndefined();
+  expect(res.status, res.stderr).toBe(0);
+  expect(res.stdout.trim()).not.toBe("");
   return res.stdout.split("\n").map((line) => line.trim());
 }
 
@@ -503,8 +506,11 @@ describe("CLI coverage", () => {
   it("maps every command in portless --help to a tool or an omission", () => {
     const help = cliHelp();
     const start = help.indexOf("Usage:");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const end = help.indexOf("", start);
+    expect(end).toBeGreaterThan(start + 1);
     const tools = new Set(CHILD_TOOLS.map((t) => ["portless", ...commandOf(t)].join(" ")));
-    for (const line of help.slice(start + 1, help.indexOf("", start))) {
+    for (const line of help.slice(start + 1, end)) {
       const command = ["portless", ...commandWords(line.split(/\s+/).slice(1))].join(" ");
       expect(
         tools.has(command) || command in OMITTED_COMMANDS,
@@ -513,40 +519,38 @@ describe("CLI coverage", () => {
     }
   });
 
-  it("types or deliberately rejects every flag a tool's --help lists", () => {
-    const pages = new Map<string, ToolDef[]>();
-    for (const tool of CHILD_TOOLS) {
-      const [page] = commandOf(tool);
-      if (!page.startsWith("-")) pages.set(page, [...(pages.get(page) ?? []), tool]);
-    }
-    for (const [page, tools] of pages) {
-      for (const line of cliHelp(page)) {
-        const words = line.startsWith("portless ") ? commandWords(line.split(/\s+/).slice(1)) : [];
-        const owner = line.startsWith("-")
-          ? tools.length === 1
-            ? tools[0]
-            : undefined
-          : tools
-              .filter((t) => commandOf(t).every((word, i) => words[i] === word))
-              .sort((a, b) => commandOf(b).length - commandOf(a).length)[0];
-        if (!owner) continue;
-        const emitted = buildArgv(owner.name, sampleArgs(owner, false));
-        for (const flag of line.match(/(?<=^|\s)(-p|--[a-z][a-z-]*)\b/g) ?? []) {
-          if (flag === "--help" || emitted.includes(flag)) continue;
-          if (OMITTED_FLAGS[owner.name]?.[flag]) continue;
-          expect(
-            () => buildArgv(owner.name, { ...sampleArgs(owner, true), extraArgs: [flag] }),
-            `"${flag}" is in "portless ${page} --help" but the ${owner.name} tool does not handle it. Type it in mcp.ts or reject it.`
-          ).toThrow();
-        }
+  const pages = new Map<string, ToolDef[]>();
+  for (const tool of CHILD_TOOLS) {
+    const [page] = commandOf(tool);
+    if (!page.startsWith("-")) pages.set(page, [...(pages.get(page) ?? []), tool]);
+  }
+  it.each([...pages])("types or deliberately rejects every flag in %s --help", (page, tools) => {
+    for (const line of cliHelp(page)) {
+      const words = line.startsWith("portless ") ? commandWords(line.split(/\s+/).slice(1)) : [];
+      const owner = line.startsWith("-")
+        ? tools.length === 1
+          ? tools[0]
+          : undefined
+        : tools
+            .filter((t) => commandOf(t).every((word, i) => words[i] === word))
+            .sort((a, b) => commandOf(b).length - commandOf(a).length)[0];
+      if (!owner) continue;
+      const emitted = buildArgv(owner.name, sampleArgs(owner, false));
+      for (const flag of line.match(/(?<=^|\s)(-p|--[a-z][a-z-]*)\b/g) ?? []) {
+        if (flag === "--help" || emitted.includes(flag)) continue;
+        if (OMITTED_FLAGS[owner.name]?.[flag]) continue;
+        expect(
+          () => buildArgv(owner.name, { ...sampleArgs(owner, true), extraArgs: [flag] }),
+          `"${flag}" is in "portless ${page} --help" but the ${owner.name} tool does not handle it. Type it in mcp.ts or reject it.`
+        ).toThrow();
       }
     }
   });
 });
 
 describe("bg subcommand coverage", () => {
-  it("types, omits, or rejects every flag each bg subcommand's --help lists", () => {
-    const bgTools = CHILD_TOOLS.filter((t) => commandOf(t)[0] === "bg");
+  const bgTools = CHILD_TOOLS.filter((t) => commandOf(t)[0] === "bg");
+  it("covers every supported bg subcommand", () => {
     expect(bgTools.map((t) => commandOf(t)[1])).toEqual([
       "list",
       "status",
@@ -555,18 +559,18 @@ describe("bg subcommand coverage", () => {
       "stop",
       "restart",
     ]);
-    for (const tool of bgTools) {
-      const sub = commandOf(tool)[1];
-      const emitted = buildArgv(tool.name, sampleArgs(tool, false));
-      for (const line of cliHelp("bg", sub)) {
-        for (const flag of line.match(/(?<=^|\s)(--[a-z][a-z-]*)\b/g) ?? []) {
-          if (flag === "--help" || emitted.includes(flag)) continue;
-          if (OMITTED_FLAGS[tool.name]?.[flag]) continue;
-          expect(
-            () => buildArgv(tool.name, { ...sampleArgs(tool, true), extraArgs: [flag] }),
-            `"${flag}" is in "portless bg ${sub} --help" but the ${tool.name} tool does not handle it.`
-          ).toThrow();
-        }
+  });
+  it.each(bgTools)("types, omits, or rejects every flag for $name", (tool) => {
+    const sub = commandOf(tool)[1];
+    const emitted = buildArgv(tool.name, sampleArgs(tool, false));
+    for (const line of cliHelp("bg", sub)) {
+      for (const flag of line.match(/(?<=^|\s)(--[a-z][a-z-]*)\b/g) ?? []) {
+        if (flag === "--help" || emitted.includes(flag)) continue;
+        if (OMITTED_FLAGS[tool.name]?.[flag]) continue;
+        expect(
+          () => buildArgv(tool.name, { ...sampleArgs(tool, true), extraArgs: [flag] }),
+          `"${flag}" is in "portless bg ${sub} --help" but the ${tool.name} tool does not handle it.`
+        ).toThrow();
       }
     }
   });
