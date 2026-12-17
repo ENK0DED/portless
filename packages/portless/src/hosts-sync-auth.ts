@@ -3,6 +3,7 @@ import { openTrustedStateDir } from "./state-dir.js";
 
 export const HOSTS_SYNC_AUTH_FILE = "proxy.hosts-sync-token";
 export const HOSTS_SYNC_AUTH_TEMP_FILE = `${HOSTS_SYNC_AUTH_FILE}.tmp`;
+export const ROUTES_ONLY_HEADER = "x-portless-routes-only";
 export const HOSTS_SYNC_AUTH_HEADER = "x-portless-hosts-sync-token";
 export const HOSTS_SYNC_AUTH_CHALLENGE_HEADER = "x-portless-hosts-sync-challenge";
 export const HOSTS_SYNC_AUTH_PROOF_HEADER = "x-portless-hosts-sync-proof";

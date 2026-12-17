@@ -1,6 +1,7 @@
 import { LEASE_ACK, LEASE_HEADER, LEASE_AUTH_HEADER, LEASE_PATH, leaseProof } from "./idle-exit.js";
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
+  ROUTES_ONLY_HEADER,
   HOSTS_SYNC_AUTH_HEADER,
   HOSTS_SYNC_AUTH_PROOF_HEADER,
   createHostsSyncProof,
@@ -1283,6 +1284,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           : null;
       if (proof) {
         res.setHeader(HOSTS_SYNC_AUTH_PROOF_HEADER, proof);
+        if (options.onRoutesReload) res.setHeader(ROUTES_ONLY_HEADER, "1");
         res.setHeader("Cache-Control", "no-store");
       }
     }
@@ -1301,7 +1303,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       req.url === HOSTS_SYNC_PATH &&
       isLoopbackAuthority(rawHost.toLowerCase())
     ) {
-      handleHostsSyncRequest(req, res, onHostsSyncRequest, hostsSyncToken);
+      handleHostsSyncRequest(req, res, onHostsSyncRequest, hostsSyncToken, options.onRoutesReload);
       return;
     }
 
@@ -2007,7 +2009,8 @@ function handleHostsSyncRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   onHostsSyncRequest: (() => "acted" | "disabled") | undefined,
-  hostsSyncToken: string | undefined
+  hostsSyncToken: string | undefined,
+  onRoutesReload: ProxyServerOptions["onRoutesReload"]
 ): void {
   if (!isLoopbackPeer(req.socket.remoteAddress)) {
     res.writeHead(403, { "Content-Type": "text/plain" });
@@ -2026,6 +2029,13 @@ function handleHostsSyncRequest(
   if (!authorized) {
     res.writeHead(401, { "Content-Type": "text/plain" });
     res.end("Unauthorized");
+    return;
+  }
+  if (req.headers[ROUTES_ONLY_HEADER] !== undefined) {
+    // A malformed refresh must never fall through to a hosts-file mutation.
+    const reloaded = getSingleRawHeader(req, ROUTES_ONLY_HEADER) === "1" && onRoutesReload?.();
+    res.writeHead(reloaded ? 204 : 503);
+    res.end();
     return;
   }
   if (!onHostsSyncRequest) {

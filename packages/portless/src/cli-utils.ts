@@ -39,6 +39,7 @@ export {
 
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
+  ROUTES_ONLY_HEADER,
   HOSTS_SYNC_AUTH_HEADER,
   HOSTS_SYNC_AUTH_PROOF_HEADER,
   createHostsSyncProof,
@@ -1222,7 +1223,8 @@ function probeHostsSyncAuth(
   tls: boolean,
   token: string | null,
   challenge: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  routesOnly: boolean
 ): Promise<"available" | "absent" | "mute"> {
   return new Promise((resolve) => {
     const requestFn = tls ? https.request : http.request;
@@ -1241,6 +1243,7 @@ function probeHostsSyncAuth(
         const suppliedProof = res.headers[HOSTS_SYNC_AUTH_PROOF_HEADER];
         const available =
           res.headers[PORTLESS_HEADER.toLowerCase()] === "1" &&
+          (!routesOnly || res.headers[ROUTES_ONLY_HEADER] === "1") &&
           typeof suppliedProof === "string" &&
           expectedProof !== null &&
           isValidHostsSyncToken(suppliedProof) &&
@@ -1260,12 +1263,14 @@ function probeHostsSyncAuth(
 export async function triggerHostsSync(
   port: number,
   tls = false,
-  stateDir = resolveStateDir(port)
+  stateDir = resolveStateDir(port),
+  routesOnly = false
 ): Promise<HostsSyncTrigger> {
   const signal = AbortSignal.timeout(HOSTS_SYNC_TRIGGER_TIMEOUT_MS);
   const token = readHostsSyncToken(stateDir);
   const challenge = generateHostsSyncChallenge();
-  const capability = await probeHostsSyncAuth(port, tls, token, challenge, signal);
+  if (routesOnly && !token) return "mute";
+  const capability = await probeHostsSyncAuth(port, tls, token, challenge, signal, routesOnly);
   if (capability !== "available") return capability;
   if (!token) return Promise.resolve("mute");
   return new Promise((resolve) => {
@@ -1276,7 +1281,10 @@ export async function triggerHostsSync(
         port,
         path: HOSTS_SYNC_PATH,
         method: "POST",
-        headers: { [HOSTS_SYNC_AUTH_HEADER]: token },
+        headers: {
+          [HOSTS_SYNC_AUTH_HEADER]: token,
+          ...(routesOnly ? { [ROUTES_ONLY_HEADER]: "1" } : {}),
+        },
         signal,
         ...(tls ? { rejectUnauthorized: false } : {}),
       },
@@ -1327,7 +1335,9 @@ export async function reportHostsSync(
   ceilingMs = HOSTS_SYNC_POLL_CEILING_MS,
   readManaged: () => string[] = getManagedHostnames,
   sleep: (delayMs: number) => Promise<void> = (delayMs) =>
-    new Promise<void>((resolve) => setTimeout(resolve, delayMs))
+    new Promise<void>((resolve) => setTimeout(resolve, delayMs)),
+  refresh: () => Promise<HostsSyncTrigger> = () =>
+    triggerHostsSync(port, tls, resolveStateDir(port), true)
 ): Promise<void> {
   const uniqueHostnames = [...new Set(hostnames)];
   const checkedHostnames = lanMode
@@ -1344,10 +1354,11 @@ export async function reportHostsSync(
   };
 
   // A local opt-out must not trigger writes on a daemon running with sync
-  // enabled. Give its debounced route watcher one cycle before returning.
+  // enabled. Only ask for a cache refresh when the daemon advertises it.
   const waitForWatcher = () => sleep(Math.min(200, Math.max(0, ceilingMs)));
   if (!shouldAutoSyncHosts(process.env.PORTLESS_SYNC_HOSTS)) {
-    await waitForWatcher();
+    const refreshed = await refresh();
+    if (refreshed !== "acted") await waitForWatcher();
     await warnUnresolved();
     return;
   }

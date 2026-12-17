@@ -3126,7 +3126,8 @@ describe("reportHostsSync", () => {
       () => [],
       async () => {
         slept = true;
-      }
+      },
+      async () => "mute"
     );
     expect(triggered).toBe(false);
     expect(slept).toBe(true);

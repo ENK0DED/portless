@@ -819,7 +819,7 @@ function startProxyServer(
     publishCachedRoutes();
   };
 
-  const reloadRoutes = () => {
+  const reloadRoutes = (sync = true) => {
     try {
       cachedRoutes = store.loadRoutes(false, true);
       pinAliases();
@@ -827,12 +827,14 @@ function startProxyServer(
       const currentHostnames = new Set(
         deduplicateHostnames(cachedRoutes.map((route) => route.hostname))
       );
-      if (autoSyncHosts) {
+      if (sync && autoSyncHosts) {
         syncHostsAndLatch([...currentHostnames]);
       }
       publishCachedRoutes();
+      return true;
     } catch {
-      // File may be mid-write; keep existing cached routes
+      // File may be mid-write, so keep existing cached routes.
+      return false;
     }
   };
 
@@ -957,6 +959,7 @@ function startProxyServer(
       internalPages: process.env.PORTLESS_DASHBOARD !== "0",
       getCaTrusted,
       onHostsSyncRequest,
+      onRoutesReload: () => reloadRoutes(false),
       onLeaseRequest: idle?.lease,
       hostsSyncToken,
     });

@@ -104,6 +104,8 @@ export interface ProxyServerOptions {
   getCaTrusted?: () => boolean | undefined;
   /** Run the daemon-owned hosts sync for the current route table. */
   onHostsSyncRequest?: () => "acted" | "disabled";
+  /** Acknowledge a cache reload without requesting any hosts file changes. */
+  onRoutesReload?: () => boolean;
   hostsSyncToken?: string;
   /** A verified app launch keeps an idle proxy alive while its lease is open. */
   onLeaseRequest?: (lease: LeaseConnection) => LeaseResult;
