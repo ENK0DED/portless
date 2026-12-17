@@ -466,7 +466,10 @@ export function renderCertPage(data: CertPageData): string {
   )}</span> app over HTTPS. Only the <strong>public</strong> certificate is offered here — the private key never leaves your machine.</p>
   ${trustedHere}
   <div class="section center"><div class="btn-row" style="justify-content:center">${download}</div></div>
-  ${fp ? `<div class="section"><p class="label">Verify</p>${fp}</div>` : ""}
+  <div class="section"><p class="label">Verify before installing</p>${fp}
+    <p class="desc">Open the download in a text editor and check that it contains exactly one PEM certificate, with no other data. Compare its SHA-256 fingerprint with the one from the proxy computer over a separate trusted channel. Stop if they differ or you cannot verify the file.</p>
+    <p class="desc">Run <span class="inline-code">openssl x509 -in portless-ca.pem -noout -sha256 -fingerprint</span> on the download. On the proxy computer, run the same command with <span class="inline-code">ca.pem</span> in the portless state directory.</p>
+  </div>
   <div class="section"><p class="label">Install</p>${tabs}</div>
   <div class="callout warn"><span>${LOCK_SVG}</span><span><strong>Only install CA certificates you trust.</strong> This authority can vouch for any HTTPS site to this device. Install it solely on machines you control for local development.</span></div>
 </div>`;
