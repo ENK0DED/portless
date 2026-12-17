@@ -1,3 +1,5 @@
+import { ProxyState, parseTldList, DEFAULT_TLD } from "./proxy-state.js";
+export { DEFAULT_TLD };
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -516,194 +518,51 @@ export function resolveStateDir(_port?: number): string {
   return USER_STATE_DIR;
 }
 
-/** Read the proxy port from a given state directory. Returns null if unreadable. */
 export function readPortFromDir(dir: string): number | null {
-  try {
-    const raw = fs.readFileSync(path.join(dir, "proxy.port"), "utf-8").trim();
-    const port = parseInt(raw, 10);
-    return isNaN(port) ? null : port;
-  } catch {
-    return null;
-  }
+  return new ProxyState(dir).read().port;
 }
-
-/** Name of the marker file that indicates the proxy is running with TLS. */
-const TLS_MARKER_FILE = "proxy.tls";
-const CUSTOM_CERT_MARKER_FILE = "proxy.custom-cert";
-const INTERNAL_PAGES_DISABLED_MARKER_FILE = "proxy.internal-pages-disabled";
-
-/** Read the TLS marker from a state directory. */
-export function readTlsMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, TLS_MARKER_FILE));
-  } catch {
-    return false;
-  }
-}
-
-/** Write or remove the TLS marker in the state directory. */
-export function writeTlsMarker(dir: string, enabled: boolean): void {
-  const markerPath = path.join(dir, TLS_MARKER_FILE);
-  if (enabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
-}
-
-/** Name of the marker file that remembers unprivileged mode across proxy restarts. */
-const UNPRIVILEGED_MARKER_FILE = "proxy.unprivileged";
-
-/** Read the unprivileged-mode marker from a state directory. */
-export function readUnprivilegedMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, UNPRIVILEGED_MARKER_FILE));
-  } catch {
-    return false;
-  }
-}
-
-/** Write or remove the unprivileged-mode marker in the state directory. */
-export function writeUnprivilegedMarker(dir: string, enabled: boolean): void {
-  const markerPath = path.join(dir, UNPRIVILEGED_MARKER_FILE);
-  if (enabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
-}
-
-/** Read whether the active HTTPS proxy uses user-provided certificate files. */
-export function readCustomCertMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, CUSTOM_CERT_MARKER_FILE));
-  } catch {
-    return false;
-  }
-}
-
-/** Persist custom certificate state for read-only diagnostics. */
-export function writeCustomCertMarker(dir: string, enabled: boolean): void {
-  const markerPath = path.join(dir, CUSTOM_CERT_MARKER_FILE);
-  if (enabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
-}
-
-/** Read whether the active proxy intentionally disables its internal pages. */
-export function readInternalPagesDisabledMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, INTERNAL_PAGES_DISABLED_MARKER_FILE));
-  } catch {
-    return false;
-  }
-}
-
-/** Persist intentionally disabled internal-page state for diagnostics. */
-export function writeInternalPagesDisabledMarker(dir: string, disabled: boolean): void {
-  const markerPath = path.join(dir, INTERNAL_PAGES_DISABLED_MARKER_FILE);
-  if (disabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
-}
-
-/**
- * Name of the marker file that remembers LAN mode across proxy restarts.
- * While the proxy is running, the file stores the last known LAN IP.
- */
-const LAN_MARKER_FILE = "proxy.lan";
-
-/** Read the LAN marker from a state directory. Returns the last known IP or null. */
 export function readLanMarker(dir: string): string | null {
-  try {
-    const raw = fs.readFileSync(path.join(dir, LAN_MARKER_FILE), "utf-8").trim();
-    return raw || null;
-  } catch {
-    return null;
-  }
+  return new ProxyState(dir).read().lanIp;
 }
-
-/** Return whether the LAN marker exists, regardless of whether it has an IP. */
 export function hasLanMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, LAN_MARKER_FILE));
-  } catch {
-    return false;
-  }
+  return new ProxyState(dir).read().lanMode;
 }
-
-/** Write or remove the LAN marker in the state directory. */
 export function writeLanMarker(dir: string, ip: string | null): void {
-  const markerPath = path.join(dir, LAN_MARKER_FILE);
-  if (!ip) {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  } else {
-    fs.writeFileSync(markerPath, ip, { mode: 0o644 });
-  }
+  writeLanModeMarker(dir, !!ip, ip);
 }
-
-/** Persist LAN mode even when the current network has no usable IP. */
 export function writeLanModeMarker(dir: string, enabled: boolean, ip: string | null): void {
-  if (!enabled) {
-    writeLanMarker(dir, null);
-    return;
-  }
-
-  fs.writeFileSync(path.join(dir, LAN_MARKER_FILE), ip ?? "", { mode: 0o644 });
+  new ProxyState(dir).update({ lanMode: enabled, lanIp: enabled ? ip : null });
 }
-
-/** Name of the marker file that indicates wildcard routing is enabled. */
-const WILDCARD_MARKER_FILE = "proxy.wildcard";
-
-/** Read whether wildcard routing is enabled in a state directory. */
+export function readTlsMarker(dir: string): boolean {
+  return new ProxyState(dir).read().tls;
+}
+export function writeTlsMarker(dir: string, enabled: boolean): void {
+  new ProxyState(dir).update({ tls: enabled });
+}
+export function readUnprivilegedMarker(dir: string): boolean {
+  return new ProxyState(dir).read().unprivileged;
+}
+export function writeUnprivilegedMarker(dir: string, enabled: boolean): void {
+  new ProxyState(dir).update({ unprivileged: enabled });
+}
 export function readWildcardMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, WILDCARD_MARKER_FILE));
-  } catch {
-    return false;
-  }
+  return new ProxyState(dir).read().useWildcard;
 }
-
-/** Write or remove the wildcard routing marker in the state directory. */
 export function writeWildcardMarker(dir: string, enabled: boolean): void {
-  const markerPath = path.join(dir, WILDCARD_MARKER_FILE);
-  if (enabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
+  new ProxyState(dir).update({ useWildcard: enabled });
 }
-
-/** Default suffix when PORTLESS_TLD is not set. */
-export const DEFAULT_TLD = "localhost";
+export function readCustomCertMarker(dir: string): boolean {
+  return new ProxyState(dir).read().customCert;
+}
+export function writeCustomCertMarker(dir: string, enabled: boolean): void {
+  new ProxyState(dir).update({ customCert: enabled });
+}
+export function readInternalPagesDisabledMarker(dir: string): boolean {
+  return new ProxyState(dir).read().internalPagesDisabled;
+}
+export function writeInternalPagesDisabledMarker(dir: string, enabled: boolean): void {
+  new ProxyState(dir).update({ internalPagesDisabled: enabled });
+}
 
 /** Preferred environment variable for configuring a custom suffix. */
 export const SUFFIX_ENV = "PORTLESS_SUFFIX";
@@ -750,107 +609,9 @@ export function getRiskyTldReason(tld: string): string | undefined {
   return undefined;
 }
 
-/**
- * Validate a TLD string. Returns an error message if invalid, or null if OK.
- * Does not check for risky TLDs (those produce warnings, not errors).
- */
-export function validateTld(tld: string): string | null {
-  if (!tld) return "TLD cannot be empty";
-  if (tld.length > 253) {
-    return `Invalid TLD "${tld}": exceeds 253-character DNS limit`;
-  }
-
-  const labelRe = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
-  const labels = tld.split(".");
-  for (const label of labels) {
-    if (!label) {
-      return `Invalid TLD "${tld}": labels cannot be empty`;
-    }
-    if (label.length > 63) {
-      return `Invalid TLD "${tld}": label "${label}" exceeds 63-character DNS limit`;
-    }
-    if (!labelRe.test(label)) {
-      return `Invalid TLD "${tld}": labels must contain only lowercase letters, digits, and interior hyphens`;
-    }
-  }
-
-  return null;
-}
-
-/** Name of the file that stores the proxy's active TLD. */
-const TLD_FILE = "proxy.tld";
-const TLDS_FILE = "proxy.tlds";
-
-/** Parse a comma-separated suffix list and remove duplicates in order. */
-export function parseTldList(value: string, source = "TLD"): string[] {
-  const trimmed = value.trim();
-  if (!trimmed) return [];
-
-  const tlds: string[] = [];
-  const seen = new Set<string>();
-  for (const rawPart of trimmed.split(",")) {
-    const tld = rawPart.trim().toLowerCase();
-    const err = validateTld(tld);
-    if (err) throw new Error(source === "TLD" ? err : `${source}: ${err}`);
-    if (!seen.has(tld)) {
-      seen.add(tld);
-      tlds.push(tld);
-    }
-  }
-  return tlds;
-}
-
-function readLegacyTldFromDir(dir: string): string {
-  try {
-    const raw = fs.readFileSync(path.join(dir, TLD_FILE), "utf-8").trim();
-    if (!raw) return DEFAULT_TLD;
-
-    const error = validateTld(raw);
-    if (error) {
-      console.warn(`Warning: ignoring invalid TLD entry in ${TLD_FILE}: ${error}`);
-      return DEFAULT_TLD;
-    }
-
-    return raw;
-  } catch {
-    return DEFAULT_TLD;
-  }
-}
-
-/** Read all persisted suffixes, falling back to the compatibility marker. */
+export { validateTld, parseTldList } from "./proxy-state.js";
 export function readTldsFromDir(dir: string): string[] {
-  try {
-    const raw = fs.readFileSync(path.join(dir, TLDS_FILE), "utf-8").trim();
-    const parsed = raw.startsWith("[")
-      ? JSON.parse(raw)
-      : raw
-          .split(/\r?\n/)
-          .flatMap((line) => line.split(","))
-          .map((line) => line.trim())
-          .filter(Boolean);
-    if (!Array.isArray(parsed)) return [readLegacyTldFromDir(dir)];
-
-    const tlds: string[] = [];
-    const seen = new Set<string>();
-    for (const value of parsed) {
-      if (typeof value !== "string") continue;
-      try {
-        for (const tld of parseTldList(value)) {
-          if (!seen.has(tld)) {
-            seen.add(tld);
-            tlds.push(tld);
-          }
-        }
-      } catch (err) {
-        console.warn(
-          `Warning: ignoring invalid TLD entry in ${TLDS_FILE}: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-    return tlds.length > 0 ? tlds : [DEFAULT_TLD];
-  } catch {
-    return [readLegacyTldFromDir(dir)];
-  }
+  return new ProxyState(dir).read().tlds;
 }
 
 /** Read the primary persisted suffix. */
@@ -860,24 +621,7 @@ export function readTldFromDir(dir: string): string {
 
 /** Persist all suffixes and retain proxy.tld as the primary compatibility marker. */
 export function writeTldsFile(dir: string, tlds: readonly string[]): void {
-  const uniqueTlds = [...new Set(tlds.length > 0 ? tlds : [DEFAULT_TLD])];
-  const tldsPath = path.join(dir, TLDS_FILE);
-  const tldPath = path.join(dir, TLD_FILE);
-  if (uniqueTlds.length === 1 && uniqueTlds[0] === DEFAULT_TLD) {
-    try {
-      fs.unlinkSync(tldsPath);
-    } catch {
-      // File may already be absent; non-fatal
-    }
-    try {
-      fs.unlinkSync(tldPath);
-    } catch {
-      // File may already be absent; non-fatal
-    }
-  } else {
-    fs.writeFileSync(tldsPath, `${uniqueTlds.join("\n")}\n`, { mode: 0o644 });
-    fs.writeFileSync(tldPath, uniqueTlds[0] ?? DEFAULT_TLD, { mode: 0o644 });
-  }
+  new ProxyState(dir).update({ tlds: [...new Set(tlds.length ? tlds : [DEFAULT_TLD])] });
 }
 
 /** Write or remove a single suffix through the compatibility API. */
@@ -985,24 +729,11 @@ export function readPersistedProxyState(): {
   unprivileged: boolean;
 } | null {
   const dir = process.env.PORTLESS_STATE_DIR || USER_STATE_DIR;
-  const port = readPortFromDir(dir);
-  if (port !== null) {
-    const tls = readTlsMarker(dir);
-    const tlds = readTldsFromDir(dir);
-    const tld = tlds[0] ?? DEFAULT_TLD;
-    const useWildcard = readWildcardMarker(dir);
-    return {
-      port,
-      tls,
-      tld,
-      tlds,
-      lanMode: hasLanMarker(dir),
-      unprivileged: readUnprivilegedMarker(dir),
-      useWildcard,
-    };
-  }
-
-  return null;
+  const settings = new ProxyState(dir).read();
+  const port = settings.port ?? settings.idlePort;
+  if (port === null) return null;
+  const { tls, tlds, lanMode, unprivileged, useWildcard } = settings;
+  return { port, tls, tld: tlds[0] ?? DEFAULT_TLD, tlds, lanMode, unprivileged, useWildcard };
 }
 
 export function buildSudoEnvArgs(
@@ -1148,117 +879,47 @@ export async function discoverState(): Promise<{
   lanMode: boolean;
   lanIp: string | null;
 }> {
-  // Env var override
-  if (process.env.PORTLESS_STATE_DIR) {
-    const dir = process.env.PORTLESS_STATE_DIR;
-    const filePort = readPortFromDir(dir);
-    const port = filePort ?? getDefaultPort();
-    const lanIp = readLanMarker(dir);
-    // Without a port file this state dir has no proxy of its own. Probing the
-    // default port would reach whatever proxy listens there, so report it as
-    // not running instead.
-    if (filePort !== null && ((await isProxyRunning(port)) || (await isPortListening(port)))) {
-      const tls = readTlsMarker(dir);
-      const tlds = readTldsFromDir(dir);
-      const tld = tlds[0] ?? DEFAULT_TLD;
-      return { dir, port, tls, tld, tlds, lanMode: hasLanMarker(dir), lanIp };
-    }
+  const explicit = process.env.PORTLESS_STATE_DIR;
+  const dir = explicit || USER_STATE_DIR;
+  const state = new ProxyState(dir).read();
+  const project = (directory: string, settings: ReturnType<ProxyState["read"]>, port: number) => ({
+    dir: directory,
+    port,
+    tls: settings.tls,
+    tlds: settings.tlds,
+    tld: settings.tlds[0] ?? DEFAULT_TLD,
+    lanMode: settings.lanMode,
+    lanIp: settings.lanIp,
+  });
+  if (
+    state.port !== null &&
+    ((await isProxyRunning(state.port)) || (explicit && (await isPortListening(state.port))))
+  )
+    return project(dir, state, state.port);
 
-    return {
-      dir,
-      port,
-      tls: readTlsMarker(dir),
-      tld: getConfiguredTldEnv() ? getDefaultTld() : readTldFromDir(dir),
-      tlds: getConfiguredTldEnv() ? getDefaultTlds() : readTldsFromDir(dir),
-      lanMode: hasLanMarker(dir),
-      lanIp: null,
-    };
-  }
-
-  // Check user-level state first (~/.portless)
-  const userPort = readPortFromDir(USER_STATE_DIR);
-  if (userPort !== null) {
-    // Always use plain HTTP for the liveness check. The TLS-enabled proxy
-    // accepts plain HTTP via byte-peeking, so this works for both modes and
-    // avoids TLS handshake timeouts that can cause false negatives.
-    if (await isProxyRunning(userPort)) {
-      const tls = readTlsMarker(USER_STATE_DIR);
-      const tlds = readTldsFromDir(USER_STATE_DIR);
-      const tld = tlds[0] ?? DEFAULT_TLD;
-      const lanIp = readLanMarker(USER_STATE_DIR);
-      return {
-        dir: USER_STATE_DIR,
-        port: userPort,
-        tls,
-        tld,
-        tlds,
-        lanMode: hasLanMarker(USER_STATE_DIR),
-        lanIp,
-      };
-    }
-  }
-
-  // Check legacy system-level state (/tmp/portless) for proxies started with
-  // older versions. Read-only: no root operations are performed on this path.
-  const legacyPort = readPortFromDir(LEGACY_SYSTEM_STATE_DIR);
-  if (legacyPort !== null) {
-    if (await isProxyRunning(legacyPort)) {
-      const tls = readTlsMarker(LEGACY_SYSTEM_STATE_DIR);
-      const tlds = readTldsFromDir(LEGACY_SYSTEM_STATE_DIR);
-      const tld = tlds[0] ?? DEFAULT_TLD;
-      const lanIp = readLanMarker(LEGACY_SYSTEM_STATE_DIR);
-      return {
-        dir: LEGACY_SYSTEM_STATE_DIR,
-        port: legacyPort,
-        tls,
-        tld,
-        tlds,
-        lanMode: hasLanMarker(LEGACY_SYSTEM_STATE_DIR),
-        lanIp,
-      };
-    }
-  }
-
-  // State files didn't help. Probe well-known ports as a last resort.
-  // Standard ports first (443, 80) since those are the new defaults, then the
-  // legacy fallback port, then any PORTLESS_PORT override.
   const configuredPort = getDefaultPort();
-  const probePorts = new Set([443, 80, FALLBACK_PROXY_PORT, configuredPort]);
-  for (const port of probePorts) {
-    if (await isProxyRunning(port)) {
-      const dir = resolveStateDir(port);
-      const markerTls = readTlsMarker(dir);
-      // When the marker is missing, infer TLS from the port:
-      // 443 is always HTTPS, 80 is always HTTP.
-      const tls = markerTls || port === getProtocolPort(true);
-      const tlds = readTldsFromDir(dir);
-      const tld = tlds[0] ?? DEFAULT_TLD;
-      const lanIp = readLanMarker(dir);
-      return { dir, port, tls, tld, tlds, lanMode: hasLanMarker(dir), lanIp };
-    }
+  if (explicit) {
+    const tlds = getConfiguredTldEnv() ? getDefaultTlds() : state.tlds;
+    return project(
+      dir,
+      { ...state, tlds, lanIp: null },
+      state.port ?? state.idlePort ?? configuredPort
+    );
   }
 
-  const dir = resolveStateDir(configuredPort);
-  return {
-    dir,
-    port: configuredPort,
-    tls: readTlsMarker(dir),
-    tld: readTldFromDir(dir),
-    tlds: readTldsFromDir(dir),
-    lanMode: hasLanMarker(dir),
-    lanIp: null,
-  };
+  const legacy = new ProxyState(LEGACY_SYSTEM_STATE_DIR).read();
+  if (legacy.port !== null && (await isProxyRunning(legacy.port)))
+    return project(LEGACY_SYSTEM_STATE_DIR, legacy, legacy.port);
+  for (const port of new Set([443, 80, FALLBACK_PROXY_PORT, configuredPort])) {
+    if (await isProxyRunning(port))
+      return project(dir, { ...state, tls: state.tls || port === 443 }, port);
+  }
+  return project(dir, { ...state, lanIp: null }, state.idlePort ?? configuredPort);
 }
 
 /** Read the proxy pid from a given state directory. Returns null if unreadable. */
 export function readPidFromDir(dir: string): number | null {
-  try {
-    const raw = fs.readFileSync(path.join(dir, "proxy.pid"), "utf-8").trim();
-    const pid = parseInt(raw, 10);
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
+  return new ProxyState(dir).read().pid;
 }
 
 /**
@@ -1268,6 +929,7 @@ export function readPidFromDir(dir: string): number | null {
  * `stateDir` are null while the proxy is not running.
  */
 export interface ProxyStatus {
+  idleExit: number | null;
   running: boolean;
   /** Process id of the running proxy, or null when it cannot be read. */
   pid: number | null;
@@ -1292,7 +954,7 @@ export interface ProxyStatus {
  */
 export async function getProxyStatus(): Promise<ProxyStatus> {
   const state = await discoverState();
-  if (!(await isProxyRunning(state.port))) {
+  if (isExplicitStateDirEmpty() || !(await isProxyRunning(state.port))) {
     return {
       running: false,
       pid: null,
@@ -1303,10 +965,12 @@ export async function getProxyStatus(): Promise<ProxyStatus> {
       unprivileged: null,
       stateDir: state.dir,
       wildcard: null,
+      idleExit: null,
       lanIp: null,
     };
   }
-  const pid = readPidFromDir(state.dir);
+  const snapshot = new ProxyState(state.dir).read();
+  const pid = snapshot.pid;
   return {
     running: true,
     pid: pid !== null && isProcessAlive(pid) ? pid : null,
@@ -1314,9 +978,10 @@ export async function getProxyStatus(): Promise<ProxyStatus> {
     tls: state.tls,
     tlds: state.tlds,
     lan: state.lanMode,
-    unprivileged: readUnprivilegedMarker(state.dir),
+    unprivileged: snapshot.unprivileged,
     stateDir: state.dir,
-    wildcard: readWildcardMarker(state.dir),
+    wildcard: snapshot.useWildcard,
+    idleExit: snapshot.idleExit || null,
     lanIp: state.lanMode ? state.lanIp : null,
   };
 }

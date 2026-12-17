@@ -309,7 +309,7 @@ describe("findFreePort strategies", () => {
   });
 
   it("stable spreads different keys across the range", async () => {
-    const base = await freeBase();
+    const base = await freeRange(100);
     const ports = new Set<number>();
     for (const key of ["a.myapp", "b.myapp", "c.myapp"]) {
       ports.add(await findFreePort(base, base + 99, { strategy: "stable", key }));
@@ -2377,7 +2377,7 @@ describe("readLanMarker / writeLanMarker", () => {
     const prevSuffix = process.env[SUFFIX_ENV];
     const prevLegacyTld = process.env[LEGACY_TLD_ENV];
     try {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
       writeTldFile(tmpDir, "local");
       writeLanMarker(tmpDir, "192.168.1.42");
       process.env.PORTLESS_STATE_DIR = tmpDir;
@@ -2475,7 +2475,7 @@ describe("discoverState with an explicit, empty state dir", () => {
     expect(connections).toBe(0);
 
     // With a port file the same call does probe, so the guard is not a no-op.
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(stubPort));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(stubPort), { mode: 0o644 });
     await expect(isStateDirProxyRunning(stubPort)).resolves.toBe(true);
     expect(connections).toBeGreaterThan(0);
   });
@@ -2492,7 +2492,7 @@ describe("discoverState with an explicit, empty state dir", () => {
     await new Promise<void>((resolve) => stub!.listen(0, "127.0.0.1", resolve));
     const stubPort = (stub.address() as net.AddressInfo).port;
 
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(stubPort));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(stubPort), { mode: 0o644 });
     process.env.PORTLESS_STATE_DIR = tmpDir;
 
     expect(isExplicitStateDirEmpty()).toBe(false);
@@ -2602,7 +2602,9 @@ describe("readTldFromDir / writeTldFile", () => {
 
   it("skips invalid persisted list entries without discarding valid suffixes", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "test\nbad_name\ninternal\n");
+    fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "test\nbad_name\ninternal\n", {
+      mode: 0o644,
+    });
 
     expect(readTldsFromDir(tmpDir)).toEqual(["test", "internal"]);
     expect(warn).toHaveBeenCalledWith(
@@ -2614,7 +2616,7 @@ describe("readTldFromDir / writeTldFile", () => {
 
   it("ignores an invalid persisted TLD with a warning", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "invalid tld");
+    fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "invalid tld", { mode: 0o644 });
 
     expect(readTldFromDir(tmpDir)).toBe(DEFAULT_TLD);
     expect(warn).toHaveBeenCalledWith(
@@ -2755,14 +2757,14 @@ describe("readPersistedProxyState", () => {
   });
 
   it("reads port from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
     expect(state!.port).toBe(1355);
   });
 
   it("reads TLS marker from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "443");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "443", { mode: 0o644 });
     writeTlsMarker(tmpDir, true);
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2770,7 +2772,7 @@ describe("readPersistedProxyState", () => {
   });
 
   it("reads TLD from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTldFile(tmpDir, "test");
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2778,7 +2780,7 @@ describe("readPersistedProxyState", () => {
   });
 
   it("reads all suffixes from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTldsFile(tmpDir, ["test", "local"]);
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2786,7 +2788,7 @@ describe("readPersistedProxyState", () => {
   });
 
   it("does not infer LAN mode from a local suffix without a LAN marker", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTldsFile(tmpDir, ["test", "local"]);
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2794,7 +2796,7 @@ describe("readPersistedProxyState", () => {
   });
 
   it("reads LAN mode from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeLanMarker(tmpDir, "192.168.1.10");
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2802,16 +2804,16 @@ describe("readPersistedProxyState", () => {
   });
 
   it("uses LAN marker existence when its current IP is unavailable", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
-    fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "local");
-    fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
+    fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "local", { mode: 0o644 });
+    fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "", { mode: 0o644 });
     expect(hasLanMarker(tmpDir)).toBe(true);
     expect(readLanMarker(tmpDir)).toBeNull();
     expect(readPersistedProxyState()).toMatchObject({ lanMode: true });
   });
 
   it("returns full previous config for a custom proxy setup", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTlsMarker(tmpDir, true);
     writeTldFile(tmpDir, "local");
     writeLanMarker(tmpDir, "192.168.1.42");
@@ -3438,7 +3440,7 @@ describe("getProxyStatus", () => {
   }
 
   it("reports a stopped proxy with null settings and the state directory", async () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTlsMarker(tmpDir, true);
     writeWildcardMarker(tmpDir, true);
 
@@ -3452,6 +3454,7 @@ describe("getProxyStatus", () => {
       unprivileged: null,
       stateDir: tmpDir,
       wildcard: null,
+      idleExit: null,
       lanIp: null,
     });
   });
@@ -3462,7 +3465,8 @@ describe("getProxyStatus", () => {
     try {
       fs.writeFileSync(
         path.join(tmpDir, "proxy.port"),
-        String((other.address() as net.AddressInfo).port)
+        String((other.address() as net.AddressInfo).port),
+        { mode: 0o644 }
       );
       await expect(getProxyStatus()).resolves.toMatchObject({ running: false, port: null });
     } finally {
@@ -3472,8 +3476,8 @@ describe("getProxyStatus", () => {
 
   it("reports the running proxy's pid, port, and settings", async () => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
-    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), String(process.pid));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
+    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), String(process.pid), { mode: 0o644 });
     writeTlsMarker(tmpDir, true);
     writeTldsFile(tmpDir, ["localhost", "test"]);
     writeUnprivilegedMarker(tmpDir, true);
@@ -3489,13 +3493,14 @@ describe("getProxyStatus", () => {
       unprivileged: true,
       stateDir: tmpDir,
       wildcard: true,
+      idleExit: null,
       lanIp: null,
     });
   });
 
   it("reports LAN mode and the LAN IP from the LAN marker", async () => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
     writeTldFile(tmpDir, "local");
     writeLanMarker(tmpDir, "192.168.1.42");
 
@@ -3511,8 +3516,8 @@ describe("getProxyStatus", () => {
 
   it("reports LAN mode without an IP when the marker is empty", async () => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
-    fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
+    fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "", { mode: 0o644 });
 
     await expect(getProxyStatus()).resolves.toMatchObject({
       running: true,
@@ -3527,15 +3532,16 @@ describe("getProxyStatus", () => {
     ["stale", "999999"],
   ])("reports no pid when the pid file is %s", async (_name, content) => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
-    if (content !== undefined) fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content);
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
+    if (content !== undefined)
+      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content, { mode: 0o644 });
 
     await expect(getProxyStatus()).resolves.toMatchObject({ running: true, pid: null });
   });
 
   it("writes nothing to the state directory", async () => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
     const before = fs.readdirSync(tmpDir).sort();
 
     await getProxyStatus();
@@ -3556,12 +3562,13 @@ describe("readPidFromDir", () => {
   });
 
   it("reads the pid file", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), "1841\n");
+    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), "1841\n", { mode: 0o644 });
     expect(readPidFromDir(tmpDir)).toBe(1841);
   });
 
   it.each([undefined, "", "abc", "0", "-5"])("is null for %j", (content) => {
-    if (content !== undefined) fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content);
+    if (content !== undefined)
+      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content, { mode: 0o644 });
     expect(readPidFromDir(tmpDir)).toBeNull();
   });
 });

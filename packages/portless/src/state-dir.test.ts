@@ -56,12 +56,13 @@ describe("openTrustedStateDir descriptor pinning", () => {
       const victimDir = path.join(root, "victim");
       const attackerDir = path.join(root, "attacker");
       const movedDir = path.join(root, "moved");
-      fs.mkdirSync(victimDir);
-      fs.mkdirSync(attackerDir);
-      fs.writeFileSync(path.join(victimDir, "ca.pem"), "VICTIM-CA");
+      fs.mkdirSync(victimDir, { mode: 0o700 });
+      fs.mkdirSync(attackerDir, { mode: 0o700 });
+      fs.writeFileSync(path.join(victimDir, "ca.pem"), "VICTIM-CA", { mode: 0o600 });
       fs.writeFileSync(
         path.join(victimDir, "routes.json"),
-        '[{"hostname":"victim.localhost","port":4001,"pid":1}]'
+        '[{"hostname":"victim.localhost","port":4001,"pid":1}]',
+        { mode: 0o600 }
       );
       fs.writeFileSync(path.join(attackerDir, "ca.pem"), "ATTACKER-CA");
       fs.writeFileSync(
@@ -124,7 +125,7 @@ describe("openTrustedStateDir descriptor pinning", () => {
   it.skipIf(process.platform !== "linux")("trusts an unmapped host-user ancestor", () => {
     const root = makeDir();
     const dir = path.join(root, "state");
-    fs.mkdirSync(dir);
+    fs.mkdirSync(dir, { mode: 0o700 });
     vi.mocked(fs.readFileSync).mockImplementation(((
       target: fs.PathLike,
       options?: BufferEncoding
@@ -132,7 +133,7 @@ describe("openTrustedStateDir descriptor pinning", () => {
       const name = String(target);
       if (name === "/proc/self/uid_map") return "0 0 65534\n";
       if (name === "/proc/sys/kernel/overflowuid") return "65534\n";
-      return actualFs.readFileSync(target, options);
+      return options ? actualFs.readFileSync(target, options) : actualFs.readFileSync(target);
     }) as typeof fs.readFileSync);
     vi.mocked(fs.lstatSync).mockImplementation(((target: fs.PathLike) => {
       const stat = actualFs.lstatSync(target);
@@ -158,7 +159,7 @@ describe("openTrustedStateDir descriptor pinning", () => {
         const name = String(target);
         if (name === "/proc/self/uid_map") return "0 0 65534\n";
         if (name === "/proc/sys/kernel/overflowuid") return "65534\n";
-        return actualFs.readFileSync(target, options);
+        return options ? actualFs.readFileSync(target, options) : actualFs.readFileSync(target);
       }) as typeof fs.readFileSync);
       vi.mocked(fs.statSync).mockImplementation(((target: fs.PathLike) => {
         if (String(target).startsWith("/proc/self/fd/")) {
@@ -292,7 +293,7 @@ describe("TrustedStateDir extended operations", () => {
 
   it("enforces maxBytes on readFile even if a file grows after fstat", () => {
     const dir = makeDir();
-    fs.writeFileSync(path.join(dir, "small.txt"), "12345");
+    fs.writeFileSync(path.join(dir, "small.txt"), "12345", { mode: 0o600 });
     const handle = openHandle(dir);
     try {
       expect(handle.readFile("small.txt", 5)?.toString("utf-8")).toBe("12345");
