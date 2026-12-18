@@ -305,7 +305,8 @@ export const TOOLS: ToolDef[] = [
       path: PATH_PROPERTY,
       https: {
         type: "boolean",
-        description: "Verify the backend certificate for localhost. A verification failure returns 502. Incompatible with h2c.",
+        description:
+          "Verify the backend certificate for localhost. A verification failure returns 502. Incompatible with h2c.",
       },
       h2c: {
         type: "boolean",
@@ -328,7 +329,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "alias_remove",
     "Remove alias",
-    "Remove a static alias by exact name and path, including an unambiguous alias on a former suffix. Never removes a process-owned route.",
+    "Remove a static alias by exact name and path, including an unambiguous alias on a former suffix. Never removes process-owned or Compose routes.",
     { name: NAME_PROPERTY, path: PATH_PROPERTY },
     ["name"],
     {
@@ -1714,7 +1715,7 @@ export function printMcpHelp(): void {
       "  doctor          Inspect local health, optionally as JSON (diagnostics profile).",
       "  proxy_start     Set idleExit in seconds (0 disables, proxy profile).",
       "  alias_add       Register HTTP, HTTPS verified for localhost or h2c.",
-      "  alias_remove    Remove a static alias by name and optional path.",
+      "  alias_remove    Remove a static alias by name and path, excluding Compose routes.",
       "  bg_list         List background apps (also bg_status and bg_logs).",
       "  bg_start        Start a background app (background profile; also bg_stop, bg_restart).",
       "  tools_profiles  Show active and available profiles.",

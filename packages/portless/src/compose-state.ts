@@ -1,5 +1,6 @@
 import { createServer } from "node:net";
-import { allocatePorts, projectLabel } from "./compose.js";
+import { allocatePorts, projectLabel, type ComposeContainers } from "./compose.js";
+import { RouteStore } from "./routes.js";
 import { withTrustedStateDirAsync, type TrustedStateDir } from "./state-dir.js";
 
 const FILE = "compose-ports.json";
@@ -74,15 +75,34 @@ export async function reserveComposePorts(
   );
 }
 
-export async function releaseComposePorts(dir: string, project: string): Promise<void> {
+/** Release routes before their reservations. A stopped service can restart on its saved port. */
+export async function pruneComposeState(
+  dir: string,
+  project: string,
+  remaining: ComposeContainers
+): Promise<void> {
   await withTrustedStateDirAsync(dir, (handle) =>
     handle.withLockAsync(LOCK, () => {
       const projects = readReservations(handle);
-      if (projects.delete(project)) {
-        if (projects.size)
-          handle.writeAtomicFile(FILE, JSON.stringify(Object.fromEntries(projects)), 0o600);
-        else handle.removeFile(FILE);
+      const bindings = projects.get(project) ?? {};
+      const retained = new Set(remaining.ports.values());
+      let changed = false;
+      for (const [key, port] of Object.entries(bindings)) {
+        // Docker omits Publishers for stopped containers. Use the original
+        // service name in service:target, even if labels changed its hostname.
+        if (remaining.services.has(key.slice(0, key.lastIndexOf(":")))) {
+          retained.add(port);
+        } else {
+          delete bindings[key];
+          changed = true;
+        }
       }
+      new RouteStore(dir).removeInactiveComposeRoutes(project, retained);
+      if (!changed) return;
+      if (!Object.keys(bindings).length) projects.delete(project);
+      if (projects.size)
+        handle.writeAtomicFile(FILE, JSON.stringify(Object.fromEntries(projects)), 0o600);
+      else handle.removeFile(FILE);
     })
   );
 }

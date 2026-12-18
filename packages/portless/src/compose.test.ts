@@ -11,6 +11,7 @@ import {
   readsComposeFromStdin,
   routePort,
   splitComposeArgs,
+  upFlagEnabled,
   type ComposeModel,
 } from "./compose.js";
 
@@ -163,6 +164,12 @@ describe("buildUpArgs", () => {
 });
 
 describe("isDetachedUp", () => {
+  it("recognizes enabled no-start flags only in up options", () => {
+    expect(upFlagEnabled(["--no-start"], "--no-start")).toBe(true);
+    expect(upFlagEnabled(["--no-start", "--no-start=false"], "--no-start")).toBe(false);
+    expect(upFlagEnabled(["--", "--no-start"], "--no-start")).toBe(false);
+  });
+
   it("detects detached and wait modes", () => {
     expect(isDetachedUp(["-d"])).toBe(true);
     expect(isDetachedUp(["--detach", "web"])).toBe(true);
@@ -340,16 +347,20 @@ describe("parseContainers", () => {
     expect(c.ports.get("web:80")).toBe(1);
   });
 
-  it("lists stopped containers' projects but not their ports", () => {
+  it("keeps service identities when stopped or restarting containers lose their publishers", () => {
     const c = parseContainers(
       row("old", "exited", [{ TargetPort: 80, PublishedPort: 1, Protocol: "tcp" }])
     );
     expect(c.projects).toEqual(["shop"]);
+    expect(c.services.get("old")).toBe("exited");
     expect(c.ports.size).toBe(0);
+    const restarting = parseContainers('{"Project":"shop","Service":"web","State":"restarting"}');
+    expect(restarting.services.get("web")).toBe("restarting");
+    expect(restarting.ports.size).toBe(0);
   });
 
   it("returns nothing for empty output", () => {
-    expect(parseContainers("\n")).toEqual({ projects: [], ports: new Map() });
+    expect(parseContainers("\n")).toEqual({ projects: [], services: new Map(), ports: new Map() });
   });
 });
 

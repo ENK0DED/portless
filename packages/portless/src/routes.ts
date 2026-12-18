@@ -672,12 +672,12 @@ export class RouteStore {
     });
   }
 
-  /** A partial compose down can leave unselected services running. */
-  removeInactiveComposeRoutes(project: string, live: ReadonlySet<number>): void {
+  /** A partial compose down can leave running and stopped siblings. */
+  removeInactiveComposeRoutes(project: string, retained: ReadonlySet<number>): void {
     this.withLock((handle) => {
       const { routes, orphans } = this.loadRoutesForWrite(false, true, handle);
       const kept = routes.filter(
-        (route) => route.pid !== 0 || route.composeProject !== project || live.has(route.port)
+        (route) => route.pid !== 0 || route.composeProject !== project || retained.has(route.port)
       );
       if (kept.length !== routes.length) this.saveRoutes(handle, kept, orphans);
     });
@@ -928,7 +928,9 @@ export class RouteStore {
         .split("/")[0]
         .toLowerCase();
       const routes = this.loadAndMigrateRoutes(true, handle);
-      const aliases = routes.filter((r) => r.pid === 0 && routePathPrefix(r) === prefix);
+      const aliases = routes.filter(
+        (r) => r.pid === 0 && r.composeProject === undefined && routePathPrefix(r) === prefix
+      );
       const selected = aliases.filter((r) => hostnames.includes(r.hostname));
       if (!hostnames.includes(exact)) {
         const former = aliases.filter((r) => r.hostname === exact);

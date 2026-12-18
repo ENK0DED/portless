@@ -79,6 +79,22 @@ describe("RouteStore", () => {
     expect(store.loadRoutes().map((r) => r.port)).toEqual([4001, 4002]);
   });
 
+  it("keeps detached Compose routes when removing static aliases on current or former suffixes", () => {
+    const options = { composeProject: "shop" };
+    store.addRoute("web.shop.localhost", 14001, 0, false, options);
+    store.addRoute("web.shop.old", 14001, 0, false, options);
+    store.addRoute("manual.shop.localhost", 14002, 0);
+    expect(store.removeStaticAliases("web.shop", ["web.shop.localhost"])).toEqual([]);
+    expect(store.removeStaticAliases("web.shop.old", ["web.shop.old.localhost"])).toEqual([]);
+    expect(store.removeStaticAliases("manual.shop", ["manual.shop.localhost"])).toEqual([
+      "manual.shop.localhost",
+    ]);
+    expect(store.loadRoutes().map((route) => route.hostname)).toEqual([
+      "web.shop.localhost",
+      "web.shop.old",
+    ]);
+  });
+
   it("does not guess between a full former hostname and a current alias", () => {
     store.addRoute("app.old", 4000, 0);
     store.addRoute("app.old.test", 4001, 0);

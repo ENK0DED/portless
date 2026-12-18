@@ -1,5 +1,5 @@
 /**
- * Docker Compose support. Pure planning lives here, process wiring in cli.ts.
+ * Docker Compose support. Pure planning lives here, process wiring in compose-cli.ts.
  *
  * The approach: resolve the project with `docker compose config --format json`
  * (compose does interpolation, `extends`, `include`, and multi-file merges),
@@ -251,18 +251,20 @@ export function buildUpArgs(opts: {
   ];
 }
 
-/** Whether `up` arguments leave compose running in the foreground. */
-export function isDetachedUp(rest: readonly string[]): boolean {
-  let detached = false;
-  let wait = false;
+/** Read the last value of a boolean Compose up option before the argument separator. */
+export function upFlagEnabled(rest: readonly string[], ...names: string[]): boolean {
+  let enabled = false;
   for (const arg of rest) {
     if (arg === "--") break;
     const [flag, value] = arg.split("=", 2);
-    const enabled = value === undefined || isBooleanTrue(value);
-    if (flag === "-d" || flag === "--detach") detached = enabled;
-    if (flag === "--wait") wait = enabled;
+    if (names.includes(flag!)) enabled = value === undefined || isBooleanTrue(value);
   }
-  return detached || wait;
+  return enabled;
+}
+
+/** Whether `up` leaves the project running in the background. */
+export function isDetachedUp(rest: readonly string[]): boolean {
+  return upFlagEnabled(rest, "-d", "--detach") || upFlagEnabled(rest, "--wait");
 }
 
 export interface ComposePort {
@@ -488,6 +490,8 @@ export function planCompose(model: ComposeModel, opts: PlanOptions): ComposePlan
 export interface ComposeContainers {
   /** Compose project names seen, in order. */
   projects: string[];
+  /** All observed service states, including stopped containers without publishers. */
+  services: Map<string, string>;
   /** Host ports published by running containers, keyed by "service:target". */
   ports: Map<string, number>;
 }
@@ -497,7 +501,7 @@ export interface ComposeContainers {
  * object per line; older versions print a single array.
  */
 export function parseContainers(output: string): ComposeContainers {
-  const result: ComposeContainers = { projects: [], ports: new Map() };
+  const result: ComposeContainers = { projects: [], services: new Map(), ports: new Map() };
   const trimmed = output.trim();
   if (!trimmed) return result;
   const rows = (
@@ -515,7 +519,9 @@ export function parseContainers(output: string): ComposeContainers {
   }>;
   for (const r of rows) {
     if (r.Project && !result.projects.includes(r.Project)) result.projects.push(r.Project);
-    if (!r.Service || (r.State && r.State !== "running")) continue;
+    if (!r.Service) continue;
+    result.services.set(r.Service, r.State ?? "running");
+    if (r.State && r.State !== "running") continue;
     for (const p of r.Publishers ?? []) {
       if (!p.PublishedPort || !p.TargetPort || (p.Protocol ?? "tcp") !== "tcp") continue;
       const key = `${r.Service}:${p.TargetPort}`;

@@ -20,17 +20,28 @@ if (args.includes("config")) {
   console.log(JSON.stringify({name:"shop",services:{
     frontend:{labels:{"portless.name":"web"}, environment:{SECRET:"private$VALUE"},ports:[{target:80,published:"8080"}]},
     api:{ports:[{target:3000}]},
+    preview:{profiles:["experimental"], ports:[{target:4000}]},
     db:{ports:[{target:5432,published:"5432"}]}
   }}));
 } else if (args.includes("ps")) {
   if (process.env.FAIL_PS) process.exit(2);
-  if (fs.existsSync("running")) console.log(fs.readFileSync("running","utf8"));
+  if (fs.existsSync("running")) {
+    const rows = JSON.parse(fs.readFileSync("running","utf8"));
+    if (process.env.RESTART && (process.env.RESTART === "always" || !fs.existsSync("retried"))) {
+      fs.writeFileSync("retried", "yes");
+      const api = rows.find(row => row.Service === "api");
+      api.State = process.env.PENDING_STATE || "restarting";
+      api.Publishers = null;
+    }
+    console.log(JSON.stringify(args.includes("--all") ? rows : rows.filter(row => row.State === "running")));
+  }
 } else if (args.includes("up")) {
   const model = JSON.parse(fs.readFileSync(0, "utf8"));
   fs.writeFileSync("model", JSON.stringify(model));
-  const rows = Object.entries(model.services).map(([Service,svc]) => ({
-    Service, Project:"shop", State:"running",
-    Publishers:svc.ports.map(p => ({TargetPort:p.target, PublishedPort:Number(p.published)}))
+  const noStart = args.includes("--no-start");
+  const rows = Object.entries(model.services).filter(([,svc]) => !svc.profiles).map(([Service,svc]) => ({
+    Service, Project:"shop", State:noStart ? "created" : "running",
+    Publishers:noStart ? null : svc.ports.map(p => ({TargetPort:p.target, PublishedPort:Number(p.published)}))
   }));
   fs.writeFileSync("running", JSON.stringify(rows));
   if (process.env.ATTACHED) {
@@ -119,7 +130,38 @@ describe.skipIf(process.platform === "win32")("compose CLI using a fake docker b
     expect(fs.existsSync(dir)).toBe(false);
   });
 
-  it("reuses loopback ports, preserves aliases, and removes only stopped project routes", () => {
+  it.each(["restarting", "created"])(
+    "retries a %s service without requiring bindings for inactive profiles",
+    (state) => {
+      const result = run(["compose", "up", "-d"], { RESTART: "once", PENDING_STATE: state });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stderr).not.toContain("preview.shop");
+      expect(routes().some((route) => route.hostname === "api.shop.localhost")).toBe(true);
+      expect(calls().filter((args) => args.includes("ps")).length).toBeGreaterThanOrEqual(3);
+    }
+  );
+
+  it("does not require bindings when a detached up deliberately skips starting containers", () => {
+    const result = run(["compose", "up", "-d", "--no-start"]);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("up --wait");
+    expect(calls().filter((args) => args.includes("ps"))).toHaveLength(2);
+  });
+
+  it("reports a missing detached binding after retries and keeps ready routes", () => {
+    const result = run(["compose", "up", "-d"], { RESTART: "always" });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stderr).toContain("api.shop.localhost");
+    expect(result.stderr).toContain("up --wait");
+    expect(result.stderr).not.toContain("preview.shop");
+    expect(
+      routes()
+        .map((route) => route.hostname)
+        .sort()
+    ).toEqual(["web.shop.dev.localhost", "web.shop.localhost"]);
+  });
+
+  it("reuses loopback ports, preserves aliases, and removes only deleted project routes", () => {
     const up = ["compose", "-f", "-", "--profile=dev", "up", "--wait"];
     const first = run(up, {}, "from stdin");
     expect(first.status, first.stdout + first.stderr).toBe(0);
@@ -173,7 +215,16 @@ describe.skipIf(process.platform === "win32")("compose CLI using a fake docker b
     const down = ["compose", "-p", "shop", "down"];
     expect(run(down, { FAIL_DOWN: "1" }).status).toBe(3);
     expect(routes()).toHaveLength(6);
+    const ps = path.join(cwd, "running");
+    const rows = JSON.parse(fs.readFileSync(ps, "utf8"));
+    const frontend = rows.find((row: { Service: string }) => row.Service === "frontend");
+    frontend.State = "exited";
+    frontend.Publishers = null;
+    fs.writeFileSync(ps, JSON.stringify(rows));
     expect(run([...down, "api"]).status).toBe(0);
+    expect(JSON.parse(fs.readFileSync(reservations, "utf8"))).toEqual({
+      shop: { "frontend:80": Number(web.published) },
+    });
     expect(
       routes()
         .map((r) => r.hostname)
