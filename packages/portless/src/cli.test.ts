@@ -53,11 +53,28 @@ VeuruL5f30jD8PbGa2A91T5e1oaoL5ap6bdl
 -----END CERTIFICATE-----
 `;
 
+// Temporary HOME and PORTLESS_STATE_DIR do not isolate the startup service,
+// system hosts file or legacy state. Only disposable runners may run full clean.
+function canCleanMachine(): boolean {
+  return (
+    process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted"
+  );
+}
+const itOnHostedCI = it.runIf(canCleanMachine());
+
 /** Run the CLI with the given args and optional env/cwd overrides. */
 function run(
   args: string[],
   options?: { env?: Record<string, string | undefined>; cwd?: string; timeoutMs?: number }
 ) {
+  // Fail closed even for malformed launcher arguments. These tests must stay
+  // safe if a future parser silently drops a flag or an unexpected argument.
+  const clean = args.indexOf("clean");
+  const background = clean === 1 && args[0] === "bg";
+  const readOnly = ["--help", "-h", "--dry-run"].includes(args[clean + 1] ?? "");
+  if (clean !== -1 && !background && !readOnly && !canCleanMachine()) {
+    throw new Error("Refusing machine-wide cleanup outside a GitHub-hosted runner.");
+  }
   const env: Record<string, string | undefined> = {
     ...process.env,
     NO_COLOR: "1",
@@ -2294,43 +2311,47 @@ describe("CLI", () => {
         expect(readBgRegistry(tmpDir)).toHaveLength(1);
       });
 
-      it("portless clean stops bg entries before removing state", async () => {
-        const appPort = await getFreePort();
-        const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-cli-home-"));
-        expect(
-          run(
-            [
-              "bg",
-              "start",
-              "--name",
-              "clean-all",
-              "--app-port",
-              String(appPort),
-              ...longRunningCommand(),
-            ],
-            {
-              env: bgEnv(),
-            }
-          ).status
-        ).toBe(0);
-        const [entry] = readBgRegistry(tmpDir);
-
-        try {
-          // clean stops the proxy and the bg entry and waits for both to exit,
-          // which can pass the default 10 s on a loaded CI runner.
+      itOnHostedCI(
+        "portless clean stops bg entries before removing state",
+        async () => {
+          const appPort = await getFreePort();
+          const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-cli-home-"));
           expect(
-            run(["clean"], {
-              env: bgEnv({ HOME: homeDir, USERPROFILE: homeDir }),
-              timeoutMs: 30_000,
-            }).status
+            run(
+              [
+                "bg",
+                "start",
+                "--name",
+                "clean-all",
+                "--app-port",
+                String(appPort),
+                ...longRunningCommand(),
+              ],
+              {
+                env: bgEnv(),
+              }
+            ).status
           ).toBe(0);
-        } finally {
-          fs.rmSync(homeDir, { recursive: true, force: true });
-        }
+          const [entry] = readBgRegistry(tmpDir);
 
-        await expect(waitForPidGone(entry.pid)).resolves.toBe(true);
-        expect(fs.existsSync(path.join(tmpDir, "bg"))).toBe(false);
-      }, 60_000);
+          try {
+            // clean stops the proxy and the bg entry and waits for both to exit,
+            // which can pass the default 10 s on a loaded CI runner.
+            expect(
+              run(["clean"], {
+                env: bgEnv({ HOME: homeDir, USERPROFILE: homeDir }),
+                timeoutMs: 30_000,
+              }).status
+            ).toBe(0);
+          } finally {
+            fs.rmSync(homeDir, { recursive: true, force: true });
+          }
+
+          await expect(waitForPidGone(entry.pid)).resolves.toBe(true);
+          expect(fs.existsSync(path.join(tmpDir, "bg"))).toBe(false);
+        },
+        60_000
+      );
 
       it("portless prune removes dead bg entries without stopping live entries", async () => {
         const livePort = await getFreePort();
@@ -3009,6 +3030,27 @@ describe("CLI", () => {
   });
 
   describe("clean subcommand", () => {
+    it("blocks machine-wide cleanup on developer and self-hosted runners", () => {
+      // A nonexistent cwd also prevents a real launch if the guard regresses.
+      const cwd = path.join(CLI_PATH, "invalid-cwd");
+      try {
+        for (const runner of [undefined, "self-hosted"]) {
+          vi.stubEnv("RUNNER_ENVIRONMENT", runner);
+          for (const args of [
+            ["clean"],
+            ["clean", "typo"],
+            ["--script=dev", "clean"],
+            ["--script", "dev", "clean"],
+            ["clean", "typo", "--help"],
+          ]) {
+            expect(() => run(args, { cwd })).toThrow("machine-wide cleanup");
+          }
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it("prints help with --help", () => {
       const { status, stdout } = run(["clean", "--help"]);
       expect(status).toBe(0);
@@ -3024,12 +3066,12 @@ describe("CLI", () => {
     });
 
     it("rejects unknown arguments", () => {
-      const { status, stderr } = run(["clean", "typo"]);
+      const { status, stderr } = run(["clean", "--dry-run", "typo"]);
       expect(status).toBe(1);
       expect(stderr).toContain("Unknown argument");
     });
 
-    it("does not bypass when PORTLESS=0 is set", () => {
+    itOnHostedCI("does not bypass when PORTLESS=0 is set", () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-bypass-clean-"));
       const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-home-"));
       const { stderr } = run(["clean"], {
@@ -3046,7 +3088,7 @@ describe("CLI", () => {
     });
 
     it("does not bypass clean with extra args when PORTLESS=0", () => {
-      const { status, stderr } = run(["clean", "typo"], { env: { PORTLESS: "0" } });
+      const { status, stderr } = run(["clean", "--dry-run", "typo"], { env: { PORTLESS: "0" } });
       expect(status).toBe(1);
       expect(stderr).toContain("Unknown argument");
     });
@@ -7477,7 +7519,7 @@ describe("maintenance command contracts", () => {
     for (const args of [
       ["--lan", "list"],
       ["doctor", "--ngrok"],
-      ["--script=dev", "clean"],
+      ["--script=dev", "clean", "--dry-run"],
       ["proxy", "stop", "--h2c"],
       ["proxy", "start", "--idle-exit=-2"],
       ["proxy", "start", "--unknown"],
@@ -7501,14 +7543,21 @@ describe("maintenance command contracts", () => {
     });
     expect(remove.status, remove.stderr).toBe(0);
   });
-  it("previews only managed cleanup and reports JSON diagnostics without changing state", () => {
+  // This integration test scans the machine's legacy path as well as HOME.
+  // Local preview coverage uses isolated candidate directories in clean-utils.test.
+  itOnHostedCI("previews managed cleanup without changing state", () => {
     const file = path.join(dir, "routes.json");
     fs.writeFileSync(file, "[]", { mode: 0o600 });
     const preview = run(["clean", "--dry-run"], { env });
     expect(preview.status, preview.stderr).toBe(0);
     expect(preview.stdout).toContain(file);
     expect(fs.readFileSync(file, "utf8")).toBe("[]");
+  });
+  it("reports JSON diagnostics without changing state", () => {
+    const file = path.join(dir, "routes.json");
+    fs.writeFileSync(file, "[]", { mode: 0o600 });
     const doctor = run(["doctor", "--json"], { env });
+    expect(fs.readFileSync(file, "utf8")).toBe("[]");
     expect(JSON.parse(doctor.stdout)).toMatchObject({
       exitCode: doctor.status,
       findings: expect.any(Array),
