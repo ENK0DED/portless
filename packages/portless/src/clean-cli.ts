@@ -125,7 +125,7 @@ ${colors.bold("Options:")}
         selected += files.length;
         continue;
       }
-      const store = new RouteStore(dir);
+      const store = new RouteStore(dir, { onWarning: reportFailure });
       if (state.port !== null) {
         if (state.pid === null && (await isProxyRunning(state.port))) {
           reportFailure(`Cannot verify the proxy owner on port ${state.port}. Retaining ${dir}.`);
@@ -164,17 +164,19 @@ ${colors.bold("Options:")}
         continue;
       }
 
-      const tunnelAliasStore = new TunnelAliasStore(dir);
-      const aliases = tunnelAliasStore.loadAliases(true);
+      const tunnelAliasStore = new TunnelAliasStore(dir, { onWarning: reportFailure });
       const stopped = new Set<number>();
-      for (const route of store.loadRoutesRaw(true)) {
-        cleanupRouteSharing(route, { tunnelAliasStore, stoppedPids: stopped });
-      }
-      for (const alias of aliases) {
-        if (alias.managed && alias.tunnelPid && !stopped.has(alias.tunnelPid)) {
-          stopTunnelPid(alias.tunnelPid);
-          stopped.add(alias.tunnelPid);
-        }
+      const failedRoutes = store.cleanupAllSharing((route) =>
+        cleanupRouteSharing(route, { tunnelAliasStore, stoppedPids: stopped })
+      );
+      const { failed: failedAliases } = tunnelAliasStore.pruneManagedAliases(
+        stopTunnelPid,
+        stopped,
+        "all"
+      );
+      if (failedRoutes || failedAliases) {
+        reportFailure(`Sharing cleanup incomplete. Retaining ${dir} for retry.`);
+        continue;
       }
 
       const trust = attemptCATrustRemovalForCleanup([dir], untrustCA).get(dir);

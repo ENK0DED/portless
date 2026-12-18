@@ -692,6 +692,31 @@ export class RouteStore {
     return this.loadAndMigrateRoutes(strict);
   }
 
+  /** Full clean includes live owners. Record each completed stop before retrying others. */
+  cleanupAllSharing(stop: (route: RouteMapping) => void): number {
+    return this.withLock((handle) => {
+      const routes = this.loadAndMigrateRoutes(true, handle);
+      let failures = 0;
+      let changed = false;
+      const updated = routes.map((route) => {
+        if (!hasSharing(route)) return route;
+        const pending = { ...route };
+        try {
+          stop(pending);
+          changed = true;
+          return withoutSharing(route);
+        } catch (error) {
+          this.onWarning?.(`Sharing cleanup failed for ${route.hostname}: ${String(error)}`);
+          failures++;
+          if (SHARING_FIELDS.some((field) => pending[field] !== route[field])) changed = true;
+          return pending;
+        }
+      });
+      if (changed) this.saveRoutes(handle, updated);
+      return failures;
+    });
+  }
+
   /**
    * Remove all route entries whose owning process is dead and persist the
    * result. Returns the stale entries so the caller can act on them.

@@ -205,7 +205,8 @@ export class TunnelAliasStore {
   /** A legacy alias may be the only remaining record of its tunnel helper. */
   pruneManagedAliases(
     stop: (pid: number) => void,
-    stoppedPids = new Set<number>()
+    stoppedPids = new Set<number>(),
+    scope: "stale" | "all" = "stale"
   ): { removed: TunnelAlias[]; failed: number } {
     return this.withLock((handle) => {
       const aliases = this.readAliases(handle, true);
@@ -215,8 +216,8 @@ export class TunnelAliasStore {
       for (const alias of aliases) {
         if (
           !alias.managed ||
-          alias.routeOwnerPid === undefined ||
-          isProcessAlive(alias.routeOwnerPid)
+          (scope === "stale" &&
+            (alias.routeOwnerPid === undefined || isProcessAlive(alias.routeOwnerPid)))
         ) {
           kept.push(alias);
           continue;

@@ -2,6 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { stopTunnelPid } from "./tunnel.js";
+import { cleanupRouteSharing } from "./route-cleanup.js";
 import { handleClean } from "./clean-cli.js";
 import { updateHosts } from "./hosts-cli.js";
 import type { ServiceUninstallResult } from "./service.js";
@@ -108,6 +110,62 @@ describe("isolated cleanup", () => {
     expect(deps.cleanHosts).toHaveBeenCalledOnce();
     for (const dir of [dirs.home, dirs.legacy])
       expect(fs.existsSync(path.join(dir, "routes.json"))).toBe(false);
+  });
+
+  it("retries only outstanding shares after independent route and legacy alias failures", async () => {
+    const deps = dependencies();
+    const routes = path.join(dirs.home, "routes.json");
+    const aliases = path.join(dirs.home, "tunnel-aliases.json");
+    const app = { hostname: "app.localhost", port: 4000, pid: process.pid };
+    fs.writeFileSync(
+      routes,
+      JSON.stringify([
+        { ...app, tailscaleHttpsPort: 443, ngrokPid: 42001 },
+        { ...app, hostname: "other.localhost", ngrokPid: 42002 },
+      ])
+    );
+    fs.writeFileSync(
+      aliases,
+      JSON.stringify(
+        [42003, 42004].map((tunnelPid) => ({
+          externalHostname: `helper-${tunnelPid}.example.org`,
+          targetHostname: app.hostname,
+          managed: true,
+          tunnelPid,
+          routeOwnerPid: process.pid,
+        }))
+      ),
+      { mode: 0o600 }
+    );
+    vi.mocked(cleanupRouteSharing).mockImplementationOnce((route) => {
+      delete route.ngrokPid;
+      throw new Error("Cannot unregister Tailscale");
+    });
+    vi.mocked(stopTunnelPid).mockImplementationOnce(() => {
+      throw new Error("Cannot stop helper");
+    });
+    await handleClean(["clean"], deps);
+    expect(process.exitCode).toBe(1);
+    expect(deps.cleanHosts).not.toHaveBeenCalled();
+    expect(cleanupRouteSharing).toHaveBeenCalledTimes(2);
+    expect(stopTunnelPid).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fs.readFileSync(routes, "utf8"))).toEqual([
+      { ...app, tailscaleHttpsPort: 443 },
+      { ...app, hostname: "other.localhost" },
+    ]);
+    expect(JSON.parse(fs.readFileSync(aliases, "utf8"))).toMatchObject([{ tunnelPid: 42003 }]);
+
+    vi.clearAllMocks();
+    process.exitCode = undefined;
+    await handleClean(["clean"], deps);
+    expect(process.exitCode).toBeUndefined();
+    expect(cleanupRouteSharing).toHaveBeenCalledExactlyOnceWith(
+      { ...app, tailscaleHttpsPort: 443 },
+      expect.anything()
+    );
+    expect(stopTunnelPid).toHaveBeenCalledExactlyOnceWith(42003);
+    expect(fs.existsSync(routes)).toBe(false);
+    expect(fs.existsSync(aliases)).toBe(false);
   });
 
   it("preserves state when service discovery fails", async () => {
