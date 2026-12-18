@@ -430,7 +430,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "doctor",
     "Run doctor",
-    "Check local portless health, including the proxy, certificates, and routes. Linux trust checks account for pending system refreshes and accept NSS aliases with a matching SHA-256 fingerprint and TLS CA trust. Run portless trust to retry a failed refresh. Reports trust store capabilities and LAN publisher failures.",
+    "Check local portless health, including the proxy, certificates, and routes. Linux trust checks account for pending system refreshes and accept NSS aliases with a matching SHA-256 fingerprint and TLS CA trust. Run portless trust to retry a failed refresh. Reports trust store capabilities, LAN publisher failures and any unavailable registries in snapshot.state.unavailableRegistries.",
     { json: JSON_PROPERTY },
     [],
     {
@@ -1712,7 +1712,7 @@ export function printMcpHelp(): void {
       "  list            List active routes and shared URLs (orphaned dev servers are marked).",
       "  get             Print an app URL, require active routes or return a port.",
       "  wait_for_app    Wait for a registered loopback TCP listener (30s default).",
-      "  doctor          Inspect local health, optionally as JSON (diagnostics profile).",
+      "  doctor          Inspect health and unreadable state, optionally as JSON (diagnostics profile).",
       "  prune           Retry failed share cleanup after restoring provider tools.",
       "  proxy_start     Set idleExit in seconds (0 disables, proxy profile).",
       "  alias_add       Register HTTP, HTTPS verified for localhost or h2c.",

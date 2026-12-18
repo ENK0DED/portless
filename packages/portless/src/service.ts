@@ -449,14 +449,29 @@ function resolveUserContext(platform: SupportedPlatform): UserContext {
     return { home, uid: sudoUid, gid: sudoGid, username: sudoUser };
   }
 
-  const userInfo = os.userInfo();
   return {
     home: os.homedir(),
     xdgConfigHome: process.env.XDG_CONFIG_HOME,
     uid: process.getuid?.()?.toString(),
     gid: process.getgid?.()?.toString(),
-    username: userInfo.username,
   };
+}
+
+function showLingerHint(): void {
+  let username: string;
+  try {
+    username = os.userInfo().username;
+  } catch {
+    // A numeric UID may have a home directory but no user database entry.
+    return;
+  }
+  if (!fs.existsSync(`/var/lib/systemd/linger/${username}`)) {
+    console.log(
+      colors.gray(
+        `User services start at login. Run \`loginctl enable-linger ${username}\` to start at boot before login.`
+      )
+    );
+  }
 }
 
 function buildProxyCommand(entryScript: string, serviceConfig: ServiceInstallConfig): string[] {
@@ -528,6 +543,45 @@ function linuxUnitPath(scope: LinuxServiceScope, userHome: string, xdgConfigHome
 
 function systemctlArgs(scope: LinuxServiceScope, args: string[]): string[] {
   return scope === "user" ? ["--user", ...args] : args;
+}
+
+/** A shell profile can set XDG_CONFIG_HOME after the user manager started. */
+function verifyUserUnitPath(unitPath: string, runner: CommandRunner): void {
+  const dir = path.posix.dirname(unitPath);
+  const result = runner("systemctl", ["--user", "show", "-p", "UnitPath", "--value"]);
+  if (result.status !== 0 || !result.stdout?.trim()) {
+    const detail = result.stderr?.trim() || result.error?.message || "UnitPath is unavailable.";
+    throw new Error(`Cannot check the systemd user unit search path. ${detail}`);
+  }
+  const paths = result.stdout.trim().split(/\s+(?=\/)/);
+  if (paths.includes(dir)) return;
+  const realDir = realPathOrNull(dir);
+  if (realDir && paths.some((entry) => realPathOrNull(entry) === realDir)) return;
+
+  // UnitPath omits empty directories. For first installs check the manager's
+  // own environment, keeping its other values out of the error message.
+  if (!fs.existsSync(dir) || fs.readdirSync(dir).length === 0) {
+    const env = runner("systemctl", ["--user", "show-environment"]);
+    if (env.status === 0 && env.stdout) {
+      const lines = env.stdout.split("\n");
+      const read = (key: string) =>
+        lines
+          .find((line) => line.startsWith(key + "="))
+          ?.slice(key.length + 1)
+          .replace(/^(['"])(.*)\1$/, "$2");
+      const override = read("SYSTEMD_UNIT_PATH");
+      if (override?.split(":").includes(dir)) return;
+      if (!override || override.endsWith(":")) {
+        const home = read("HOME") ?? "";
+        const xdg = read("XDG_CONFIG_HOME");
+        if (linuxUnitPath("user", home, xdg) === unitPath) return;
+      }
+    }
+  }
+  throw new Error(
+    `Cannot verify ${dir} in the systemd user unit search path. ` +
+      "Match XDG_CONFIG_HOME to the user manager and retry portless service install."
+  );
 }
 
 function findInstalledLinuxScopes(
@@ -1269,6 +1323,7 @@ async function installService(
       throw new Error(
         "Cannot bind this port as a systemd user service. " + bind.reason + " Try --port 8443."
       );
+    verifyUserUnitPath(candidate.unitPath, runner);
     if (installConfig.extraEnv.PORTLESS_SYNC_HOSTS === undefined)
       installConfig.extraEnv.PORTLESS_SYNC_HOSTS = "0";
   } else {
@@ -1314,17 +1369,7 @@ async function installService(
     runRequired(runner, "systemctl", systemctlArgs(spec.scope, ["daemon-reload"]));
     runRequired(runner, "systemctl", systemctlArgs(spec.scope, ["enable", spec.serviceName]));
     runRequired(runner, "systemctl", systemctlArgs(spec.scope, ["restart", spec.serviceName]));
-    if (
-      spec.scope === "user" &&
-      user.username &&
-      !fs.existsSync(`/var/lib/systemd/linger/${user.username}`)
-    ) {
-      console.log(
-        colors.gray(
-          `User services start at login. Run \`loginctl enable-linger ${user.username}\` to start at boot before login.`
-        )
-      );
-    }
+    if (spec.scope === "user") showLingerHint();
   } else {
     fs.mkdirSync(spec.scriptDir, { recursive: true });
     fs.writeFileSync(spec.scriptPath, spec.script);
@@ -1543,6 +1588,7 @@ ${colors.bold("Notes:")}
   environment variables are provided during install.
   macOS and system-wide Linux installations use a root-owned service.
   Linux Node installations under your home use a systemd user unit at login.
+  Install checks the user manager's unit search path before changing files.
   Choose a port the user can bind. Idle exit is disabled for installed services.
   Windows installs a Task Scheduler startup task that runs as SYSTEM.
 `);

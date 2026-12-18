@@ -4572,7 +4572,7 @@ mDNS tooling, background apps, the Node binary pinned by an installed
 startup service, tunnel providers, Tailscale, and NetBird.
 
 Doctor never starts, stops, trusts, syncs, prunes, cleans, or modifies portless
-state.
+state. Unreadable state is reported with the affected registries.
 
 ${colors.bold("Options:")}
   --json                 Write the diagnostic report as JSON

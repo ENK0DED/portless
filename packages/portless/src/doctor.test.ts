@@ -539,6 +539,110 @@ describe("doctor probes", () => {
 });
 
 describe("collectDoctorSnapshot", () => {
+  async function inspectFixture(dir: string) {
+    const snapshot = await collectDoctorSnapshot({
+      version: "1.0.0",
+      state: {
+        dir,
+        port: 1355,
+        tls: false,
+        tld: "localhost",
+        tlds: ["localhost"],
+        lanMode: false,
+        lanIp: null,
+      },
+      dependencies: {
+        isProxyRunning: async () => false,
+        isPortListening: async () => false,
+        managedHostnames: () => [],
+        resolvesHostname: async () => true,
+        isCATrusted: () => {
+          throw new Error("Unexpected CA inspection");
+        },
+        nssCertutilMissingWarning: () => undefined,
+        mdnsSupport: () => ({ supported: false }),
+        probeTool: () => tool("ready"),
+        installedServiceNode: () => undefined,
+        trustCapabilities: () => ({
+          automatic: true,
+          systemStore: "test-store",
+          windowsStore: false,
+        }),
+      },
+    });
+    return evaluateDoctor(snapshot);
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "returns a JSON report without reading or changing an unsafe state directory",
+    async () => {
+      const dir = makeTempDir();
+      writeFixture(path.join(dir, "ca.pem"), "untrusted");
+      writeFixture(path.join(dir, "routes.json"), "invalid");
+      fs.chmodSync(dir, 0o770);
+      const report = await inspectFixture(dir);
+      expect(JSON.parse(JSON.stringify(report))).toMatchObject({
+        exitCode: 1,
+        snapshot: {
+          state: { status: "unreadable" },
+          routes: [],
+          background: [],
+          certificates: { trusted: null },
+          warnings: [expect.stringContaining("other users can write")],
+        },
+      });
+      expect(
+        report.findings.some((f) =>
+          /are registered|is not running|has not been created/.test(f.message)
+        )
+      ).toBe(false);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o770);
+      expect(fs.readdirSync(dir).sort()).toEqual(["ca.pem", "routes.json"]);
+      expect(fs.readFileSync(path.join(dir, "routes.json"), "utf8")).toBe("invalid");
+    }
+  );
+
+  it("reports an unreadable background registry and still inspects routes", async () => {
+    const dir = makeTempDir();
+    writeFixture(path.join(dir, "bg"), "not a directory");
+    writeFixture(
+      path.join(dir, "routes.json"),
+      JSON.stringify([{ hostname: "app.localhost", port: 4173, pid: 0 }])
+    );
+    const report = await inspectFixture(dir);
+    expect(report.snapshot.routes[0]?.hostname).toBe("app.localhost");
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({
+        message: expect.stringContaining("Cannot read background registry"),
+      })
+    );
+    expect(report.findings.some((f) => f.message.includes("No background apps"))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, "bg"), "utf8")).toBe("not a directory");
+  });
+
+  it("reports an unreadable route file and still inspects background apps", async () => {
+    const dir = makeTempDir();
+    fs.mkdirSync(path.join(dir, "routes.json"), { mode: 0o700 });
+    const report = await inspectFixture(dir);
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({ message: expect.stringContaining("Cannot read route registry") })
+    );
+    expect(report.findings.some((f) => f.message.includes("No routes"))).toBe(false);
+    expect(report.findings.some((f) => f.message.includes("No background apps"))).toBe(true);
+    expect(fs.statSync(path.join(dir, "routes.json")).isDirectory()).toBe(true);
+  });
+
+  it("distinguishes malformed registries from empty ones", async () => {
+    const dir = makeTempDir();
+    fs.mkdirSync(path.join(dir, "bg"), { mode: 0o700 });
+    writeFixture(path.join(dir, "bg", "registry.json"), "invalid");
+    writeFixture(path.join(dir, "routes.json"), "invalid");
+    const report = await inspectFixture(dir);
+    expect(report.snapshot.state.unavailableRegistries).toEqual(["route", "background"]);
+    expect(report.snapshot.warnings).toHaveLength(2);
+    expect(report.findings.some((f) => f.message.includes("are registered"))).toBe(false);
+  });
+
   it("uses the HTTPS port default when no persisted proxy state exists", async () => {
     const stateDir = makeTempDir();
     const previousHttps = process.env.PORTLESS_HTTPS;
