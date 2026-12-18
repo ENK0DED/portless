@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { discoverState } from "./cli-utils.js";
+import { discoverState, killTree } from "./cli-utils.js";
 import colors from "./colors.js";
 import { RouteConflictError, RouteStore } from "./routes.js";
 import { formatUrl, isErrnoException } from "./utils.js";
@@ -390,12 +390,19 @@ async function composeUp(
         pending = undefined;
       });
   }, 1000);
-  process.on("SIGINT", () => {
-    // Windows delivers Ctrl+C to both processes through their shared console.
-    if (process.platform !== "win32") child.kill("SIGINT");
-  });
-  process.on("SIGTERM", () => child.kill("SIGTERM"));
-  if (process.platform !== "win32") process.on("SIGHUP", () => child.kill("SIGHUP"));
+  if (process.platform === "win32") {
+    // Both processes already receive Ctrl+C through the shared console.
+    process.on("SIGINT", () => {});
+    process.on("SIGTERM", () => child.kill("SIGTERM"));
+  } else {
+    // Docker can rely on terminal delivery to its Compose plugin. Signal the
+    // isolated group so the plugin receives the same interrupt as its parent.
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      process.on(signal, () => {
+        if (child.exitCode === null && child.signalCode === null) killTree(child, signal);
+      });
+    }
+  }
   const code = await exited;
   clearInterval(timer);
   await pending;

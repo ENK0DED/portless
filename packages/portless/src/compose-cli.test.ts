@@ -52,7 +52,20 @@ if (args.includes("config")) {
       clearTimeout(timeout);
       setTimeout(() => process.exit(0), 200);
     });
-    console.log("ready");
+    // Docker can leave terminal signal delivery to the Compose plugin.
+    // Count both processes independently, without a Docker daemon.
+    const plugin = require("node:child_process").spawn(process.execPath, ["-e", [
+      'const timeout = setTimeout(() => process.exit(9), 4000)',
+      'process.on("SIGINT", () => {',
+      '  require("node:fs").appendFileSync("plugin-interrupts", "I")',
+      '  clearTimeout(timeout)',
+      '  setTimeout(() => process.exit(0), 100)',
+      '})',
+      'console.log("ready")',
+    ].join("\\n")], { stdio: "inherit" });
+    plugin.on("exit", code => {
+      if (code !== 0) process.exit(8);
+    });
   }
   if (process.env.ATTACHED) {
     const poll = setInterval(() => {
@@ -286,6 +299,7 @@ describe.skipIf(process.platform === "win32")("compose CLI using a fake docker b
     });
     expect((await closed)[0]).toBe(0);
     expect(fs.readFileSync(path.join(cwd, "interrupts"), "utf8")).toBe("I");
+    expect(fs.readFileSync(path.join(cwd, "plugin-interrupts"), "utf8")).toBe("I");
   }, 15000);
 
   it("registers foreground apps while running and releases them on exit", () => {
