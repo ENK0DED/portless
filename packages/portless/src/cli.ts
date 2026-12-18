@@ -23,7 +23,6 @@ import {
   isCATrusted,
   nssCertutilMissingWarning,
   trustCA,
-  untrustCA,
 } from "./certs.js";
 import { createHttpRedirectServer, createProxyServer } from "./proxy.js";
 import type { RouteProtocol, TunnelAlias, TunnelProviderName } from "./types.js";
@@ -38,12 +37,7 @@ import {
   parsePort,
 } from "./utils.js";
 import { getUrl } from "./api.js";
-import {
-  syncHostsFile,
-  cleanHostsFile,
-  shouldAutoSyncHosts,
-  deduplicateHostnames,
-} from "./hosts.js";
+import { cleanHostsFile, shouldAutoSyncHosts, deduplicateHostnames } from "./hosts.js";
 import { generateHostsSyncToken, writeHostsSyncToken } from "./hosts-sync-auth.js";
 import {
   FILE_MODE,
@@ -155,11 +149,8 @@ import {
   waitForProxy,
 } from "./cli-utils.js";
 import type { AppPortAllocation } from "./cli-utils.js";
-import {
-  attemptCATrustRemovalForCleanup,
-  collectStateDirsForCleanupWithFailures,
-  removePortlessStateFiles,
-} from "./clean-utils.js";
+import { handleClean } from "./clean-cli.js";
+import { HOSTS_DISPLAY, updateHosts } from "./hosts-cli.js";
 import {
   getLocalNetworkIp,
   isMdnsSupported,
@@ -187,7 +178,7 @@ import { formatViteAllowedHosts } from "./vite.js";
 import { buildServiceUninstallSudoArgs, handleService, tryUninstallService } from "./service.js";
 import { handleCompose } from "./compose-cli.js";
 import { runMcp } from "./mcp.js";
-import { handleBg, pruneBgEntriesForState, stopBgEntriesForState } from "./bg.js";
+import { handleBg, pruneBgEntriesForState } from "./bg.js";
 import { routeProviders } from "./route-providers.js";
 import { DeadOwnerSharingStopper, cleanupRouteSharing } from "./route-cleanup.js";
 import { PORTLESS_BG_ID_ENV, PORTLESS_BG_READY_PATH_ENV, writeBgReadyFile } from "./bg-ready.js";
@@ -214,7 +205,6 @@ type LoadedAppConfig = {
 /** Display-friendly hosts file path. */
 const WHOLE_APP_TUNNEL_NOTICE =
   "  Notice: the tunnel exposes the whole app, including paths outside the route prefix.";
-const HOSTS_DISPLAY = isWindows ? "hosts file" : "/etc/hosts";
 
 /**
  * Interval (ms) at which the proxy daemon checks whether the owner of any
@@ -420,11 +410,13 @@ function sudoStop(port: number): boolean {
   return result.status === 0;
 }
 
-function runCleanWithSudo(reason: string): boolean {
-  console.log(colors.yellow(`${reason} Requesting sudo...`));
+function runHostsWithSudo(command: "sync" | "clean"): boolean {
+  console.log(
+    colors.yellow(`Writing to ${HOSTS_DISPLAY} requires elevated privileges. Requesting sudo...`)
+  );
   const result = spawnSync(
     "sudo",
-    ["env", ...collectPortlessEnvArgs(), process.execPath, getEntryScript(), "clean"],
+    ["env", ...collectPortlessEnvArgs(), process.execPath, getEntryScript(), "hosts", command],
     {
       stdio: "inherit",
       timeout: SUDO_SPAWN_TIMEOUT_MS,
@@ -3196,7 +3188,13 @@ const COMMANDS: Command[] = [
   {
     name: "clean",
     description: "Remove portless artifacts from this machine",
-    dispatch: handleClean,
+    dispatch: (args) =>
+      handleClean(args, {
+        stopProxy,
+        uninstallService: () => tryUninstallService(getEntryScript()),
+        uninstallWithSudo: runServiceUninstallWithSudo,
+        cleanHosts: () => updateHosts("clean", [], runHostsWithSudo),
+      }),
     usage: [
       `  ${colors.accent("portless clean")}                   Remove portless state, trust entry, and hosts block`,
     ],
@@ -4011,7 +4009,7 @@ ${colors.bold("Options:")}
   --idle-exit [seconds]         Stop after the last app exits (5s if omitted, 0 disables)
   --quiet, --no-stdin           Hide foreground launch progress or detach child input
   --active, --port              Require an active route or print its port with get
-  --dry-run                     Preview clean without changing state
+  --dry-run                     Preview clean and report unsafe directories
   --routes-cleanup-interval <s> Sweep dead routes every <s> seconds (default 300, 0 disables)
   --state-dir <path>            Use a custom state directory with service install
   --app-port <number>           Use a fixed app port; browser-blocked ports are rejected
@@ -4249,176 +4247,6 @@ async function handleTrust(): Promise<void> {
 
   console.error(colors.red(`Failed to trust CA: ${result.error}`));
   process.exit(1);
-}
-
-async function handleClean(args: string[]): Promise<void> {
-  if (args[1] === "--help" || args[1] === "-h") {
-    console.log(`
-${colors.bold("portless clean [--dry-run]")} - Remove portless artifacts from this machine.
-
-Stops the proxy if it is running, uninstalls the startup service if installed,
-removes the local CA from the OS trust store when it was installed by portless,
-deletes known files under state directories (~/.portless, the system state
-directory, and PORTLESS_STATE_DIR when set), and removes the portless block
-from ${HOSTS_DISPLAY}.
-
-Only allowlisted filenames under each state directory are deleted. Custom
-certificate paths from --cert and --key are never removed. If trust removal
-fails, the CA certificate and key are retained so clean can safely retry.
-On macOS, clean selects each local CA by its SHA-256 fingerprint.
-
-macOS/Linux may prompt for sudo when the proxy, trust store, or ${HOSTS_DISPLAY}
-require elevated privileges. On Windows, run as Administrator if needed.
-
-${colors.bold("Usage:")}
-  ${colors.accent("portless clean [--dry-run]")}
-
-${colors.bold("Options:")}
-  --dry-run              Preview cleanup without stopping, deleting or elevating
-  --help, -h             Show this help
-`);
-    process.exit(0);
-  }
-
-  const dryRun = args[1] === "--dry-run";
-  if (args.length > (dryRun ? 2 : 1)) {
-    console.error(colors.red(`Error: Unknown argument "${args[dryRun ? 2 : 1]}".`));
-    console.error(colors.accent("  portless clean --help"));
-    process.exit(1);
-  }
-
-  const plan = collectStateDirsForCleanupWithFailures();
-  if (dryRun) {
-    console.log("Dry run. No changes will be made.");
-    console.log(
-      "Would remove any installed startup service, stop tracked proxies, background apps and shares, remove local CA trust if present and clean the managed hosts block."
-    );
-    for (const filename of plan.files) console.log(`Would remove ${filename}`);
-    if (!plan.files.length) console.log("No state files selected.");
-  }
-  if (plan.failures.length) {
-    for (const file of plan.failures)
-      console.error(
-        colors.red(`Cannot safely clean ${file}. Check ownership, permissions and active locks.`)
-      );
-    process.exitCode = 1;
-    return;
-  }
-  if (dryRun) return;
-
-  const serviceResult = tryUninstallService(getEntryScript());
-  if (serviceResult.removed) {
-    console.log(colors.green("Removed startup service."));
-  } else if (serviceResult.needsElevation && !isWindows && (process.getuid?.() ?? -1) !== 0) {
-    if (
-      !runServiceUninstallWithSudo("Removing the startup service requires elevated privileges.")
-    ) {
-      console.error(colors.red("Failed to remove startup service with sudo."));
-      process.exit(1);
-    }
-  } else if (serviceResult.error) {
-    const adminHint = isWindows ? " Run as Administrator and try again." : "";
-    const message = `Could not remove startup service: ${serviceResult.error}${adminHint}`;
-    console.error(colors.red(message));
-    process.exitCode = 1;
-    return;
-  }
-
-  let failed = false;
-  function reportFailure(message: string) {
-    failed = true;
-    console.error(colors.red(message));
-  }
-
-  for (const dir of plan.dirs) {
-    try {
-      const store = new RouteStore(dir);
-      const state = new ProxyState(dir).read();
-      if (state.port !== null) {
-        if (state.pid === null && (await isProxyRunning(state.port))) {
-          reportFailure(`Cannot verify the proxy owner on port ${state.port}. Retaining ${dir}.`);
-          continue;
-        }
-        if (state.pid !== null) {
-          if (isProcessAlive(state.pid)) {
-            if (
-              !(await isProxyRunning(state.port)) ||
-              (state.startTime && getProcessStartTime(state.pid) !== state.startTime)
-            ) {
-              reportFailure(`Cannot verify proxy PID ${state.pid}. Retaining ${dir}.`);
-              continue;
-            }
-            await stopProxy(store, state.port, state.tls);
-            const deadline = Date.now() + 5000;
-            while (Date.now() < deadline && (await isProxyRunning(state.port))) {
-              await new Promise((resolve) => setTimeout(resolve, 100));
-            }
-            if (await isProxyRunning(state.port)) {
-              reportFailure(`Proxy still running on port ${state.port}. Retaining ${dir}.`);
-              continue;
-            }
-          }
-        }
-      } else if (state.pid !== null && isProcessAlive(state.pid)) {
-        reportFailure(`Cannot verify the port for proxy PID ${state.pid}. Retaining ${dir}.`);
-        continue;
-      }
-
-      const result = await stopBgEntriesForState(dir);
-      if (result.stopped > 0)
-        console.log(colors.green(`Stopped ${result.stopped} background app(s).`));
-      if (result.failed > 0) {
-        reportFailure(`Could not stop ${result.failed} background app(s). Retaining ${dir}.`);
-        continue;
-      }
-
-      const tunnelAliasStore = new TunnelAliasStore(dir);
-      const aliases = tunnelAliasStore.loadAliases(true);
-      const stopped = new Set<number>();
-      for (const route of store.loadRoutesRaw(true)) {
-        cleanupRouteSharing(route, { tunnelAliasStore, stoppedPids: stopped });
-      }
-      for (const alias of aliases) {
-        if (alias.managed && alias.tunnelPid && !stopped.has(alias.tunnelPid)) {
-          stopTunnelPid(alias.tunnelPid);
-          stopped.add(alias.tunnelPid);
-        }
-      }
-
-      const trust = attemptCATrustRemovalForCleanup([dir], untrustCA).get(dir);
-      if (trust?.removed)
-        console.log(colors.green("Removed local CA from the system trust store."));
-      else if (trust)
-        reportFailure(
-          `Could not remove CA trust in ${dir}: ${trust.error ?? "unknown error"}. Retained CA identity files for retry.`
-        );
-      const failures = removePortlessStateFiles(dir, {
-        preserveCAIdentity: !!trust && !trust.removed,
-      });
-      for (const file of failures) reportFailure(`Could not remove ${file}.`);
-      if (!failures.length && (!trust || trust.removed))
-        console.log(colors.green(`Removed portless state files from ${dir}.`));
-    } catch (error) {
-      reportFailure(
-        `Could not finish cleanup in ${dir}. Retaining state for retry. ${String(error)}`
-      );
-    }
-  }
-
-  if (cleanHostsFile()) {
-    console.log(colors.green(`Removed portless entries from ${HOSTS_DISPLAY}.`));
-  } else if (!failed && !isWindows && process.getuid?.() !== 0) {
-    if (!runCleanWithSudo(`Updating ${HOSTS_DISPLAY} requires elevated privileges.`)) {
-      reportFailure(`Failed to update ${HOSTS_DISPLAY}. Run: sudo portless clean`);
-    }
-  } else {
-    reportFailure(
-      `Could not remove portless entries from ${HOSTS_DISPLAY}${isWindows ? " (run as Administrator)." : "."}`
-    );
-  }
-
-  if (failed) process.exitCode = 1;
-  else console.log(colors.green("Clean finished."));
 }
 
 async function handlePrune(args: string[]): Promise<void> {
@@ -5097,7 +4925,8 @@ ${colors.bold("Usage:")}
 
 ${colors.bold("Auto-sync:")}
   The proxy updates ${HOSTS_DISPLAY} for route hostnames by default. Disable with
-  PORTLESS_SYNC_HOSTS=0. If a route hostname will not resolve, the command that
+  PORTLESS_SYNC_HOSTS=0. Repair ambiguous portless markers manually.
+  If a route hostname will not resolve, the command that
   registered it warns instead of failing silently and points you to:
     ${colors.accent("portless hosts sync")}
 `);
@@ -5105,32 +4934,7 @@ ${colors.bold("Auto-sync:")}
   }
 
   if (args[1] === "clean") {
-    if (cleanHostsFile()) {
-      console.log(colors.green(`Removed portless entries from ${HOSTS_DISPLAY}.`));
-      return;
-    }
-
-    if (!isWindows && process.getuid?.() !== 0) {
-      console.log(
-        colors.yellow(
-          `Writing to ${HOSTS_DISPLAY} requires elevated privileges. Requesting sudo...`
-        )
-      );
-      const result = spawnSync(
-        "sudo",
-        ["env", ...collectPortlessEnvArgs(), process.execPath, getEntryScript(), "hosts", "clean"],
-        {
-          stdio: "inherit",
-          timeout: SUDO_SPAWN_TIMEOUT_MS,
-        }
-      );
-      if (result.status === 0) return;
-    }
-
-    console.error(
-      colors.red(`Failed to update ${HOSTS_DISPLAY}${isWindows ? " (run as Administrator)." : "."}`)
-    );
-    process.exit(1);
+    if (!updateHosts("clean", [], runHostsWithSudo)) process.exitCode = 1;
     return;
   }
 
@@ -5161,37 +4965,7 @@ ${colors.bold("Usage: portless hosts <command>")}
   const hostnames = deduplicateHostnames(routes.map((route) => route.hostname));
   // With no routes, syncing clears a stale managed block left by a proxy that
   // was killed before it could clean up. It is a no-op when none exists.
-  if (syncHostsFile(hostnames)) {
-    if (hostnames.length === 0) {
-      console.log(colors.yellow(`No active routes. ${HOSTS_DISPLAY} has no portless entries.`));
-      return;
-    }
-    console.log(colors.green(`Synced ${hostnames.length} hostname(s) to ${HOSTS_DISPLAY}:`));
-    for (const h of hostnames) {
-      console.log(colors.accent(`  127.0.0.1 ${h}`));
-    }
-    return;
-  }
-
-  if (!isWindows && process.getuid?.() !== 0) {
-    console.log(
-      colors.yellow(`Writing to ${HOSTS_DISPLAY} requires elevated privileges. Requesting sudo...`)
-    );
-    const result = spawnSync(
-      "sudo",
-      ["env", ...collectPortlessEnvArgs(), process.execPath, getEntryScript(), "hosts", "sync"],
-      {
-        stdio: "inherit",
-        timeout: SUDO_SPAWN_TIMEOUT_MS,
-      }
-    );
-    if (result.status === 0) return;
-  }
-
-  console.error(
-    colors.red(`Failed to update ${HOSTS_DISPLAY}${isWindows ? " (run as Administrator)." : "."}`)
-  );
-  process.exit(1);
+  if (!updateHosts("sync", hostnames, runHostsWithSudo)) process.exitCode = 1;
 }
 
 function resolveRoutesCleanupIntervalSeconds(args: string[]): number {

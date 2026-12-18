@@ -47,9 +47,12 @@ describe("collectStateDirsForCleanup", () => {
       fs.utimesSync(lock, old, old);
       const plan = collectStateDirsForCleanupWithFailures();
       expect(plan.failures).toEqual([]);
-      expect(plan.files.map((file) => path.basename(file)).sort()).toEqual(
-        [...owned, "proxy.state.lock"].sort()
-      );
+      expect(
+        [...plan.directories.values()]
+          .flat()
+          .map((file) => path.basename(file))
+          .sort()
+      ).toEqual([...owned, "proxy.state.lock"].sort());
       expect(fs.readdirSync(tmp)).toHaveLength(owned.length + unrelated.length + 1);
       expect(removePortlessStateFiles(tmp)).toEqual([]);
       expect(fs.readdirSync(tmp).sort()).toEqual(unrelated.sort());
@@ -68,7 +71,7 @@ describe("collectStateDirsForCleanup", () => {
         writeFixture(file, value);
         writeFixture(path.join(tmp, "routes.json"), "[]");
         expect(collectStateDirsForCleanupWithFailures()).toMatchObject({
-          files: [],
+          directories: new Map(),
           failures: [file],
         });
         expect(removePortlessStateFiles(tmp)).toEqual([file]);

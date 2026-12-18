@@ -57,8 +57,7 @@ export type CATrustRemovalResult = {
 };
 
 export interface CleanupPlan {
-  dirs: string[];
-  files: string[];
+  directories: Map<string, string[]>;
   failures: string[];
 }
 
@@ -81,15 +80,23 @@ export function collectStateDirsForCleanupWithFailures(): CleanupPlan {
   add(USER_STATE_DIR);
   add(LEGACY_SYSTEM_STATE_DIR, false);
   add(process.env.PORTLESS_STATE_DIR);
-  const files: string[] = [];
+  const directories = new Map<string, string[]>();
   for (const dir of dirs) {
-    for (const failure of visitState(dir, {}, files)) failures.add(failure);
+    // A nested lock or unsafe file invalidates the entire directory, including
+    // any files already visited during preview.
+    const selected: string[] = [];
+    const rejected = visitState(dir, {}, selected);
+    if (rejected.length) {
+      for (const failure of rejected) failures.add(failure);
+      continue;
+    }
+    directories.set(dir, selected);
   }
-  return { dirs: [...dirs], files, failures: [...failures] };
+  return { directories, failures: [...failures] };
 }
 
 export function collectStateDirsForCleanup(): string[] {
-  return collectStateDirsForCleanupWithFailures().dirs;
+  return [...collectStateDirsForCleanupWithFailures().directories.keys()];
 }
 
 /** Attempt CA trust removal wherever cleanup finds a CA certificate. */

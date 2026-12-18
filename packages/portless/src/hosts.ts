@@ -11,19 +11,13 @@ const LOOPBACK_ADDRESS = "127.0.0.1";
 const MARKER_START = "# portless-start";
 const MARKER_END = "# portless-end";
 
-/**
- * Read the current hosts file content. A file that does not exist reads as an
- * empty string, so the first sync creates it holding only portless's block.
- * Returns null when the file exists but cannot be read (a lock, an I/O error, a
- * permissions problem) so callers refuse to rewrite it from empty content,
- * which would destroy every hand-written entry.
- */
-function readHostsFile(hostsPath: string): string | null {
+/** Only a missing file is empty. Propagate other errors to prevent data loss. */
+function readHostsFile(hostsPath: string): string {
   try {
     return fs.readFileSync(hostsPath, "utf-8");
-  } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
-    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
   }
 }
 
@@ -159,30 +153,37 @@ export function blockMatchesHostnames(content: string, hostnames: string[]): boo
 }
 
 /**
- * Rewrite the managed block to include exactly these hostnames. Requires root
- * access. Returns whether the desired block is present after the operation.
+ * Rewrite the managed block and verify it. Only permission errors warrant
+ * asking for elevation in the CLI.
  *
  * Writes are in place, not a temp file plus rename: a rename would replace the
  * file with a new inode and drop its mode, owner, ACLs and any symlink. The
  * optional path lets tests use a real file instead of the system hosts file.
  */
-export function syncHostsFile(hostnames: string[], hostsPath = HOSTS_PATH): boolean {
-  const uniqueHostnames = deduplicateHostnames(hostnames);
-  const content = readHostsFile(hostsPath);
-  if (content === null || managedRange(content) === false) return false;
-  if (blockMatchesHostnames(content, uniqueHostnames)) return true;
-
+export function syncHostsFileResult(
+  hostnames: string[],
+  hostsPath = HOSTS_PATH
+): "ok" | "ambiguous" | "permission" | "failed" {
   try {
+    const uniqueHostnames = deduplicateHostnames(hostnames);
+    const content = readHostsFile(hostsPath);
+    if (managedRange(content) === false) return "ambiguous";
+    if (blockMatchesHostnames(content, uniqueHostnames)) return "ok";
     const cleaned = removeBlock(content);
     const prefix = cleaned.trim() === "" ? "" : cleaned.trimEnd() + "\n\n";
     const next =
       uniqueHostnames.length === 0 ? cleaned : prefix + buildBlock(uniqueHostnames) + "\n";
     fs.writeFileSync(hostsPath, next);
     // Compare the entire file so a partial write cannot masquerade as cleanup.
-    return fs.readFileSync(hostsPath, "utf-8") === next;
-  } catch {
-    return false;
+    return fs.readFileSync(hostsPath, "utf-8") === next ? "ok" : "failed";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "EACCES" || code === "EPERM" ? "permission" : "failed";
   }
+}
+
+export function syncHostsFile(hostnames: string[], hostsPath = HOSTS_PATH): boolean {
+  return syncHostsFileResult(hostnames, hostsPath) === "ok";
 }
 
 /**
@@ -199,8 +200,12 @@ export function cleanHostsFile(hostsPath = HOSTS_PATH): boolean {
  * prove that the hosts file is empty or was read successfully.
  */
 export function getManagedHostnames(hostsPath = HOSTS_PATH): string[] {
-  const content = readHostsFile(hostsPath);
-  if (content === null) return [];
+  let content: string;
+  try {
+    content = readHostsFile(hostsPath);
+  } catch {
+    return [];
+  }
   return extractManagedBlock(content).flatMap((line) => {
     const [, ...aliases] = line.split("#", 1)[0].trim().split(/\s+/);
     return aliases;
