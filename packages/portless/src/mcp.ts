@@ -9,7 +9,7 @@
 /** Commands in `portless --help` that deliberately have no MCP tool. */
 export const OMITTED_COMMANDS: Record<string, string> = {
   portless: "zero-arg and named mode run foreground dev servers",
-  "portless compose": "manages Docker Compose services from a shell",
+  "portless compose": "manages Docker Compose services and foreground shutdown from a shell",
   "portless run": "runs a foreground dev server",
   "portless mcp": "the MCP server itself",
   "portless service install": "may prompt for sudo",

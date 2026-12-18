@@ -72,6 +72,7 @@ ${colors.bold("Notes:")}
   portless picks a free port on 127.0.0.1 for each HTTP port and reuses it,
   so routes keep working after restart, after stop and start, and when Docker
   restarts the container. A routed service can't scale past one container.
+  Press Ctrl+C once to stop foreground services gracefully.
   Detached starts retry missing bindings briefly and report unavailable routes.
   Use up --wait to wait for services. A partial down keeps stopped siblings.
   A service with several HTTP ports also gets <port>.<service>.<project>.
@@ -102,13 +103,17 @@ function dockerCompose(
 /** Run docker compose attached to this terminal. */
 function spawnDockerCompose(
   args: string[],
-  input?: string
+  input?: string,
+  forwardSignals = false
 ): {
   child: ReturnType<typeof spawn>;
   exited: Promise<number>;
 } {
   const child = spawn("docker", ["compose", ...args], {
     stdio: [input === undefined ? "inherit" : "pipe", "inherit", "inherit"],
+    // Attached up reads the model from a pipe. Isolate its Unix process group
+    // so only Portless receives the terminal interrupt and forwards it once.
+    detached: forwardSignals && process.platform !== "win32",
   });
   if (input !== undefined) {
     // Docker can reject arguments and close stdin before reading the model.
@@ -352,7 +357,7 @@ async function composeUp(
     return true;
   };
 
-  const { child, exited } = spawnDockerCompose(upArgs, input);
+  const { child, exited } = spawnDockerCompose(upArgs, input, !detached);
   if (detached) {
     const code = await exited;
     if (code !== 0) process.exit(code);
@@ -385,8 +390,12 @@ async function composeUp(
         pending = undefined;
       });
   }, 1000);
-  process.on("SIGINT", () => child.kill("SIGINT"));
+  process.on("SIGINT", () => {
+    // Windows delivers Ctrl+C to both processes through their shared console.
+    if (process.platform !== "win32") child.kill("SIGINT");
+  });
   process.on("SIGTERM", () => child.kill("SIGTERM"));
+  if (process.platform !== "win32") process.on("SIGHUP", () => child.kill("SIGHUP"));
   const code = await exited;
   clearInterval(timer);
   await pending;

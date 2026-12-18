@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -44,6 +45,15 @@ if (args.includes("config")) {
     Publishers:noStart ? null : svc.ports.map(p => ({TargetPort:p.target, PublishedPort:Number(p.published)}))
   }));
   fs.writeFileSync("running", JSON.stringify(rows));
+  if (process.env.COUNT_INTERRUPTS) {
+    const timeout = setTimeout(() => process.exit(9), 5000);
+    process.on("SIGINT", () => {
+      fs.appendFileSync("interrupts", "I");
+      clearTimeout(timeout);
+      setTimeout(() => process.exit(0), 200);
+    });
+    console.log("ready");
+  }
   if (process.env.ATTACHED) {
     const poll = setInterval(() => {
       const file = process.env.PORTLESS_STATE_DIR + "/routes.json";
@@ -66,22 +76,26 @@ describe.skipIf(process.platform === "win32")("compose CLI using a fake docker b
   let dir: string;
   let port: number;
 
+  function environment(env: Record<string, string>) {
+    return {
+      PATH: [cwd, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+      HOME: cwd,
+      NO_COLOR: "1",
+      PORTLESS_STATE_DIR: dir,
+      PORTLESS_PORT: String(port),
+      PORTLESS_HTTPS: "0",
+      PORTLESS_SYNC_HOSTS: "0",
+      PORTLESS_SUFFIX: "localhost,dev.localhost",
+      ...env,
+    };
+  }
+
   function run(args: string[], env: Record<string, string> = {}, input?: string) {
     return spawnSync(process.execPath, [cli, ...args], {
       encoding: "utf8",
       timeout: 10000,
       cwd,
-      env: {
-        PATH: [cwd, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
-        HOME: cwd,
-        NO_COLOR: "1",
-        PORTLESS_STATE_DIR: dir,
-        PORTLESS_PORT: String(port),
-        PORTLESS_HTTPS: "0",
-        PORTLESS_SYNC_HOSTS: "0",
-        PORTLESS_SUFFIX: "localhost,dev.localhost",
-        ...env,
-      },
+      env: environment(env),
       input,
     });
   }
@@ -251,6 +265,27 @@ describe.skipIf(process.platform === "win32")("compose CLI using a fake docker b
     expect(run(["compose", "up", "-d"]).status).toBe(1);
     expect(run(["compose", "down"]).status).toBe(0);
     expect(routes().map((r) => r.port)).toEqual([5555, 5555]);
+  }, 15000);
+
+  it("delivers a single terminal interrupt to foreground Compose", async () => {
+    // The test owns this isolated process group. Signal it as a terminal would.
+    const child = spawn(process.execPath, [cli, "compose", "up"], {
+      cwd,
+      env: environment({ COUNT_INTERRUPTS: "1" }),
+      detached: true,
+      timeout: 10000,
+    });
+    const closed = once(child, "close");
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+      if (output.includes("ready") && child.pid && child.exitCode === null) {
+        child.stdout.removeAllListeners("data");
+        process.kill(-child.pid, "SIGINT");
+      }
+    });
+    expect((await closed)[0]).toBe(0);
+    expect(fs.readFileSync(path.join(cwd, "interrupts"), "utf8")).toBe("I");
   }, 15000);
 
   it("registers foreground apps while running and releases them on exit", () => {

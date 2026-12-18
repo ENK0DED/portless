@@ -3101,7 +3101,7 @@ const COMMANDS: Command[] = [
         reportHostsSyncHere,
       }),
     usage: [
-      `  ${colors.accent("portless compose <command>")}       Route Docker Compose services with up or down`,
+      `  ${colors.accent("portless compose <command>")}       Route Docker Compose services (Ctrl+C stops foreground up)`,
     ],
   },
   {
