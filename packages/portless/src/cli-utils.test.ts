@@ -1740,7 +1740,7 @@ describe("injectPackageScriptFrameworkFlags", () => {
     }
   });
 
-  it("uses the script rather than the shadowed binary for Bun shorthand", () => {
+  it("respects a package script that shadows a framework in Bun shorthand", () => {
     writeScripts({ vite: "node build.js" });
     const args = ["bun", "vite", "dev"];
     injectPackageScriptFrameworkFlags(args, 4567, packageDir);

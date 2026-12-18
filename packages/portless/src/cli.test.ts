@@ -71,7 +71,8 @@ function run(
   // safe if a future parser silently drops a flag or an unexpected argument.
   const clean = args.indexOf("clean");
   const background = clean === 1 && args[0] === "bg";
-  const readOnly = ["--help", "-h", "--dry-run"].includes(args[clean + 1] ?? "");
+  const readOnly =
+    clean === 0 && args.length === 2 && ["--help", "-h", "--dry-run"].includes(args[1]!);
   if (clean !== -1 && !background && !readOnly && !canCleanMachine()) {
     throw new Error("Refusing machine-wide cleanup outside a GitHub-hosted runner.");
   }
@@ -3060,6 +3061,8 @@ describe("CLI", () => {
             ["--script=dev", "clean"],
             ["--script", "dev", "clean"],
             ["clean", "typo", "--help"],
+            ["clean", "--dry-run", "typo"],
+            ["--script=dev", "clean", "--dry-run"],
           ]) {
             expect(() => run(args, { cwd })).toThrow("machine-wide cleanup");
           }
@@ -3083,10 +3086,10 @@ describe("CLI", () => {
       expect(stdout).toContain("portless clean");
     });
 
-    it("rejects unknown arguments", () => {
-      const { status, stderr } = run(["clean", "--dry-run", "typo"]);
+    itOnHostedCI("rejects a global script flag before cleanup", () => {
+      const { status, stderr } = run(["--script=dev", "clean"]);
       expect(status).toBe(1);
-      expect(stderr).toContain("Unknown argument");
+      expect(stderr).toContain("--script does not apply to clean");
     });
 
     itOnHostedCI("does not bypass when PORTLESS=0 is set", () => {
@@ -3105,8 +3108,8 @@ describe("CLI", () => {
       expect(stderr).not.toContain("ENOENT");
     });
 
-    it("does not bypass clean with extra args when PORTLESS=0", () => {
-      const { status, stderr } = run(["clean", "--dry-run", "typo"], { env: { PORTLESS: "0" } });
+    itOnHostedCI("does not bypass clean with extra args when PORTLESS=0", () => {
+      const { status, stderr } = run(["clean", "typo"], { env: { PORTLESS: "0" } });
       expect(status).toBe(1);
       expect(stderr).toContain("Unknown argument");
     });
@@ -7569,7 +7572,7 @@ describe("maintenance command contracts", () => {
     for (const args of [
       ["--lan", "list"],
       ["doctor", "--ngrok"],
-      ["--script=dev", "clean", "--dry-run"],
+      ["--script=dev", "list"],
       ["proxy", "stop", "--h2c"],
       ["proxy", "start", "--idle-exit=-2"],
       ["proxy", "start", "--unknown"],

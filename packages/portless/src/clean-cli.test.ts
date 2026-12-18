@@ -66,6 +66,20 @@ describe("isolated cleanup", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
+  it.each([["typo"], ["--dry-run", "typo"]])(
+    "rejects extra arguments starting with %s",
+    async (...extra) => {
+      const deps = dependencies();
+      const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+        throw new Error("exit");
+      });
+      await expect(handleClean(["clean", ...extra], deps)).rejects.toThrow("exit");
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("Unknown argument"));
+      for (const operation of Object.values(deps)) expect(operation).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([true, false])(
     "skips a locked directory but selects independent user files (preview %s)",
     async (preview) => {
