@@ -211,6 +211,20 @@ describe("createEventManager", () => {
     expect(eventNotifications(messages, 7)).toHaveLength(count);
     expect(events.cancelStream(7)).toBe(false);
   });
+  it("starts an already-ready subscription with a cursor and no change event", async () => {
+    const messages: Message[] = [];
+    const events = manager((message) => messages.push(message));
+    const port = await listen(net.createServer());
+    await new RouteStore(stateDir).registerRoutes(["app.localhost"], port, process.pid);
+    const filter = { name: "app_readiness_changed", arguments: { name: "app", noWorktree: true } };
+    expect(await events.pollEvents(filter)).toMatchObject({
+      cursor: expect.any(String),
+      events: [],
+    });
+    await events.streamEvents("ready", { ...filter, cursor: null });
+    expect(eventNotifications(messages, "ready")).toEqual([]);
+  });
+
   it("streams app readiness transitions", async () => {
     const messages: Message[] = [],
       events = manager((message) => messages.push(message)),

@@ -3784,7 +3784,8 @@ Eliminates port conflicts, memorizing port numbers, and cookie/storage
 clashes by giving each dev server a stable .localhost URL.
 Browser pages for unknown local routes (404) and starting apps (503) reload when ready.
 The MCP server bundles the portless and oauth skills. See portless mcp --help
-for --elicit and --require-elicitation.
+for --elicit and --require-elicitation. Confirmations expire after 60 seconds.
+Event subscriptions report changes. Check current readiness with wait_for_app.
 
 ${colors.bold("Install:")}
   ${colors.accent("npm install -g @enk0ded/portless")} Global (recommended)

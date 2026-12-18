@@ -1262,6 +1262,17 @@ describe("MCP form confirmations", () => {
       await request(server, "notifications/cancelled", {
         requestId: source === "call" ? 2 : messages[0].id,
       });
+    if (source === "call" || source === "shutdown") {
+      expect(messages.slice(1)).toEqual([
+        {
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: messages[0].id },
+        },
+      ]);
+    } else {
+      expect(messages).toHaveLength(1);
+    }
     if (source === "call") expect(await pending).toBeNull();
     else
       expect(await pending).toMatchObject({
@@ -1389,7 +1400,11 @@ describe("MCP events transport", () => {
 
 it("clears a timed out form and continues with the next mutation", async () => {
   const run = vi.fn(async () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
-  const server = createServer(["core"], run, undefined, { elicitationTimeoutMs: 5 });
+  const messages: Record<string, unknown>[] = [];
+  const server = createServer(["core"], run, undefined, {
+    elicitationTimeoutMs: 5,
+    emit: (message) => messages.push(message),
+  });
   const send = (id: number, method: string, params: unknown) =>
     server.handleLine(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
   await send(1, "initialize", {
@@ -1405,6 +1420,18 @@ it("clears a timed out form and continues with the next mutation", async () => {
     result: { isError: true, structuredContent: { elicitation: { decision: "cancel" } } },
   });
   expect(await second).toMatchObject({ result: { isError: false } });
+  expect(messages).toHaveLength(2);
+  expect(messages[1]).toMatchObject({
+    method: "notifications/cancelled",
+    params: { requestId: messages[0].id },
+  });
+  await server.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: messages[0].id,
+      result: { action: "accept", content: { approve: true } },
+    })
+  );
   expect(run).toHaveBeenCalledExactlyOnceWith(
     ["alias", "web", "8080"],
     process.cwd(),

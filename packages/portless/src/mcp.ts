@@ -2,13 +2,8 @@
  * Stdio MCP server for portless: a thin translator that runs the portless CLI
  * for each tool call.
  *
- * Intentionally omitted: run, <name> <cmd>, --name, and zero-arg mode
- * (foreground dev servers with no detached form), proxy start --foreground
- * (blocks), bg logs --follow (blocks), trust, clean, hosts sync, hosts clean,
- * and service (may prompt for sudo or need a TTY), tunnel and the sharing flags
- * (public exposure is not typed into any tool), plus mcp and --help (the server
- * itself and human help). Single-app proxy opt-out (proxy: false), isolated
- * Turbo loaders, quiet output and detached stdin apply to shell launches.
+ * See OMITTED_COMMANDS for the CLI commands deliberately kept out of MCP.
+ * Foreground launches and interactive flags remain shell-only.
  */
 
 /** Commands in `portless --help` that deliberately have no MCP tool. */
@@ -1248,11 +1243,11 @@ export function createServer(
   const events = createEventManager({ emit });
   let legacyProtocolVersion = LEGACY_PROTOCOL_VERSIONS[0];
   let legacyClientCapabilities: Record<string, unknown> = {};
-  const prompts = new Map<string, (result?: unknown) => void>();
+  const prompts = new Map<string, { finish(result?: unknown): void; cancel(): void }>();
 
   function endInput() {
     inputClosed = true;
-    for (const cancel of prompts.values()) cancel();
+    for (const prompt of prompts.values()) prompt.finish();
   }
 
   function requestLegacyElicitation(
@@ -1262,7 +1257,12 @@ export function createServer(
     if (signal.aborted || inputClosed) return Promise.resolve("cancel");
     const id = `srv-${randomUUID()}`;
     return new Promise((resolve) => {
-      const cancel = () => finish();
+      const cancel = () => {
+        if (!prompts.has(id)) return;
+        finish();
+        if (!inputClosed)
+          emit({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } });
+      };
       const timer = setTimeout(cancel, elicitationTimeoutMs);
       function finish(result?: unknown) {
         clearTimeout(timer);
@@ -1274,7 +1274,7 @@ export function createServer(
           resolve("cancel");
         }
       }
-      prompts.set(id, finish);
+      prompts.set(id, { finish, cancel });
       signal.addEventListener("abort", cancel, { once: true });
       emit({
         jsonrpc: "2.0",
@@ -1332,7 +1332,7 @@ export function createServer(
     const method = message.method;
     if (method === undefined && hasId && ("result" in message || "error" in message)) {
       if (typeof id === "string")
-        prompts.get(id)?.("error" in message ? undefined : message.result);
+        prompts.get(id)?.finish("error" in message ? undefined : message.result);
       return null;
     }
     if (typeof method !== "string") {
@@ -1341,7 +1341,7 @@ export function createServer(
     if (!hasId) {
       if (method === "notifications/cancelled" && isObject(message.params)) {
         const requestId = message.params.requestId;
-        if (typeof requestId === "string") prompts.get(requestId)?.();
+        if (typeof requestId === "string") prompts.get(requestId)?.finish();
         if (isRequestId(requestId)) {
           active.get(requestId)?.controller.abort();
           events.cancelStream(requestId);
@@ -1625,6 +1625,7 @@ export function createServer(
       }
       case "shutdown": {
         shutdown = true;
+        for (const prompt of prompts.values()) prompt.cancel();
         abort(true);
         return reply({});
       }
@@ -1691,6 +1692,9 @@ export function printMcpHelp(): void {
       "MCP 2026-07-28 supports server/discover, per-request _meta, form confirmation",
       "and events/list, events/poll and events/stream for route_changed and",
       "app_readiness_changed. Legacy initialize is supported from 2024-11-05.",
+      "Forms expire after 60 seconds. Start a new call to request confirmation again.",
+      "A first poll returns a cursor only. Save it, check current readiness with",
+      "wait_for_app, then use that cursor to watch for changes.",
       "Read the bundled portless and oauth skills via skills/list or resources/list.",
       "",
       `  --elicit <categories>   Confirmation categories: ${ELICIT_CATEGORY_VALUES} (default: destructive).`,
