@@ -305,7 +305,7 @@ export const TOOLS: ToolDef[] = [
       path: PATH_PROPERTY,
       https: {
         type: "boolean",
-        description: "Verify HTTPS when connecting to the loopback backend. Incompatible with h2c.",
+        description: "Verify the backend certificate for localhost. A verification failure returns 502. Incompatible with h2c.",
       },
       h2c: {
         type: "boolean",
@@ -375,7 +375,7 @@ export const TOOLS: ToolDef[] = [
         minimum: 0,
         maximum: MAX_IDLE_EXIT_SECONDS,
         description:
-          "Seconds to wait after the last app exits. Zero disables idle exit. Installed services stay running.",
+          "Seconds to wait after the last app exits. Zero disables idle exit. Installed services stay running. Launches retry once during idle shutdown.",
       },
       routesCleanupInterval: {
         type: "integer",
@@ -1713,7 +1713,7 @@ export function printMcpHelp(): void {
       "  wait_for_app    Wait for a registered loopback TCP listener (30s default).",
       "  doctor          Inspect local health, optionally as JSON (diagnostics profile).",
       "  proxy_start     Set idleExit in seconds (0 disables, proxy profile).",
-      "  alias_add       Register a static HTTP, verified HTTPS or h2c route.",
+      "  alias_add       Register HTTP, HTTPS verified for localhost or h2c.",
       "  alias_remove    Remove a static alias by name and optional path.",
       "  bg_list         List background apps (also bg_status and bg_logs).",
       "  bg_start        Start a background app (background profile; also bg_stop, bg_restart).",

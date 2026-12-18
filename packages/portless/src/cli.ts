@@ -2,7 +2,7 @@
 
 declare const __VERSION__: string;
 
-import { createIdleExitTracker, holdProxyLease } from "./idle-exit.js";
+import { createIdleExitTracker } from "./idle-exit.js";
 import { ProxyState, parseIdleExitSeconds, DEFAULT_IDLE_EXIT_SECONDS } from "./proxy-state.js";
 import { withTrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
 import {
@@ -44,11 +44,7 @@ import {
   shouldAutoSyncHosts,
   deduplicateHostnames,
 } from "./hosts.js";
-import {
-  generateHostsSyncToken,
-  readHostsSyncToken,
-  writeHostsSyncToken,
-} from "./hosts-sync-auth.js";
+import { generateHostsSyncToken, writeHostsSyncToken } from "./hosts-sync-auth.js";
 import {
   FILE_MODE,
   RouteConflictError,
@@ -107,6 +103,8 @@ import {
   WAIT_FOR_PROXY_INTERVAL_MS,
   WAIT_FOR_PROXY_MAX_ATTEMPTS,
   discoverState,
+  ensureWithLease,
+  type EnsureProxyResult,
   readPortFromDir,
   getProtocolPort,
   appPortKey,
@@ -1458,9 +1456,6 @@ function listRoutes(
   console.log();
 }
 
-type EnsureProxyResult =
-  { started: true; state: Awaited<ReturnType<typeof discoverState>> } | { started: false };
-
 interface ProxyDesiredState {
   explicit: ProxyConfigExplicitness;
   desiredConfig: ReturnType<typeof resolveProxyConfig>;
@@ -1503,7 +1498,7 @@ function resolveProxyDesiredState(lanMode: boolean): ProxyDesiredState {
  * Returns the discovered state after start, or `{ started: false }` when
  * the proxy was already up.
  */
-async function ensureProxyRunning(
+async function findOrStartProxy(
   proxyPort: number,
   tls: boolean,
   desired: ProxyDesiredState
@@ -1627,11 +1622,8 @@ async function ensureProxyRunning(
   return { started: true, state: discovered };
 }
 
-async function leaseRunningProxy(dir: string, port: number, tls: boolean): Promise<void> {
-  if (new ProxyState(dir).read().idleExit === 0) return;
-  const result = await holdProxyLease(port, tls, readHostsSyncToken(dir));
-  if (result !== "held")
-    throw new Error(`Cannot hold the idle proxy open (${result}). Check portless proxy status.`);
+function ensureProxyRunning(dir: string, port: number, tls: boolean, desired: ProxyDesiredState) {
+  return ensureWithLease({ dir, port, tls }, () => findOrStartProxy(port, tls, desired));
 }
 
 async function runApp(
@@ -1789,7 +1781,7 @@ async function runApp(
   // Validate the hostname before we try to auto-start the proxy.
   buildHostnames(name, tlds);
 
-  const ensureResult = await ensureProxyRunning(proxyPort, tls, desired);
+  const ensureResult = await ensureProxyRunning(stateDir, proxyPort, tls, desired);
 
   if (ensureResult.started) {
     proxyPort = ensureResult.state.port;
@@ -1821,7 +1813,6 @@ async function runApp(
     progress(chalk.gray("-- Proxy is running"));
   }
 
-  await leaseRunningProxy(stateDir, proxyPort, tls);
   // Compute hostname after auto-start so tld reflects the running proxy
   // (e.g. --lan changes tld from "localhost" to "local")
   const hostnames = buildHostnames(name, tlds);
@@ -3932,6 +3923,7 @@ ${colors.bold("LAN mode:")}
   Expo keeps Metro's default LAN host behavior in this mode.
   Auto-detected LAN IPs follow network changes automatically.
   Idle exit preserves LAN mode. An explicit stop clears the LAN session.
+  Launches retry once if the proxy shuts down for idleness during startup.
   All proxy settings are persisted and reused on auto-start unless
   overridden by explicit flags or env vars.
   Use PORTLESS_LAN=0 for one start to switch back to .localhost mode.
@@ -4988,7 +4980,7 @@ ${colors.bold("portless alias")} - Register a static route for services not mana
 
 ${colors.bold("Usage:")}
   ${colors.accent("portless alias <name> <port>")}        Register a route
-  ${colors.accent("portless alias <name> <port> --https")} Verify a localhost HTTPS backend
+  ${colors.accent("portless alias <name> <port> --https")} Verify a localhost HTTPS backend (502 on certificate failure)
   ${colors.accent("portless alias <name> <port> --h2c")}  Register an h2c route
   ${colors.accent("portless alias <name> <port> --path /api")}
                          Register a route at a path prefix
@@ -5413,6 +5405,7 @@ ${colors.bold("LAN mode (--lan):")}
   Auto-detects your LAN IP and follows changes automatically, or use
   --ip to pin one.
   Idle exit preserves LAN mode. An explicit stop clears the LAN session.
+  Launches retry once if the proxy shuts down for idleness during startup.
   Use PORTLESS_LAN=0 for one start to switch back to .localhost mode.
   Note: --wildcard is not supported in LAN mode. mDNS does not resolve
   wildcard subdomains, so only explicitly registered routes work on other devices.
@@ -6618,7 +6611,7 @@ async function handleDefaultMulti(
       console.error(colors.red(`Error: ${(err as Error).message}`));
       process.exit(1);
     }
-    const ensureResult = await ensureProxyRunning(port, tls, multiDesired);
+    const ensureResult = await ensureProxyRunning(dir, port, tls, multiDesired);
     if (ensureResult.started) {
       dir = ensureResult.state.dir;
       port = ensureResult.state.port;
@@ -6635,7 +6628,6 @@ async function handleDefaultMulti(
     }
   }
 
-  if (proxiedApps.length) await leaseRunningProxy(dir, port, tls);
   const useTurbo = loaded?.config.turbo !== false && hasTurboConfig(wsRoot);
 
   if (useTurbo) {
@@ -7245,6 +7237,7 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
   }
   let state = await discoverState();
   const ensured = await ensureProxyRunning(
+    state.dir,
     state.port,
     state.tls,
     resolveProxyDesiredState(state.lanMode)
@@ -7255,7 +7248,6 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
   }
   const { dir, port: proxyPort, tls } = state;
   const { tlds, lanMode } = readCurrentProxyConfig(dir);
-  await leaseRunningProxy(dir, proxyPort, tls);
   const store = new RouteStore(dir);
   const planOpts = {
     hostnamesFor: (name: string) => {

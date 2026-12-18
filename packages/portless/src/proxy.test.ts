@@ -3507,7 +3507,10 @@ describe("createProxyServer with TLS (HTTP/2)", () => {
       })
     );
     await listen(server);
-    expect((await request(server, { host: "app.localhost" })).status).toBe(502);
+    expect(await request(server, { host: "app.localhost" })).toMatchObject({
+      status: 502,
+      body: expect.stringContaining("Could not verify the HTTPS backend certificate"),
+    });
     if (typeof tls.setDefaultCACertificates !== "function") return;
     await withFixtureTrust(async () => {
       expect(await request(server, { host: "app.localhost" })).toMatchObject({

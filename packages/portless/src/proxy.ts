@@ -169,6 +169,20 @@ function connectLoopback(port: number, secure: boolean): net.Socket {
     : net.connect(options);
 }
 
+function backendFailureDetail(code: string | undefined, secure: boolean): string {
+  if (code === "ECONNREFUSED") return "The target app is not responding. It may have crashed.";
+  if (
+    secure &&
+    code &&
+    /^(?:CERT_|ERR_TLS_CERT_|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_(?:GET_ISSUER_CERT|VERIFY_LEAF_SIGNATURE)|INVALID_CA)/.test(
+      code
+    )
+  ) {
+    return "Could not verify the HTTPS backend certificate. Check that the proxy trusts its issuer and the certificate is valid for localhost.";
+  }
+  return "The target app may not be running.";
+}
+
 function dialErrorMessage(err: NodeJS.ErrnoException): string {
   return err.message || err.code || "connection failed";
 }
@@ -1616,11 +1630,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
         if (sendStartingIfRefused(req, res, route, errWithCode)) return;
         onError(`Proxy error for ${getRequestHost(req)}: ${dialErrorMessage(err)}`);
         if (!res.headersSent) {
-          const detail =
-            errWithCode.code === "ECONNREFUSED"
-              ? "The target app is not responding. It may have crashed."
-              : "The target app may not be running.";
-          sendBadGateway(req, res, route, detail);
+          sendBadGateway(req, res, route, backendFailureDetail(errWithCode.code, secure));
         } else if (!res.writableFinished && !res.destroyed) {
           res.destroy(err);
         }

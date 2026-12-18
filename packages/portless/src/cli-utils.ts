@@ -1,3 +1,4 @@
+import { holdProxyLease } from "./idle-exit.js";
 import { wranglerConfigSetsInspectorPort } from "./wrangler.js";
 import { ProxyState, parseTldList, DEFAULT_TLD } from "./proxy-state.js";
 export { DEFAULT_TLD };
@@ -917,6 +918,33 @@ export async function discoverState(): Promise<{
       return project(dir, { ...state, tls: state.tls || port === 443 }, port);
   }
   return project(dir, { ...state, lanIp: null }, state.idlePort ?? configuredPort);
+}
+
+export type EnsureProxyResult =
+  { started: true; state: Awaited<ReturnType<typeof discoverState>> } | { started: false };
+
+/** Acquire the lease before doing slower setup, such as a trust prompt. */
+export async function ensureWithLease(
+  current: { dir: string; port: number; tls: boolean },
+  ensure: () => Promise<EnsureProxyResult>,
+  lease = holdProxyLease
+): Promise<EnsureProxyResult> {
+  for (let attempt = 0; ; attempt++) {
+    const result = await ensure();
+    const { dir, port, tls } = result.started ? result.state : current;
+    const state = new ProxyState(dir);
+    if (!state.read().idleExit) return result;
+    const status = await lease(port, tls, readHostsSyncToken(dir));
+    if (status === "held") return result;
+    // Only idle shutdown saves the previous port. Never undo an explicit stop.
+    if (
+      attempt === 0 &&
+      (status === "closing" || status === "unreachable") &&
+      state.read().idlePort === port
+    )
+      continue;
+    throw new Error(`Cannot hold the idle proxy open (${status}). Check portless proxy status.`);
+  }
 }
 
 /** Read the proxy pid from a given state directory. Returns null if unreadable. */

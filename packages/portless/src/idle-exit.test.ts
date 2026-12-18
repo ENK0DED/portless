@@ -1,3 +1,8 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { ensureWithLease } from "./cli-utils.js";
+import { ProxyState } from "./proxy-state.js";
 import { createProxyServer } from "./proxy.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "node:http";
@@ -388,4 +393,36 @@ it("holds an authenticated loopback proxy lease and rejects unrelated clients", 
     tracker.closeAll();
     await new Promise<void>((resolve) => proxy.close(() => resolve()));
   }
+});
+
+describe("launch during proxy shutdown", () => {
+  it.each([
+    ["closing", true, true],
+    ["unreachable", true, true],
+    ["unreachable", false, false],
+    ["full", true, false],
+    ["unsupported", true, false],
+  ] as const)("handles %s with idle shutdown %s", async (status, idle, retry) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-lease-"));
+    try {
+      const current = { dir, port: 4321, tls: false };
+      const state = new ProxyState(dir);
+      state.update({ port: current.port, pid: process.pid, idleExit: 5 });
+      const ensure = vi.fn(async () => ({ started: false as const }));
+      const lease = vi
+        .fn<typeof holdProxyLease>()
+        .mockResolvedValue("held")
+        .mockImplementationOnce(async () => {
+          state.reset({ keepSettings: idle });
+          return status;
+        });
+      const launch = ensureWithLease(current, ensure, lease);
+      if (retry) await expect(launch).resolves.toEqual({ started: false });
+      else await expect(launch).rejects.toThrow(status);
+      expect(ensure).toHaveBeenCalledTimes(retry ? 2 : 1);
+      expect(lease).toHaveBeenCalledTimes(retry ? 2 : 1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
