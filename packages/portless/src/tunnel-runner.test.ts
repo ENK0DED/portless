@@ -72,10 +72,14 @@ describe("persisted tunnel PID cleanup", () => {
       platform.windows = windows;
       vi.mocked(getProcessCommand).mockReturnValue("netbird");
       vi.mocked(spawnSync).mockReturnValue({
+        pid: 91234,
         status: null,
+        signal: "SIGTERM",
         error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }),
+        output: [],
         stdout: "netbird expose 4100",
-      } as ReturnType<typeof spawnSync>);
+        stderr: "",
+      });
       const kill = vi.spyOn(process, "kill").mockReturnValue(true);
       expect(() => stopNetbird({ netbirdPid: 12345, port: 4100 })).toThrow(
         /Could not verify NetBird/
