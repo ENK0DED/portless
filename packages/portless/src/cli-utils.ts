@@ -2263,7 +2263,7 @@ function parseFrameworkInvocation(
   }
 
   if (frameworkIndex === null) return null;
-  if (first === "bun" && commandArgs.slice(1, frameworkIndex).includes("run")) {
+  if (first === "bun") {
     // Bun prefers a script to a binary with the same name. The direct pass
     // must not bypass the script pass's safety checks or follow a delegation.
     const invocation = resolvePackageScriptInvocation(commandArgs, packageDir);
@@ -2545,7 +2545,7 @@ function hasCliOption(args: string[], option: string): boolean {
 }
 
 function resolvePackageScriptInvocation(commandArgs: string[], packageDir: string) {
-  if (commandArgs.length < 3) return null;
+  if (commandArgs.length < 2) return null;
   const runner = path.basename(commandArgs[0]!);
   const options = SCRIPT_OPTIONS.get(runner);
   if (!options) return null;
@@ -2566,9 +2566,18 @@ function resolvePackageScriptInvocation(commandArgs: string[], packageDir: strin
     return true;
   }
   if (!skipOptions()) return null;
-  const subcommand = commandArgs[index++];
-  if (subcommand !== "run" && !(runner === "npm" && subcommand === "run-script")) return null;
-  if (!skipOptions()) return null;
+  const subcommand = commandArgs[index];
+  if (subcommand === "run" || (runner === "npm" && subcommand === "run-script")) {
+    index++;
+    if (!skipOptions()) return null;
+  } else if (
+    runner !== "bun" ||
+    !subcommand ||
+    !Object.hasOwn(FRAMEWORKS_NEEDING_PORT, subcommand)
+  ) {
+    // Limit Bun shorthand to framework names. Other tokens can be Bun built-ins.
+    return null;
+  }
   const scriptName = commandArgs[index];
   if (!scriptName) return null;
   if (runner === "npm") {

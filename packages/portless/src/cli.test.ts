@@ -699,6 +699,24 @@ describe("CLI", () => {
       expect(stdout).toContain("portless completion <shell>");
     });
 
+    it.each(["bash", "zsh", "fish"])(
+      "keeps foreground-only flags out of %s background completion",
+      (shell) => {
+        const { stdout } = run(["completion", shell]);
+        const flags = stdout
+          .split("\n")
+          .filter((line) =>
+            shell === "fish"
+              ? line.includes("__fish_seen_subcommand_from bg")
+              : line.includes("--no-wait")
+          )
+          .join("\n");
+        expect(flags).toContain("no-wait");
+        expect(flags).not.toContain("quiet");
+        expect(flags).not.toContain("no-stdin");
+      }
+    );
+
     it("prints bash completion with current commands and flags", () => {
       const { status, stdout } = run(["completion", "bash"]);
       expect(status).toBe(0);
@@ -7232,7 +7250,8 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
       configExtra: Record<string, unknown>,
       apps: Record<string, Record<string, unknown>>,
       branch: string,
-      cliArgs: string[]
+      cliArgs: string[],
+      checkNotice?: (output: string) => void
     ): Promise<Record<string, string>> {
       const root = tmpDir;
       const proxyPort = await getFreePort();
@@ -7284,6 +7303,13 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
         childEnv.PORTLESS_PORT = proxyPort.toString();
         childEnv.PORTLESS_HTTPS = "0";
         childEnv.NO_COLOR = "1";
+        if (checkNotice) {
+          childEnv.PORTLESS_SUFFIX = "localhost,test,dev.test";
+          childEnv.PORTLESS_SYNC_HOSTS = "0";
+          const vite = path.join(root, "node_modules", "vite");
+          fs.mkdirSync(vite, { recursive: true });
+          writeJson(path.join(vite, "package.json"), { name: "vite", version: "7.3.7" });
+        }
 
         let output = "";
         cli = spawn(process.execPath, [CLI_PATH, ...cliArgs], {
@@ -7303,6 +7329,7 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
         if (names.some((name) => !urls[name])) {
           throw new Error(`capture incomplete (${JSON.stringify(urls)}). CLI output:\n${output}`);
         }
+        checkNotice?.(output);
         return Object.fromEntries(
           names.map((name) => [name, urls[name].replace(`:${proxyPort}`, ":PORT")])
         );
@@ -7311,6 +7338,20 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
         run(["proxy", "stop"], { env: { PORTLESS_STATE_DIR: stateDir, PORTLESS_HTTPS: "0" } });
       }
     }
+
+    it.skipIf(process.platform === "win32").each([false, true])(
+      "respects quiet=%s for direct workspace Vite notices",
+      async (quiet) => {
+        await runMulti(
+          {},
+          { "packages/web": { name: "web" }, "packages/api": { name: "api" } },
+          "preview",
+          quiet ? ["--quiet"] : [],
+          (output) => expect(output.includes("reads one additional allowed host")).toBe(!quiet)
+        );
+      },
+      60_000
+    );
 
     it.skipIf(process.platform === "win32")(
       "uses worktreeBranch per app and replaces the prefix with --worktree-prefix",
@@ -7515,6 +7556,15 @@ describe("maintenance command contracts", () => {
       expect(readRoutesFile(dir)).toEqual([]);
     }
   );
+  it.each(["0", "1"])("rejects a script combined with a run command when PORTLESS=%s", (value) => {
+    const result = run(["--script", "start", "run", "node", "-e", "console.log('started')"], {
+      env: { ...env, PORTLESS: value },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("--script applies to run without a child command");
+    expect(result.stdout).not.toContain("started");
+  });
+
   it("refuses unused global flags before any changes", () => {
     for (const args of [
       ["--lan", "list"],

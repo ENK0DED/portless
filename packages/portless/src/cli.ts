@@ -2747,7 +2747,7 @@ function rejectMisplacedWildcardFlag(): never {
  * parsing. Everything after the flag region is the child command, passed
  * through untouched.
  */
-function parseRunArgs(args: string[]): ParsedRunArgs {
+function parseRunArgs(args: string[], globalScript?: string): ParsedRunArgs {
   let force = false;
   let appPort: number | undefined;
   let name: string | undefined;
@@ -2923,6 +2923,8 @@ ${colors.bold("Examples:")}
     ? splitLeadingChildEnv(args.slice(i))
     : { childEnv: {}, commandArgs: args.slice(i) };
 
+  if (globalScript && parsedChild.commandArgs.length)
+    throw new Error("--script applies to run without a child command.");
   return { force, appPort, name, protocol, pathPrefix, tunnel, worktreeFlags, ...parsedChild };
 }
 
@@ -3417,7 +3419,7 @@ const SERVICE_INSTALL_COMPLETION_FLAGS = GLOBAL_COMPLETION_FLAGS.filter((flag) =
 );
 
 const BG_START_COMPLETION_FLAGS: CompletionFlag[] = [
-  ...RUN_COMPLETION_FLAGS,
+  ...RUN_COMPLETION_FLAGS.filter(({ name }) => name !== "--quiet" && name !== "--no-stdin"),
   { name: "--wait", description: "Wait for readiness", value: "seconds" },
   { name: "--no-wait", description: "Return immediately after spawning" },
   { name: "--keep", description: "Keep a timed-out child running" },
@@ -4007,7 +4009,7 @@ ${colors.bold("Options:")}
                                 Local proxy mode only; mDNS LAN mode cannot resolve wildcards
                                 Proxy-level only; restart proxy to change this mode
   --idle-exit [seconds]         Stop after the last app exits (5s if omitted, 0 disables)
-  --quiet, --no-stdin           Hide launch progress or detach child input
+  --quiet, --no-stdin           Hide foreground launch progress or detach child input
   --active, --port              Require an active route or print its port with get
   --dry-run                     Preview clean without changing state
   --routes-cleanup-interval <s> Sweep dead routes every <s> seconds (default 300, 0 disables)
@@ -6338,7 +6340,7 @@ async function spawnProxiedApp(
       PORTLESS_URL: url,
       __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: formatViteAllowedHosts(tlds, viteRouteMetadata, {
         packageDir: app.pkg.dir,
-        onNotice: (message) => console.log(colors.gray(`[${app.name}] ${message}`)),
+        onNotice: (message) => progress(colors.gray(`[${app.name}] ${message}`)),
       }),
     };
 
@@ -6888,9 +6890,7 @@ async function runWithDirectSpawn(
 }
 
 async function handleRunMode(args: string[], globalScript?: string): Promise<void> {
-  const parsed = parseRunArgs(args);
-  if (globalScript && parsed.commandArgs.length)
-    throw new Error("--script applies to run without a child command.");
+  const parsed = parseRunArgs(args, globalScript);
 
   const appConfig = loadAppConfig();
   let scriptContext: { scriptName: string; packageDir: string } | undefined;
@@ -7382,7 +7382,7 @@ async function main() {
         args[0] !== "service" &&
         args[0] !== "tunnel"))
   ) {
-    const parsed = isRunCommand ? parseRunArgs(args) : parseAppArgs(args);
+    const parsed = isRunCommand ? parseRunArgs(args, globalScript) : parseAppArgs(args);
     let commandArgs = parsed.commandArgs;
     if (commandArgs.length === 0 && (isRunCommand || args.length === 0)) {
       const appConfig = loadAppConfig();

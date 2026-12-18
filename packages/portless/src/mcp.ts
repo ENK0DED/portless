@@ -1730,6 +1730,7 @@ export function printMcpHelp(): void {
       "restart them. Public sharing (tunnels, Tailscale, ngrok, NetBird) is not typed",
       "into any tool; start shared apps from a shell.",
       "Aliases: default = core, full = all. Child commands support extraArgs.",
+      "Launcher flags --quiet and --no-stdin are for foreground CLI launches only.",
       "Read-only calls can overlap. Mutations run in order. Send notifications/cancelled",
       "with requestId to cancel a pending call. Legacy batch responses retain request order.",
       "",

@@ -1726,6 +1726,9 @@ describe("injectPackageScriptFrameworkFlags", () => {
   it("does not mistake a Bun script or delegated script named vite for a framework binary", () => {
     writeScripts({ dev: "bun run vite", vite: "vite dev && vite build" });
     for (const args of [
+      ["bun", "vite"],
+      ["bun", "vite", "dev"],
+      ["bun", "--bun", "vite", "dev"],
       ["bun", "run", "--silent", "vite"],
       ["bun", "run", "dev"],
       ["bun", "run", "--filter=other", "vite"],
@@ -1735,6 +1738,19 @@ describe("injectPackageScriptFrameworkFlags", () => {
       injectFrameworkFlags(args, 4567, packageDir);
       expect(args).toEqual(original);
     }
+  });
+
+  it("uses the script rather than the shadowed binary for Bun shorthand", () => {
+    writeScripts({ vite: "node build.js" });
+    const args = ["bun", "vite", "dev"];
+    injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+    injectFrameworkFlags(args, 4567, packageDir);
+    expect(args).toEqual(["bun", "vite", "dev"]);
+    writeScripts({ vite: "vite dev" });
+    const start = ["bun", "vite"];
+    injectPackageScriptFrameworkFlags(start, 4567, packageDir);
+    injectFrameworkFlags(start, 4567, packageDir);
+    expect(start).toEqual(["bun", "vite", "--port", "4567", "--strictPort", "--host", "127.0.0.1"]);
   });
 
   it("preserves the framework option terminator after the npm separator", () => {
