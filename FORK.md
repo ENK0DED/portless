@@ -10,7 +10,7 @@ Regenerate the current fork-only history with:
 git log --oneline upstream/main..HEAD
 ```
 
-Use that log as source material for behavior-protecting fork commits. A commit that only updates this ledger cannot know its own final hash, so it may be absent until the next sweep.
+Use that log as source material for behavior-protecting fork commits. A commit that only updates this ledger cannot know its own final hash, so it may be absent until the next sweep. When an up-to-date PR ends with that commit and its merge adds no content or other history, the check applies to the identical PR tree. Record both hashes on the next change.
 
 Current fork-owned commits and what they protect:
 
@@ -407,6 +407,7 @@ Current fork-owned commits and what they protect:
 | `492c2a2` | Recorded the initial release candidate in the fork ledger.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `129eb76` | Fixed Windows npm startup when both npm.cmd and the Unix launcher are present. Made the mocked macOS keychain output independent of the test host.                                                                                                                                                                                                                                                                                                                                                                                   |
 | `acf306d` | Mapped the December selective backports through 0.19.1 to fork release 0.19.2000. Updated the package, lockfile, both changelogs and documentation baseline.                                                                                                                                                                                                                                                                                                                                                                         |
+| `e41cf77` | Recorded the corrected release number and the December backport target in the fork ledger.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Fork-Owned Invariants
 

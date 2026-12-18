@@ -66,7 +66,7 @@ export function analyzeForkLedger(input: {
       continue;
     }
 
-    if (isAllowedMissingHead(commit, input.headHash)) {
+    if (commit.hash === input.headHash && isLedgerMaintenance(commit)) {
       result.allowedMissingHead = commit;
       continue;
     }
@@ -83,12 +83,11 @@ export function analyzeForkLedger(input: {
   return result;
 }
 
-function isAllowedMissingHead(commit: ForkCommit, headHash: string): boolean {
+function isLedgerMaintenance(commit: ForkCommit): boolean {
   return (
-    commit.hash === headHash &&
     commit.subject.startsWith("docs(fork):") &&
     /\bledger\b/i.test(commit.subject) &&
-    commit.files?.some((file) => file === "FORK.md")
+    commit.files?.includes("FORK.md") === true
   );
 }
 
@@ -135,14 +134,38 @@ function formatFailure(analysis: LedgerAnalysis): string {
   return lines.join("\n");
 }
 
-function main(): number {
-  const headHash = git(["rev-parse", "--short", "HEAD"]).trim();
-  const headFiles = git(["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])
+function changedFiles(ref: string): string[] {
+  return git(["diff-tree", "--no-commit-id", "--name-only", "-r", ref])
     .split(/\r?\n/)
     .filter(Boolean);
-  const forkCommits = readForkCommits().map((commit) =>
-    commit.hash === headHash ? { ...commit, files: headFiles } : commit
-  );
+}
+
+// A merge of an up-to-date PR can add just the merge commit. Check the
+// identical PR tree in that case, and require both hashes on the next change.
+function mergedLedgerTip(commits: ForkCommit[]): ForkCommit | undefined {
+  const parents = git(["show", "-s", "--format=%p", "HEAD"]).trim().split(" ");
+  if (parents.length !== 2) return;
+  const tip = commits.find((commit) => commit.hash === parents[1]);
+  if (!tip) return;
+  const files = changedFiles("HEAD^2");
+  if (files.length !== 1 || !isLedgerMaintenance({ ...tip, files })) return;
+
+  const [mergeTree, tipTree] = git(["rev-parse", "HEAD^{tree}", "HEAD^2^{tree}"])
+    .trim()
+    .split("\n");
+  if (mergeTree !== tipTree || git(["rev-list", "--count", "HEAD^2..HEAD"]).trim() !== "1") return;
+  return { ...tip, files };
+}
+
+function main(): number {
+  const commits = readForkCommits();
+  const head = git(["rev-parse", "--short", "HEAD"]).trim();
+  const tip = mergedLedgerTip(commits);
+  const headHash = tip?.hash ?? head;
+  const headFiles = tip?.files ?? changedFiles("HEAD");
+  const forkCommits = commits
+    .filter((commit) => !tip || commit.hash !== head)
+    .map((commit) => (commit.hash === headHash ? { ...commit, files: headFiles } : commit));
   const ledgerHashes = parseLedgerCommitHashes(readFileSync("FORK.md", "utf8"));
   const analysis = analyzeForkLedger({ forkCommits, ledgerHashes, headHash });
 
@@ -152,7 +175,8 @@ function main(): number {
   }
 
   console.log(`Fork-only commit ledger is current. ${forkCommits.length} fork commits checked.`);
-  if (analysis.allowedMissingHead) {
+  if (tip) console.log(`Record merge ${head} and its ledger commit ${tip.hash} in the next sweep.`);
+  else if (analysis.allowedMissingHead) {
     console.log(
       `Current HEAD ${analysis.allowedMissingHead.hash} is a ledger-maintenance commit and may be added by the next ledger sweep.`
     );

@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { analyzeForkLedger, parseLedgerCommitHashes, type ForkCommit } from "./check-fork-ledger";
 
 const ledger = (rows: string) => `# Portless Fork Notes
@@ -86,4 +90,58 @@ describe("analyzeForkLedger", () => {
     expect(result.missing).toEqual([]);
     expect(result.unexpected).toEqual(["def5678"]);
   });
+});
+
+test("defers only a content-free merge of an up-to-date ledger until the next sweep", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "portless-ledger-"));
+  // A test run from a Git hook must never inherit the caller's index or working tree.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))
+  );
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
+  const check = () =>
+    spawnSync(process.execPath, [join(import.meta.dir, "check-fork-ledger.ts")], {
+      cwd,
+      env,
+      encoding: "utf8",
+    });
+
+  try {
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "Ledger Test");
+    git("config", "user.email", "ledger@example.test");
+    git("config", "commit.gpgsign", "false");
+    git("commit", "--allow-empty", "-qm", "base");
+    git("update-ref", "refs/remotes/upstream/main", "HEAD");
+    const base = git("rev-parse", "HEAD");
+    git("commit", "--allow-empty", "-qm", "feature");
+    const feature = git("rev-parse", "--short", "HEAD");
+    writeFileSync(join(cwd, "FORK.md"), ledger(`| \`${feature}\` | Feature. |`));
+    git("add", "FORK.md");
+    git("commit", "-qm", "docs(fork): update ledger");
+    const tip = git("rev-parse", "HEAD");
+    const merge = (tree: string, parent = base) =>
+      git("commit-tree", tree, "-p", parent, "-p", tip, "-m", "Merge pull request");
+
+    git("update-ref", "HEAD", merge("HEAD^{tree}"));
+    expect(check().status).toBe(0);
+    writeFileSync(join(cwd, "FORK.md"), ledger(""));
+    expect(check().stderr).toContain(`${feature} feature`);
+    git("restore", "FORK.md");
+    git("commit", "--allow-empty", "-qm", "next change");
+    const next = check();
+    expect(next.stderr).toContain("Merge pull request");
+    expect(next.stderr).toContain("docs(fork): update ledger");
+
+    git("update-ref", "HEAD", merge(`${base}^{tree}`));
+    expect(check().stderr).toContain("Merge pull request");
+    const extra = git("commit-tree", `${base}^{tree}`, "-p", base, "-m", "extra work");
+    git("update-ref", "HEAD", merge(`${tip}^{tree}`, extra));
+    const divergent = check();
+    expect(divergent.stderr).toContain("extra work");
+    expect(divergent.stderr).toContain("Merge pull request");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
