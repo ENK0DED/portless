@@ -27,7 +27,7 @@ portless <name> <cmd> [args...]
 
 `portless run` infers the project name from portless config, `package.json`, git root, or directory name. When no command is given, runs the configured script (default: `"dev"`) from `package.json`. Use `--name` to override the inferred name while still applying worktree prefixes.
 
-`portless <name>` uses an explicit name with no inference or prefixing. For foreground launches, use `--quiet` to suppress Portless startup output or `--no-stdin` to disconnect the child's standard input. Put Portless flags before the child command. Value flags also accept an equals sign, as in `portless run --name=myapp next dev`.
+`portless <name>` uses an explicit name with no inference or prefixing. For foreground launches, use `--quiet` to suppress Portless startup output or `--no-stdin` to disconnect the child's standard input. Put Portless flags before the child command. Use `--script` only without an explicit child command, even when `PORTLESS=0`. Bun shorthand such as `bun vite` respects a package script named `vite` when Portless decides whether to add framework flags. Value flags also accept an equals sign, as in `portless run --name=myapp next dev`.
 
 ```bash
 portless run                             # run dev script through proxy
@@ -327,7 +327,7 @@ portless alias myapp 4100 --path /legacy # path-scoped static route
 portless alias --remove api             # remove the alias
 ```
 
-Aliases forward web traffic. For a service that already speaks HTTPS, `--https` checks its certificate for `localhost` and requires a trusted issuer. It cannot be combined with `--h2c`.
+Aliases forward web traffic. For a service that already speaks HTTPS, `--https` checks its certificate for `localhost` and requires a trusted issuer. A certificate error produces a 502 with verification advice. The `--https` flag conflicts with `--h2c`.
 
 For example, in Windows PowerShell, move an alias from a web server on port 8080 to one on port 8081. The original server keeps running. Taking over a managed app route with `--force` instead signals its owner to stop.
 
@@ -373,7 +373,7 @@ portless doctor --json
 
 Runs read-only diagnostics across the local portless installation. Doctor checks Node.js, the resolved state directory and sudo handoff, ordered suffix lists including dotted suffixes, loopback or LAN proxy bind mode, proxy and route liveness, generated or custom certificate state, each `cert.<suffix>` page, hosts sync, mDNS tooling, background apps, the Node binary pinned by an installed startup service, Cloudflare and ngrok binaries, and Tailscale and NetBird availability.
 
-Doctor prints suggested commands when it finds a problem. It never starts, stops, trusts, syncs, prunes, cleans, or modifies portless state.
+Doctor prints suggested commands when it finds a problem. If state cannot be read, the report lists affected registries in `snapshot.state.unavailableRegistries`. Check the reported directory ownership and permissions. It never starts, stops, trusts, syncs, prunes, cleans, or modifies portless state.
 
 ## Dashboard
 
@@ -404,6 +404,8 @@ portless clean
 
 Use `--dry-run` to preview cleanup without changing files, services or trust stores.
 
+If a state directory is unsafe or locked, `portless clean` skips it, keeps the startup service, active proxies and hosts block, and exits with status 1 after cleaning other verified directories. If the hosts markers are ambiguous, repair `# portless-start` and `# portless-end` manually and retry. A hosts permission prompt runs only the hosts command with elevated privileges.
+
 Stops the proxy if it is running, removes the portless CA from the OS trust store when portless installed it, deletes allowlisted files under `~/.portless`, the system state directory, and `PORTLESS_STATE_DIR` when set, and removes the portless block from `/etc/hosts`. This includes generated CA, server, and cached host certificates, so the next HTTPS proxy start generates a new local CA. May prompt for elevated privileges. Custom `--cert` / `--key` paths are not removed.
 
 ## Prune orphans
@@ -415,7 +417,9 @@ portless prune --force
 
 Finds and stops orphaned dev server processes left behind by crashed portless sessions. When the CLI is killed with `kill -9` or crashes, the command it started can keep running. Portless records that command's process group and start time on the route, and `prune` (like the next `portless run`) stops the group, and only while its leader still has the recorded start time, so a reused process ID is never targeted. Use `--force` to send SIGKILL instead of SIGTERM. Process groups do not exist on Windows, so this recovery is Unix only.
 
-The proxy's background sweep never kills anything. It keeps such a route on file in the orphan state, and `portless list` and the dashboard show it (`"kind": "orphan"` in `portless list --json`) until you run or prune. The proxy does not serve an orphaned route: it checks route owners about once a second and answers 404 for the hostname as soon as the owner is gone, without writing the routes file. `prune` also removes dead background app entries without stopping live ones.
+Portless tries each sharing provider independently and keeps failed cleanup records for retry. If the Tailscale CLI is missing, restore it on `PATH`, then run `portless prune`. A live helper whose identity cannot be verified is left running and recorded for a later retry.
+
+The proxy's background sweep stops sharing helpers but leaves the app process running. It keeps such a route on file in the orphan state, and `portless list` and the dashboard show it (`"kind": "orphan"` in `portless list --json`) until you run or prune. The proxy does not serve an orphaned route: it checks route owners about once a second and answers 404 for the hostname as soon as the owner is gone, without writing the routes file. `prune` also removes dead background app entries without stopping live ones.
 
 ## Docker Compose
 
@@ -427,7 +431,7 @@ portless compose -p shop logs web
 portless compose -p shop down
 ```
 
-Put Compose options such as `-f`, `-p`, `--profile` and `--env-file` before the subcommand. Use `portless compose up` each time you create containers. It maps published HTTP ports to stable loopback ports in the 14000 to 14999 range without editing your Compose file. Portless passes the resolved configuration to Compose over standard input, so `up` cannot accept interactive input. Plain `docker compose up` can undo these mappings. A routed service supports one replica. In the foreground routes last until Compose exits. With `-d` or `--wait` they survive container restarts. Use `portless compose down` to remove them. Other subcommands pass through to Docker Compose. Set `PORTLESS=0` to bypass routing.
+Put Compose options such as `-f`, `-p`, `--profile` and `--env-file` before the subcommand. Use `portless compose up` each time you create containers. It maps published HTTP ports to stable loopback ports in the 14000 to 14999 range without editing your Compose file. Portless passes the resolved configuration to Compose over standard input, so `up` cannot accept interactive input. Plain `docker compose up` can undo these mappings. A routed service supports one replica. In the foreground, routes last until Compose exits. Press Ctrl+C once for a graceful shutdown. With `-d` or `--wait` they survive container restarts. Detached startup briefly retries missing bindings. If a service is still restarting, check it and retry with `portless compose up --wait`. Use `portless compose down` to remove the routes. Taking down one service preserves stopped siblings and their port reservations. The `alias --remove` command leaves Compose routes intact. Other subcommands pass through to Docker Compose. Set `PORTLESS=0` to bypass routing.
 
 The first routed port gets `<service>.<project>.<suffix>`. With several ports, each also gets `<container-port>.<service>.<project>.<suffix>`. Common database and cache ports, UDP and host networking stay unchanged. Set service labels to customize routing. Use `portless.name: site` to rename the service in URLs, `portless.ports: "3000,8080"` to select published container ports or `portless.enable: "0"` to opt out. Use `portless --name compose <cmd>` for an app named `compose`.
 
@@ -470,7 +474,7 @@ portless proxy start
 portless proxy start --idle-exit 60
 ```
 
-Idle exit is off by default. Pass `--idle-exit` for five seconds or supply a delay in whole seconds. A new proxy gets a 30-second startup grace period. Static aliases keep it running. An idle shutdown preserves proxy settings for the next launch. Explicit `portless proxy stop` clears the session settings but remembers the idle preference. Use `--idle-exit 0` to disable it.
+Idle exit is off by default. Pass `--idle-exit` for five seconds or supply a delay in whole seconds. A new proxy gets a 30-second startup grace period. Static aliases keep it running. A launch that races an idle shutdown retries once. An idle shutdown preserves proxy settings for the next launch. Explicit `portless proxy stop` clears the session settings but remembers the idle preference. Use `--idle-exit 0` to disable it.
 
 <table>
   <thead>
@@ -584,7 +588,7 @@ Installs the proxy as an OS startup service. The default is HTTPS on port 443 wi
 
 The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. Custom service suffix lists are persisted as `PORTLESS_SUFFIX`; `--suffix` and `--tld` may repeat. `portless service status` reports the installed port, HTTPS mode, configured suffixes, LAN mode, wildcard mode, state directory, and the Node binary the service pins, flagging it when that binary no longer exists (re-run `portless service install` to repair). macOS and system-wide Linux installations use a root-owned service. On macOS, Portless uses stable Homebrew paths when they resolve to the selected binaries. Installed services disable idle exit. Windows uses a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
 
-When Node is installed under your home directory on Linux, Portless uses a systemd user unit. Install and remove it without sudo. Choose a port your user can bind. Automatic hosts sync is disabled for this unit. User services normally start at login. To start at boot before login, enable lingering for your account.
+When Node is installed under your home directory on Linux, Portless uses a systemd user unit. Install and remove it without sudo. Before installing, Portless checks that the systemd user manager searches the unit directory. If the check fails, match `XDG_CONFIG_HOME` to the manager’s configuration and retry. Choose a port your user can bind. Automatic hosts sync is disabled for this unit. User services normally start at login. To start at boot before login, enable lingering for your account.
 
 ```bash
 portless service install --port 8443
@@ -654,11 +658,11 @@ CLI tools accept `cwd`, `extraArgs` and `timeoutMs`. The `wait_for_app` tool acc
 
 If a route hostname will not resolve, the command that registered it warns instead of failing silently and points you to `portless hosts sync`.
 
-**Confirming changes.** By default, clients that support form prompts ask before removing or forcibly replacing an alias, pruning, stopping the proxy, stopping or restarting a background app, or forcing a background start. Use `portless mcp --tools core,proxy --elicit all --require-elicitation` to include LAN proxy starts and reject gated calls when the client cannot prompt. Without `--require-elicitation`, such clients can still run the call. `--elicit` accepts `destructive` (default), `network`, both separated by a comma, `all` or `none`. The environment settings are `PORTLESS_MCP_ELICIT` and `PORTLESS_MCP_REQUIRE_ELICITATION=1`. Docker Compose is available only in the CLI.
+**Confirming changes.** By default, clients that support form prompts ask before removing or forcibly replacing an alias, pruning, stopping the proxy, stopping or restarting a background app, or forcing a background start. Use `portless mcp --tools core,proxy --elicit all --require-elicitation` to include LAN proxy starts and reject gated calls when the client cannot prompt. Without `--require-elicitation`, such clients can still run the call. Confirmations expire after 60 seconds. Start a new tool call to request another confirmation. Late approvals are ignored or rejected. `--elicit` accepts `destructive` (default), `network`, both separated by a comma, `all` or `none`. The environment settings are `PORTLESS_MCP_ELICIT` and `PORTLESS_MCP_REQUIRE_ELICITATION=1`. Docker Compose is available only in the CLI.
 
 **Reading skills.** Every profile exposes `skill://portless/SKILL.md` and `skill://oauth/SKILL.md` through `resources/list` and `resources/read`. The server bundles both at build time. Clients using MCP `2025-11-25` or `2026-07-28` can discover the skills extension and use `skills/list`, `skills/get` and `resources/directory/read` for manifests, file sizes and SHA-256 digests.
 
-**Watching apps.** On MCP `2026-07-28`, use `server/discover` and `events/list` for the schemas of `route_changed` and `app_readiness_changed`. Call `events/poll` without a cursor to establish the current state, then pass the returned cursor to see changes. Alternatively, start `events/stream` and send `notifications/cancelled` with its request ID to stop it. Readiness takes an app `name` and checks TCP by default. Supply a safe, read-only `path` to send GET requests through the local proxy. HTTP 2xx and 3xx count as ready unless you set `expectedStatus`.
+**Watching apps.** On MCP `2026-07-28`, use `server/discover` and `events/list` for the schemas of `route_changed` and `app_readiness_changed`. A first `events/poll` without a cursor returns a cursor and no events. Save the cursor, check current routes with `list` or TCP readiness with `wait_for_app`, then pass the cursor to `events/poll` or `events/stream` for subsequent changes. A stream without a cursor also reports only future changes. Send `notifications/cancelled` with its request ID to stop it. Readiness takes an app `name` and checks TCP by default. Supply a safe, read-only `path` to send GET requests through the local proxy. HTTP 2xx and 3xx count as ready unless you set `expectedStatus`.
 
 ## Bypass portless
 
