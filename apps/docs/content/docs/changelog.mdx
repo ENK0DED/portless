@@ -2,6 +2,35 @@
 title: "Changelog"
 ---
 
+## 0.15.14002
+
+### New Features
+
+- **Docker Compose**. Run `portless compose up -d` to give each web service a stable local URL. The routes survive container restarts. Taking down one service preserves stopped siblings and their port reservations. Use `portless compose up --wait` if an app needs more time to start.
+- **Waiting pages**. Open a local URL before the app starts and the browser will check for it for up to two minutes. A registered app that is still starting returns HTTP 503 with `Retry-After: 1`. Static aliases still return 502 when the backend refuses a connection.
+- **Idle shutdown**. Use `portless proxy start --idle-exit 60` to stop the proxy a minute after the last app exits. Idle shutdown is off by default. A launch that overlaps an idle shutdown retries once.
+- **CLI and workspaces**. Use `portless get web --port` to look up a registered backend port, or `--active` to require a registered route. Foreground launches support `--quiet` and `--no-stdin`. Set `worktreeBranch` to `"directory"` to name worktrees after their folders. Single-app runs now honor `"proxy": false`.
+- **MCP**. Agents can wait for an app, watch route and readiness changes, and read the bundled Portless and OAuth skills. Clients that support forms ask for confirmation before destructive operations by default. Confirmations expire after 60 seconds. Read-only calls can run together while changes run in order.
+- **Clover**. The new wordmark and green palette appear throughout the dashboard, browser pages, documentation and social cards, with artwork for light and dark themes.
+
+### Upgrade Notes
+
+- **Local certificates**. New local CAs cover loopback addresses, `localhost`, `local` and the suffixes configured at creation. Set `PORTLESS_SUFFIX` before the first HTTPS start or `portless trust` to include custom suffixes. Existing CAs continue to work.
+- **HTTPS aliases**. Use `portless alias admin 8443 --https` for a TLS backend. Its certificate must be trusted by the proxy and valid for `localhost`. Verification failures now explain what to check.
+- **Linux services**. When Node is installed in your home directory, install the systemd user service without sudo. Choose a port such as 8443 if your user cannot bind low ports. User services start at login and disable automatic hosts sync.
+- **Argument validation**. Portless rejects unused flags before launching a command. Use `--script` only when there is no explicit child command, including when `PORTLESS=0`.
+
+### Bug Fixes
+
+- **Routing and shutdown**. Concurrent launches claim automatic ports and register all suffixes together. Proxy settings are saved in one snapshot, with support for older state files. Foreground Compose launches forward each terminal interrupt to Docker and its plugin once.
+- **Trust and diagnostics**. Linux trust setup retries failed bundle updates and recognizes matching browser certificates by fingerprint. On macOS, cleanup selects the local CA by its SHA-256 fingerprint. `portless doctor` still reports what it can inspect when a state directory or registry is unreadable.
+- **Cleanup and sharing**. Preview changes with `portless clean --dry-run`. Cleanup skips unsafe directories, preserves shared resources when ownership is unclear and reports incomplete work. If one sharing provider fails, Portless still tries the others and retains pending work for `portless prune`.
+- **Frameworks**. Concurrent Turbo runs use separate environment files and preserve existing CA bundles. Bun shorthand respects scripts that shadow framework binaries. Wrangler launches respect configured inspector ports.
+
+### Contributors
+
+- @enk0ded
+
 ## 0.15.14001
 
 ### Fork Sync
