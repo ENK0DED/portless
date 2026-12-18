@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { isProcessAlive } from "./utils.js";
 import {
   isWindows,
   resolveWindowsCommandInvocation,
@@ -310,7 +311,7 @@ export function getWindowsCommandLine(pid: number): string | null {
     ],
     { encoding: "utf-8", timeout: NGROK_COMMAND_TIMEOUT_MS, windowsHide: true }
   );
-  return result.status === 0 ? result.stdout?.trim() || null : null;
+  return !result.error && result.status === 0 ? result.stdout?.trim() || null : null;
 }
 
 /**
@@ -325,6 +326,13 @@ export function isWindowsTunnelShimCommandLine(commandLine: string): boolean {
   return WINDOWS_TUNNEL_SHIM_COMMAND.test(commandLine);
 }
 
+/** A failed process lookup is inconclusive while the recorded PID still exists. */
+export function checkUnverifiedHelper(pid: number, provider: string): void {
+  if (isProcessAlive(pid)) {
+    throw new Error(`Could not verify ${provider} process ${pid}. Retry with portless prune.`);
+  }
+}
+
 export function stopTunnelPid(pid: number | undefined): void {
   if (!pid || !Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) return;
   let binary = getProcessCommand(pid);
@@ -335,7 +343,7 @@ export function stopTunnelPid(pid: number | undefined): void {
       windowsHide: true,
     });
     binary =
-      result.status === 0
+      !result.error && result.status === 0
         ? (result.stdout
             ?.trimStart()
             .match(/^"([^"\r\n]+)",/)?.[1]
@@ -348,7 +356,8 @@ export function stopTunnelPid(pid: number | undefined): void {
     // so the tunnel itself does not survive the wrapper.
     if (binary === "cmd") {
       const commandLine = getWindowsCommandLine(pid);
-      if (commandLine && isWindowsTunnelShimCommandLine(commandLine)) {
+      if (!commandLine) return checkUnverifiedHelper(pid, "tunnel");
+      if (isWindowsTunnelShimCommandLine(commandLine)) {
         const result = spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
           stdio: "ignore",
           timeout: NGROK_COMMAND_TIMEOUT_MS,
@@ -360,6 +369,7 @@ export function stopTunnelPid(pid: number | undefined): void {
       return;
     }
   }
+  if (!binary) return checkUnverifiedHelper(pid, "tunnel");
   if (binary !== "ngrok" && binary !== "cloudflared") return;
   try {
     process.kill(pid, "SIGTERM");

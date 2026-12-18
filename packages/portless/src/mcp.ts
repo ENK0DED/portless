@@ -443,7 +443,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "prune",
     "Prune servers",
-    "Stop orphaned dev servers left by crashed sessions. When the route recorded the command's process group, the whole verified group is stopped; otherwise the process on the route port is. Removes the stale routes.",
+    "Stop orphaned dev servers left by crashed sessions. When the route recorded the command's process group, the whole verified group is stopped; otherwise the process on the route port is. Retains pending provider cleanup for retry. Restore missing provider tools on PATH and call prune again.",
     {
       force: {
         type: "boolean",
@@ -1713,6 +1713,7 @@ export function printMcpHelp(): void {
       "  get             Print an app URL, require active routes or return a port.",
       "  wait_for_app    Wait for a registered loopback TCP listener (30s default).",
       "  doctor          Inspect local health, optionally as JSON (diagnostics profile).",
+      "  prune           Retry failed share cleanup after restoring provider tools.",
       "  proxy_start     Set idleExit in seconds (0 disables, proxy profile).",
       "  alias_add       Register HTTP, HTTPS verified for localhost or h2c.",
       "  alias_remove    Remove a static alias by name and path, excluding Compose routes.",

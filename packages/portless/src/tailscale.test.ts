@@ -748,6 +748,18 @@ describe("tailscale", () => {
   // -----------------------------------------------------------------------
 
   describe("unregisterTailscale", () => {
+    it.each([
+      { tailscaleHttpsPort: 443 },
+      { tailscaleHttpsPort: 8443, tailscaleFunnel: true },
+      { tailscaleServiceName: "api" },
+    ])("explains how to retry route cleanup when the CLI is unavailable: %j", (route) => {
+      const error = Object.assign(new Error("spawn tailscale ENOENT"), { code: "ENOENT" });
+      const runner = () => ({ status: null, stdout: "", stderr: "", error });
+      expect(() => unregisterTailscale(route, { runner })).toThrow(
+        /Restore the Tailscale CLI on PATH and run portless prune/
+      );
+    });
+
     it("calls serve off for non-funnel route", () => {
       const calls: string[][] = [];
       const runner = createRunner({ "serve --yes --https=443 off": { status: 0 } }, calls);

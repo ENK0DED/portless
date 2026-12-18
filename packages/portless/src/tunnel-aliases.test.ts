@@ -108,7 +108,9 @@ describe("TunnelAliasStore", () => {
       throw Object.assign(new Error("EPERM"), { code: "EPERM" });
     });
 
-    expect(store.pruneManagedAliases()).toEqual([]);
+    const stop = vi.fn();
+    expect(store.pruneManagedAliases(stop)).toEqual({ removed: [], failed: 0 });
+    expect(stop).not.toHaveBeenCalled();
     expect(store.loadAliases()).toHaveLength(1);
   });
 
@@ -127,8 +129,11 @@ describe("TunnelAliasStore", () => {
       targetHostname: "myapp.localhost",
     });
 
-    const stale = store.pruneManagedAliases();
+    const stop = vi.fn();
+    const { removed: stale, failed } = store.pruneManagedAliases(stop);
 
+    expect(stop).toHaveBeenCalledExactlyOnceWith(123456790);
+    expect(failed).toBe(0);
     expect(stale).toHaveLength(1);
     expect(stale[0].externalHostname).toBe("public.example.com");
     expect(store.loadAliases()).toEqual([
@@ -138,5 +143,55 @@ describe("TunnelAliasStore", () => {
         targetPathPrefix: "/",
       },
     ]);
+  });
+
+  it("keeps denied helpers on disk, stops other helpers and retries only failures", () => {
+    const onWarning = vi.fn();
+    store = new TunnelAliasStore(tmpDir, { onWarning });
+    const alias = {
+      targetHostname: "app.localhost",
+      managed: true,
+      routeOwnerPid: 123456789,
+    };
+    store.setAlias({ ...alias, externalHostname: "failed.example", tunnelPid: 1001 });
+    store.setAlias({ ...alias, externalHostname: "ok.example", tunnelPid: 1002 });
+    store.setAlias({ ...alias, externalHostname: "other.example", tunnelPid: 1002 });
+    store.setAlias({ ...alias, externalHostname: "done.example", tunnelPid: 1003 });
+    const stopped = new Set([1003]);
+    const stop = vi.fn((pid: number) => {
+      // The record is durable until the stop actually succeeds.
+      expect(store.loadAliases().some((entry) => entry.tunnelPid === pid)).toBe(true);
+      if (pid === 1001) throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+    });
+
+    const { removed, failed } = store.pruneManagedAliases(stop, stopped);
+    expect(failed).toBe(1);
+    expect(removed.map((entry) => entry.externalHostname)).toEqual([
+      "ok.example",
+      "other.example",
+      "done.example",
+    ]);
+    expect(stop.mock.calls).toEqual([[1001], [1002]]);
+    expect(onWarning).toHaveBeenCalledWith(expect.stringMatching(/failed.example.*not permitted/));
+    expect(stopped).toEqual(new Set([1002, 1003]));
+    expect(store.loadAliases()).toEqual([expect.objectContaining({ tunnelPid: 1001 })]);
+    const retry = vi.fn();
+    expect(store.pruneManagedAliases(retry).failed).toBe(0);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(1001);
+    expect(store.loadAliases()).toEqual([]);
+  });
+
+  it("retains a managed alias whose helper was not stopped with its route", () => {
+    store.setAlias({
+      externalHostname: "external.example",
+      targetHostname: "app.localhost",
+      managed: true,
+      routeOwnerPid: 123456789,
+      tunnelPid: 123456790,
+    });
+    const stopped = new Set([123456791]);
+    expect(store.removeManagedAlias("external.example", 123456789, stopped)).toBe(false);
+    stopped.add(123456790);
+    expect(store.removeManagedAlias("external.example", 123456789, stopped)).toBe(true);
   });
 });

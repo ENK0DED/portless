@@ -715,15 +715,19 @@ export class RouteStore {
           continue;
         }
         if (hasSharing(r)) {
+          // A partial cleanup drops the completed provider fields from this copy.
+          const pending = { ...r };
           let cleaned = false;
           try {
-            cleaned = options.cleanupSharing?.(r) ?? false;
+            cleaned = options.cleanupSharing?.(pending) ?? false;
           } catch (error) {
             this.onWarning?.(`Sharing cleanup failed for ${r.hostname}: ${String(error)}`);
           }
           if (!cleaned) {
-            kept.push({ ...r, retired: true });
-            if (!r.retired) changed = true;
+            pending.retired = true;
+            kept.push(pending);
+            if (!r.retired || SHARING_FIELDS.some((field) => pending[field] !== r[field]))
+              changed = true;
             continue;
           }
         }

@@ -181,7 +181,11 @@ export class TunnelAliasStore {
     });
   }
 
-  removeManagedAlias(externalHostname: string, routeOwnerPid?: number): boolean {
+  removeManagedAlias(
+    externalHostname: string,
+    routeOwnerPid: number | undefined,
+    stoppedPids: ReadonlySet<number>
+  ): boolean {
     const normalizedExternal = normalizeTunnelHostname(externalHostname);
     return this.withLock((handle) => {
       const aliases = this.readAliases(handle, true);
@@ -189,6 +193,7 @@ export class TunnelAliasStore {
         (entry) =>
           entry.externalHostname !== normalizedExternal ||
           !entry.managed ||
+          (entry.tunnelPid !== undefined && !stoppedPids.has(entry.tunnelPid)) ||
           (routeOwnerPid !== undefined && entry.routeOwnerPid !== routeOwnerPid)
       );
       if (filtered.length === aliases.length) return false;
@@ -197,26 +202,40 @@ export class TunnelAliasStore {
     });
   }
 
-  pruneManagedAliases(): TunnelAlias[] {
+  /** A legacy alias may be the only remaining record of its tunnel helper. */
+  pruneManagedAliases(
+    stop: (pid: number) => void,
+    stoppedPids = new Set<number>()
+  ): { removed: TunnelAlias[]; failed: number } {
     return this.withLock((handle) => {
       const aliases = this.readAliases(handle, true);
-      const alive: TunnelAlias[] = [];
-      const stale: TunnelAlias[] = [];
+      const kept: TunnelAlias[] = [];
+      const removed: TunnelAlias[] = [];
+      let failed = 0;
       for (const alias of aliases) {
         if (
           !alias.managed ||
           alias.routeOwnerPid === undefined ||
           isProcessAlive(alias.routeOwnerPid)
         ) {
-          alive.push(alias);
-        } else {
-          stale.push(alias);
+          kept.push(alias);
+          continue;
         }
+        if (alias.tunnelPid && !stoppedPids.has(alias.tunnelPid)) {
+          try {
+            stop(alias.tunnelPid);
+            stoppedPids.add(alias.tunnelPid);
+          } catch (error) {
+            kept.push(alias);
+            failed++;
+            this.onWarning?.(`Retaining ${alias.externalHostname} for retry: ${String(error)}`);
+            continue;
+          }
+        }
+        removed.push(alias);
       }
-      if (stale.length > 0) {
-        this.saveAliases(handle, alive);
-      }
-      return stale;
+      if (removed.length > 0) this.saveAliases(handle, kept);
+      return { removed, failed };
     });
   }
 }

@@ -891,13 +891,7 @@ function startProxyServer(
       }
 
       try {
-        const staleAliases = tunnelAliasStore.pruneManagedAliases();
-        for (const alias of staleAliases) {
-          if (alias.tunnelPid && !stoppedPids.has(alias.tunnelPid)) {
-            stoppedPids.add(alias.tunnelPid);
-            stopTunnelPid(alias.tunnelPid);
-          }
-        }
+        tunnelAliasStore.pruneManagedAliases(stopTunnelPid, stoppedPids);
       } catch {
         // Best-effort background alias cleanup; non-fatal.
       }
@@ -4440,6 +4434,8 @@ route port is stopped. portless run does the same for orphans before it starts.
 The proxy never kills orphans: it keeps their routes, and portless list shows
 them as orphaned until you run or prune. It stops serving an orphaned route
 within about a second of its owner dying (404) and writes nothing to do so.
+Prune retries failed shares independently. Restore missing provider tools on
+PATH before retrying. Unverified live helpers keep their cleanup records.
 
 ${colors.bold("Usage:")}
   ${colors.accent("portless prune")}
@@ -4479,24 +4475,22 @@ ${colors.bold("Options:")}
       }
     },
   });
-  if (failedShares) process.exitCode = 1;
-  const staleAliases = tunnelAliasStore.pruneManagedAliases();
+  const { removed: staleAliases, failed: failedAliases } = tunnelAliasStore.pruneManagedAliases(
+    stopTunnelPid,
+    stoppedPids
+  );
+  if (failedShares || failedAliases) process.exitCode = 1;
   const bgPruned = await pruneBgEntriesForState(dir);
   if (stale.length === 0 && staleAliases.length === 0 && bgPruned.removed === 0) {
-    console.log(colors.gray("No orphaned routes found."));
+    if (!failedShares && !failedAliases) console.log(colors.gray("No orphaned routes found."));
     return;
   }
   if (bgPruned.removed > 0) {
     const bgWord = bgPruned.removed === 1 ? "entry" : "entries";
     console.log(colors.gray(`  removed ${bgPruned.removed} dead background app ${bgWord}`));
   }
-
   for (const alias of staleAliases) {
-    if (alias.tunnelPid && !stoppedPids.has(alias.tunnelPid)) {
-      stoppedPids.add(alias.tunnelPid);
-      stopTunnelPid(alias.tunnelPid);
-      console.log(colors.gray(`  ${alias.externalHostname} - stopped managed tunnel alias`));
-    }
+    console.log(colors.gray(`  ${alias.externalHostname} - removed managed tunnel alias`));
   }
 
   let killed = 0;
