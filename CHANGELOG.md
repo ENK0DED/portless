@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.15.14002
+## 0.19.2000
 
 <!-- release:start -->
 
@@ -25,7 +25,7 @@
 - **Routing and shutdown**. Concurrent launches claim automatic ports and register all suffixes together. Proxy settings are saved in one snapshot, with support for older state files. Foreground Compose launches forward each terminal interrupt to Docker and its plugin once.
 - **Trust and diagnostics**. Linux trust setup retries failed bundle updates and recognizes matching browser certificates by fingerprint. On macOS, cleanup selects the local CA by its SHA-256 fingerprint. `portless doctor` still reports what it can inspect when a state directory or registry is unreadable.
 - **Cleanup and sharing**. Preview changes with `portless clean --dry-run`. Cleanup skips unsafe directories, preserves shared resources when ownership is unclear and reports incomplete work. If one sharing provider fails, Portless still tries the others and retains pending work for `portless prune`.
-- **Frameworks**. Concurrent Turbo runs use separate environment files and preserve existing CA bundles. Bun shorthand respects scripts that shadow framework binaries. Wrangler launches respect configured inspector ports.
+- **Frameworks**. Concurrent Turbo runs use separate environment files and preserve existing CA bundles. Bun shorthand respects scripts that shadow framework binaries. Wrangler launches respect configured inspector ports. On Windows, Portless uses `npm.cmd` when Node also installs a Unix launcher named `npm`.
 
 ### Contributors
 
