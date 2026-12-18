@@ -148,3 +148,14 @@ describe("tunnel providers", () => {
     );
   });
 });
+
+it("reserves ngrok setup guidance for missing credentials and redacts rejected credentials", async () => {
+  const { formatOutputError } = await import("./tunnel-runner.js");
+  expect(formatOutputError("ERR_NGROK_4018").message).toContain("add-authtoken");
+  const rejected = formatOutputError(
+    "authentication failed: authtoken hiddenValue ERR_NGROK_105"
+  ).message;
+  expect(rejected).toContain("ERR_NGROK_105");
+  expect(rejected).not.toContain("hiddenValue");
+  expect(rejected).not.toContain("add-authtoken");
+});

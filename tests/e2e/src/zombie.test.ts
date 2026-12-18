@@ -472,11 +472,13 @@ describe("portless prune", () => {
     }
   });
 
-  it("kills orphaned processes and removes stale routes", async () => {
+  it.each([
+    { title: "kills orphaned processes and removes stale routes", shared: false },
+    { title: "retains a listener used by an active alias on the stale port", shared: true },
+  ])("$title", async ({ shared }) => {
     if (isWindows) return;
 
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-e2e-prune-"));
-    fs.mkdirSync(stateDir, { recursive: true });
 
     orphanServer = spawn(
       "node",
@@ -506,9 +508,14 @@ describe("portless prune", () => {
     // Fake stale route: dead PID owns the orphan's port
     const deadPid = 2147483647;
     const routesPath = path.join(stateDir, "routes.json");
+    const active = shared ? [{ hostname: "live.localhost", port: ORPHAN_PORT, pid: 0 }] : [];
     fs.writeFileSync(
       routesPath,
-      JSON.stringify([{ hostname: "orphan-test.localhost", port: ORPHAN_PORT, pid: deadPid }])
+      JSON.stringify([
+        { hostname: "orphan-test.localhost", port: ORPHAN_PORT, pid: deadPid },
+        ...active,
+      ]),
+      { mode: 0o600 }
     );
 
     expect(findPidsOnPort(ORPHAN_PORT).length).toBeGreaterThan(0);
@@ -523,16 +530,16 @@ describe("portless prune", () => {
       timeout: 10_000,
     });
 
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("orphan-test.localhost");
-    expect(result.stdout).toContain("killed");
+    expect(result.status, result.stderr).toBe(0);
+    if (!shared) expect(result.stdout).toContain("orphan-test.localhost");
+    expect(result.stdout).toContain(shared ? "killed 0" : "killed 1");
     expect(result.stdout).toContain("Pruned 1 stale route");
 
     await sleep(1000);
-    expect(findPidsOnPort(ORPHAN_PORT)).toEqual([]);
+    expect(findPidsOnPort(ORPHAN_PORT)).toEqual(shared ? [orphanServer.pid] : []);
 
     const routesAfter = JSON.parse(fs.readFileSync(routesPath, "utf-8"));
-    expect(routesAfter).toEqual([]);
+    expect(routesAfter).toEqual(active);
   });
 
   it("reports nothing when no orphans exist", async () => {

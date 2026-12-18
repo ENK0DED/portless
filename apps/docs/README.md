@@ -6,7 +6,9 @@ Author the six public pages in `content/docs`. The shared content feeds Geistdoc
 
 The root `bunfig.toml` sets `[install] minimumReleaseAge = 172800`, so Bun refuses package versions published less than 48 hours ago. Upstream expresses the same gate as `minimumReleaseAge: 2880` (minutes) in `pnpm-workspace.yaml`. `@vercel/agent-readability` is excluded because this site pins it to an exact version.
 
-Next.js is pinned to 16.3.4. `patches/next@16.3.4.patch` at the repository root, applied through the root `package.json` `patchedDependencies` field, contains only two substitutions, changing `setHeader` to `appendHeader` for Vary in the CommonJS and ESM app-page runtime templates. This preserves the documentation negotiation headers alongside Next's RSC headers without modifying global Node response prototypes. Recheck both runtime templates and production HTTP headers when upgrading Next.
+Keep `fumadocs-core` and `fumadocs-mdx` aligned with the exact versions in `@vercel/geistdocs`. The MDX generator and the Geistdocs source loader share the generated collection.
+
+Next.js is pinned to 16.5.1. `patches/next@16.5.1.patch` at the repository root, applied through the root `package.json` `patchedDependencies` field, contains only two substitutions, changing `setHeader` to `appendHeader` for Vary in the CommonJS and ESM app-page runtime templates. This preserves the documentation negotiation headers alongside Next's RSC headers without modifying global Node response prototypes. Recheck both runtime templates and production HTTP headers when upgrading Next.
 
 ## Response handling
 

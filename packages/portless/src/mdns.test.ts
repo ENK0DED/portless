@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { cleanupAll, getPublished, mdnsFqdn, publish, startLanIpMonitor } from "./mdns.js";
+import {
+  cleanupAll,
+  getPublished,
+  mdnsFqdn,
+  publish,
+  startLanIpMonitor,
+  unpublish,
+} from "./mdns.js";
 
 const spawnMock = vi.hoisted(() => vi.fn());
 
@@ -143,6 +150,31 @@ describe("publish", () => {
     expect(getPublished()).not.toContain("myapp.test.local");
   });
 
+  it.skipIf(process.platform === "win32").each(["exit", "error"])(
+    "keeps a replacement publisher after the previous child's late %s",
+    (event) => {
+      const onError = vi.fn();
+      publish("app.local", 3000, "192.168.1.10", onError);
+      const old = spawnMock.mock.results[0].value;
+      unpublish("app.local");
+      publish("app.local", 3000, "192.168.1.11", onError);
+      const replacement = spawnMock.mock.results[1].value;
+      old.emit(event, new Error("old publisher stopped"));
+      expect(getPublished()).toEqual(["app.local"]);
+      expect(onError).not.toHaveBeenCalled();
+      cleanupAll();
+      expect(replacement.kill).toHaveBeenCalledWith("SIGTERM");
+    }
+  );
+
+  it.skipIf(process.platform === "win32")("reports failures of the active publisher", () => {
+    const onError = vi.fn();
+    publish("app.local", 3000, "192.168.1.10", onError);
+    spawnMock.mock.results[0].value.emit("error", new Error("failed"));
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("failed"));
+    expect(getPublished()).toEqual([]);
+  });
+
   // Positive publish requires a platform mDNS publisher (dns-sd/avahi);
   // Windows has none, so publish() intentionally no-ops there.
   it.skipIf(process.platform === "win32")(
@@ -156,3 +188,34 @@ describe("publish", () => {
     }
   );
 });
+
+it.skipIf(process.platform === "win32")(
+  "waits for publisher exit before replacing it and retries a failed publisher",
+  async () => {
+    const { createMdnsReconciler } = await import("./mdns.js");
+    const children: EventEmitter[] = [];
+    spawnMock.mockImplementation(() => {
+      const child = Object.assign(new EventEmitter(), { kill: vi.fn(() => true) });
+      children.push(child);
+      return child;
+    });
+    const health = vi.fn();
+    const manager = createMdnsReconciler(3000, health);
+    await manager.reconcile(["app.local"], "192.168.1.1");
+    const next = manager.reconcile(["app.local"], "192.168.1.2");
+    await Promise.resolve();
+    expect(children).toHaveLength(1);
+    children[0]!.emit("exit", 0);
+    await next;
+    expect(children).toHaveLength(2);
+    children[1]!.emit("exit", 1);
+    expect(health).toHaveBeenLastCalledWith(expect.stringContaining("app.local"));
+    await manager.reconcile(["app.local"], "192.168.1.2");
+    expect(children).toHaveLength(3);
+    await manager.reconcile(["app.local"], "192.168.1.2");
+    expect(health).toHaveBeenLastCalledWith(null);
+    children[2]!.emit("exit", 0);
+    await manager.stop();
+    spawnMock.mockReset();
+  }
+);

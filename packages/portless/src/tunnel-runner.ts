@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { isProcessAlive } from "./utils.js";
 import {
   isWindows,
   resolveWindowsCommandInvocation,
@@ -101,18 +102,18 @@ function formatSpawnError(provider: TunnelProvider, error: Error): Error {
   return new Error(`Failed to start ${provider.binary}: ${error.message}`);
 }
 
-function formatOutputError(output: string): Error {
-  const details = normalizeSpace(output);
-  const lower = details.toLowerCase();
-  if (
-    lower.includes("authtoken") ||
-    lower.includes("authentication") ||
-    lower.includes("not logged in")
-  ) {
+export function formatOutputError(output: string): Error {
+  const code = output.match(/\bERR_NGROK_\d+\b/i)?.[0].toUpperCase();
+  if (code === "ERR_NGROK_4018")
     return new Error(
-      "ngrok could not start because authentication is not configured. Run `ngrok config add-authtoken <token>`, then run portless again."
+      "ngrok requires a verified account and authtoken. Run `ngrok config add-authtoken <token>`, then run portless again."
+    );
+  if (/authtoken|authentication|credential|token|password/i.test(output)) {
+    return new Error(
+      `ngrok rejected authentication${code ? " (" + code + ")" : ""}. Check your ngrok account and credentials.`
     );
   }
+  const details = normalizeSpace(output).slice(0, 500);
   return new Error(
     `Failed to start ngrok tunnel: ${details || "ngrok exited before printing a public URL"}`
   );
@@ -298,7 +299,8 @@ export function stopNgrokProcess(child: TunnelChildProcess | undefined): void {
  * The command line of a Windows process, or null when it cannot be read.
  * `pid` must already be a validated integer.
  */
-function getWindowsCommandLine(pid: number): string | null {
+export function getWindowsCommandLine(pid: number): string | null {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) return null;
   const result = spawnSync(
     "powershell.exe",
     [
@@ -309,7 +311,7 @@ function getWindowsCommandLine(pid: number): string | null {
     ],
     { encoding: "utf-8", timeout: NGROK_COMMAND_TIMEOUT_MS, windowsHide: true }
   );
-  return result.status === 0 ? result.stdout?.trim() || null : null;
+  return !result.error && result.status === 0 ? result.stdout?.trim() || null : null;
 }
 
 /**
@@ -324,8 +326,15 @@ export function isWindowsTunnelShimCommandLine(commandLine: string): boolean {
   return WINDOWS_TUNNEL_SHIM_COMMAND.test(commandLine);
 }
 
+/** A failed process lookup is inconclusive while the recorded PID still exists. */
+export function checkUnverifiedHelper(pid: number, provider: string): void {
+  if (isProcessAlive(pid)) {
+    throw new Error(`Could not verify ${provider} process ${pid}. Retry with portless prune.`);
+  }
+}
+
 export function stopTunnelPid(pid: number | undefined): void {
-  if (!pid || !Number.isInteger(pid) || pid <= 1) return;
+  if (!pid || !Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) return;
   let binary = getProcessCommand(pid);
   if (isWindows) {
     const result = spawnSync("tasklist.exe", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
@@ -334,7 +343,7 @@ export function stopTunnelPid(pid: number | undefined): void {
       windowsHide: true,
     });
     binary =
-      result.status === 0
+      !result.error && result.status === 0
         ? (result.stdout
             ?.trimStart()
             .match(/^"([^"\r\n]+)",/)?.[1]
@@ -347,20 +356,25 @@ export function stopTunnelPid(pid: number | undefined): void {
     // so the tunnel itself does not survive the wrapper.
     if (binary === "cmd") {
       const commandLine = getWindowsCommandLine(pid);
-      if (commandLine && isWindowsTunnelShimCommandLine(commandLine)) {
-        spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
+      if (!commandLine) return checkUnverifiedHelper(pid, "tunnel");
+      if (isWindowsTunnelShimCommandLine(commandLine)) {
+        const result = spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
           stdio: "ignore",
           timeout: NGROK_COMMAND_TIMEOUT_MS,
           windowsHide: true,
         });
+        if (result.error) throw result.error;
+        if (result.status !== 0) throw new Error(`Could not stop tunnel process tree ${pid}`);
       }
       return;
     }
   }
+  if (!binary) return checkUnverifiedHelper(pid, "tunnel");
   if (binary !== "ngrok" && binary !== "cloudflared") return;
   try {
     process.kill(pid, "SIGTERM");
-  } catch {
-    // Process may already be gone, or may belong to another user.
+  } catch (error) {
+    // A failed stop must retain the route and port for the next cleanup attempt.
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
 }

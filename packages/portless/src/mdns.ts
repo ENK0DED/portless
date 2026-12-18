@@ -172,7 +172,9 @@ export function publish(
     detached: false,
   });
 
+  // An old publisher can finish after a port or LAN IP change replaced it.
   child.on("error", (err) => {
+    if (activePublishers.get(hostname) !== child) return;
     activePublishers.delete(hostname);
     const msg =
       (err as NodeJS.ErrnoException).code === "ENOENT"
@@ -182,7 +184,9 @@ export function publish(
   });
 
   child.on("exit", () => {
+    if (activePublishers.get(hostname) !== child) return;
     activePublishers.delete(hostname);
+    onError?.(`mDNS publisher exited unexpectedly for ${hostname}`);
   });
 
   activePublishers.set(hostname, child);
@@ -191,21 +195,79 @@ export function publish(
 /**
  * Unpublish a previously published mDNS record by killing its child process.
  */
-export function unpublish(hostname: string): void {
+export async function unpublish(hostname: string): Promise<void> {
   const child = activePublishers.get(hostname);
   if (!child) return;
   activePublishers.delete(hostname);
-  child.kill("SIGTERM");
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      child.off("exit", done);
+      child.off("close", done);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      done();
+    }, 1000);
+    child.once("exit", done);
+    child.once("close", done);
+    if (!child.kill("SIGTERM")) done();
+  });
 }
 
 /**
  * Kill all active mDNS publisher processes. Called during proxy shutdown.
  */
-export function cleanupAll(): void {
-  for (const child of activePublishers.values()) {
-    child.kill("SIGTERM");
-  }
-  activePublishers.clear();
+export async function cleanupAll(): Promise<void> {
+  await Promise.all([...activePublishers.keys()].map(unpublish));
+}
+
+/** Serialize reconciliation so an IP change never races its own teardown. */
+export function createMdnsReconciler(port: number, onHealth: (error: string | null) => void) {
+  let previousIp: string | null = null;
+  let queue = Promise.resolve();
+  let stopped = false;
+  const failures = new Map<string, string>();
+  const reconcile = (hostnames: readonly string[], ip: string | null) => {
+    const desired = new Set(hostnames.filter(mdnsFqdn));
+    queue = queue
+      .then(async () => {
+        if (stopped) return;
+        const changing = ip !== previousIp;
+        previousIp = ip;
+        await Promise.all(
+          getPublished()
+            .filter((name) => changing || !desired.has(name))
+            .map(unpublish)
+        );
+        if (stopped) return;
+        for (const name of failures.keys())
+          if (changing || !desired.has(name)) failures.delete(name);
+        if (ip)
+          for (const name of desired) {
+            if (activePublishers.has(name)) {
+              failures.delete(name);
+              continue;
+            }
+            publish(name, port, ip, (error) => {
+              failures.set(name, error);
+              onHealth(error);
+            });
+          }
+        onHealth(failures.values().next().value ?? null);
+      })
+      .catch((error) => onHealth(String(error)));
+    return queue;
+  };
+  return {
+    reconcile,
+    async stop() {
+      stopped = true;
+      await queue;
+      await cleanupAll();
+    },
+  };
 }
 
 /**

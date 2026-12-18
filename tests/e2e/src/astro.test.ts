@@ -11,7 +11,10 @@ describe("astro", () => {
   it("serves through the proxy", async () => {
     ctx = await startApp({
       name: "astro-test",
-      command: ["astro", "dev"],
+      // Keep Astro 7 in the foreground even when it detects an agent.
+      command: ["astro", "dev", "--ignore-lock"],
+      // Astro skips its dev server middleware when it inherits Vitest's marker.
+      env: { VITEST: "" },
       cwd: fixtureDir("astro-app"),
       proxyPort: 19005,
     });

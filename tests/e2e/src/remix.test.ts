@@ -1,7 +1,7 @@
 import { describe, it, expect, afterAll } from "vitest";
 import { startApp, fixtureDir, type E2EContext } from "./harness.js";
 
-describe("remix (react-router v7)", () => {
+describe("remix (react-router v8)", () => {
   let ctx: E2EContext;
 
   afterAll(async () => {

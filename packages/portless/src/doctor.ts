@@ -14,14 +14,13 @@ import {
   isPortListening,
   isProxyRunning,
   LEGACY_SYSTEM_STATE_DIR,
-  readCustomCertMarker,
-  readUnprivilegedMarker,
-  readInternalPagesDisabledMarker,
   resolveStateDir,
   resolveWindowsCommandInvocation,
   validateTld,
 } from "./cli-utils.js";
-import { isCATrusted, nssCertutilMissingWarning } from "./certs.js";
+import { readProxyStateFrom, type ProxySettings } from "./proxy-state.js";
+import { openTrustedStateDir, type TrustedStateDir } from "./state-dir.js";
+import { getCATrustCapabilities, isCATrusted, nssCertutilMissingWarning } from "./certs.js";
 import { checkHostResolution, getManagedHostnames } from "./hosts.js";
 import { isMdnsSupported } from "./mdns.js";
 import { ensureNetbirdReady } from "./netbird.js";
@@ -75,6 +74,7 @@ export interface DoctorSnapshot {
     path: string;
     source: "default" | "environment" | "sudo-user" | "sudo-environment" | "legacy";
     status: "writable" | "missing-writable-parent" | "unwritable" | "not-directory" | "unreadable";
+    unavailableRegistries?: Registry[];
     sudoUser?: string;
     expectedPath?: string;
     handoffValid?: boolean;
@@ -98,6 +98,7 @@ export interface DoctorSnapshot {
     persistedError?: string;
   };
   certificates: {
+    capabilities?: ReturnType<typeof getCATrustCapabilities>;
     custom: boolean;
     internalPages: boolean;
     ca: boolean;
@@ -135,6 +136,7 @@ export interface DoctorReport {
 }
 
 type DiscoveredState = Awaited<ReturnType<typeof discoverState>>;
+type Registry = "route" | "background";
 type DoctorToolName = "openssl" | "cloudflared" | "ngrok" | "tailscale" | "netbird";
 
 export interface DoctorCommandResult {
@@ -160,6 +162,7 @@ export interface DoctorDependencies {
   isProcessAlive: (pid: number) => boolean;
   managedHostnames: () => string[];
   resolvesHostname: (hostname: string) => Promise<boolean>;
+  trustCapabilities: typeof getCATrustCapabilities;
   isCATrusted: (stateDir: string) => boolean;
   nssCertutilMissingWarning: () => string | undefined;
   certPageResponds: (port: number, tls: boolean, suffix: string) => Promise<boolean>;
@@ -288,6 +291,7 @@ const DEFAULT_DEPENDENCIES: DoctorDependencies = {
   isProcessAlive,
   managedHostnames: getManagedHostnames,
   resolvesHostname: checkHostResolution,
+  trustCapabilities: getCATrustCapabilities,
   isCATrusted,
   nssCertutilMissingWarning,
   certPageResponds: requestCertPage,
@@ -375,28 +379,15 @@ function stateSource(
   return { source: "default" };
 }
 
-function readPidFile(stateDir: string, warnings: string[]): number | undefined {
-  const pidPath = path.join(stateDir, "proxy.pid");
-  try {
-    const pid = Number.parseInt(fs.readFileSync(pidPath, "utf-8").trim(), 10);
-    if (Number.isInteger(pid) && pid > 0) return pid;
-    warnings.push(`Proxy PID file is invalid: ${pidPath}`);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      warnings.push(`Could not read proxy PID file: ${(error as Error).message}`);
-    }
-  }
-  return undefined;
-}
-
 function persistedSuffixDiagnostics(
-  stateDir: string,
+  handle: TrustedStateDir,
   effectiveSuffixes: readonly string[]
 ): DoctorSnapshot["suffixes"] {
   const invalidPersisted: string[] = [];
   let persistedError: string | undefined;
   try {
-    const raw = fs.readFileSync(path.join(stateDir, "proxy.tlds"), "utf-8").trim();
+    const raw = handle.readFile("proxy.tlds", 65536)?.toString("utf8").trim();
+    if (!raw) return { configured: [...effectiveSuffixes], invalidPersisted };
     const parsed: unknown = raw.startsWith("[")
       ? JSON.parse(raw)
       : raw.split(/[,\r\n]/).map((value) => value.trim());
@@ -498,21 +489,70 @@ export async function collectDoctorSnapshot(
     };
   }
 
-  const hasPortFile = fs.existsSync(path.join(state.dir, "proxy.port"));
+  let persisted: ProxySettings | undefined;
+  let suffixes: DoctorSnapshot["suffixes"] = { configured: [...state.tlds], invalidPersisted: [] };
+  let mdnsError: string | undefined;
+  const opened = openTrustedStateDir(state.dir);
+  if (opened.status === "ok") {
+    const { handle } = opened;
+    try {
+      persisted = readProxyStateFrom(handle);
+      if (!handle.hasRegularFile("proxy.state.json")) {
+        suffixes = persistedSuffixDiagnostics(handle, state.tlds);
+        if (!persisted.pid && handle.hasRegularFile("proxy.pid")) {
+          warnings.push(`Proxy PID file is invalid: ${path.join(state.dir, "proxy.pid")}`);
+        }
+      }
+      if (state.lanMode) {
+        mdnsError = handle
+          .readFile("mdns.error", 4096)
+          ?.toString("utf8")
+          .trim()
+          .split(/[\r\n]/)[0];
+      }
+    } catch (error) {
+      warnings.push(`Cannot inspect persisted proxy state: ${(error as Error).message}`);
+    } finally {
+      handle.close();
+    }
+  } else if (opened.status !== "missing") {
+    warnings.push(`Cannot inspect state directory ${state.dir}: ${opened.error}`);
+  }
+  const blocked = opened.status === "untrusted" || opened.status === "unreadable";
+  const hasPortFile = persisted?.port != null;
   // An explicit state dir without a port file has no proxy of its own. Probing
   // the default port would reach whatever proxy listens there (for example a
   // system-wide one), so report it as not running without opening a connection.
-  const isolatedEmpty = isExplicitStateDirEmpty();
+  const isolatedEmpty = blocked || isExplicitStateDirEmpty();
   const stateProxyRunning = isolatedEmpty
     ? false
     : await dependencies.isProxyRunning(state.port, state.tls);
   const proxyTls = stateProxyRunning || hasPortFile ? state.tls : !isHttpsEnvDisabled();
   const proxyPort = stateProxyRunning || hasPortFile ? state.port : getDefaultPort(proxyTls);
 
-  const routeStore = new RouteStore(state.dir, { onWarning: (warning) => warnings.push(warning) });
-  const bgStore = new BgStore(state.dir, { onWarning: (warning) => warnings.push(warning) });
-  const rawRoutes = routeStore.loadRoutesRaw();
-  const bgEntries = bgStore.loadEntries();
+  // An unreadable registry should not hide diagnostics from the other one.
+  const unavailableRegistries: Registry[] = [];
+  function readRegistry<T>(name: Registry, load: () => T[]): T[] {
+    if (!blocked) {
+      try {
+        const previousWarnings = warnings.length;
+        const entries = load();
+        // A corrupt store can report a warning and return an empty array.
+        if (entries.length || warnings.length === previousWarnings) return entries;
+      } catch (error) {
+        warnings.push(`Cannot read ${name} registry: ${(error as Error).message}`);
+      }
+    }
+    unavailableRegistries.push(name);
+    return [];
+  }
+  const onWarning = (warning: string) => warnings.push(warning);
+  const rawRoutes = readRegistry("route", () =>
+    new RouteStore(state.dir, { onWarning }).loadRoutesRaw()
+  );
+  const bgEntries = readRegistry("background", () =>
+    new BgStore(state.dir, { onWarning }).loadEntries()
+  );
   const proxyRunning = isolatedEmpty
     ? false
     : stateProxyRunning && proxyPort === state.port
@@ -520,34 +560,33 @@ export async function collectDoctorSnapshot(
       : await dependencies.isProxyRunning(proxyPort, proxyTls);
   const portListening =
     proxyRunning || (!isolatedEmpty && (await dependencies.isPortListening(proxyPort)));
-  const pid = readPidFile(state.dir, warnings);
+  if (proxyRunning && mdnsError) warnings.push(`mDNS advertisement failed: ${mdnsError}`);
+  const pid = persisted?.pid ?? undefined;
   const managedHostnames = new Set(dependencies.managedHostnames());
 
   const routes = await Promise.all(
-    rawRoutes.map(
-      async (route): Promise<DoctorRouteSnapshot> => ({
-        hostname: route.hostname,
-        port: route.port,
-        pid: route.pid,
-        pidAlive: route.pid === 0 || dependencies.isProcessAlive(route.pid),
-        portListening:
-          Number.isInteger(route.port) && route.port > 0 && route.port <= 65535
-            ? await dependencies.isPortListening(route.port)
-            : false,
-        resolves:
-          state.lanMode && isExactLocalHostname(route.hostname)
-            ? true
-            : await dependencies.resolvesHostname(route.hostname),
-        managedHost: managedHostnames.has(route.hostname),
-        ...(route.tunnelProvider
-          ? { tunnelProvider: route.tunnelProvider }
-          : route.ngrokUrl || route.ngrokPid
-            ? { tunnelProvider: "ngrok" as const }
-            : {}),
-        ...(routeHasTailscale(route) ? { tailscale: true } : {}),
-        ...(routeHasNetbird(route) ? { netbird: true } : {}),
-      })
-    )
+    rawRoutes.map(async (route): Promise<DoctorRouteSnapshot> => ({
+      hostname: route.hostname,
+      port: route.port,
+      pid: route.pid,
+      pidAlive: route.pid === 0 || dependencies.isProcessAlive(route.pid),
+      portListening:
+        Number.isInteger(route.port) && route.port > 0 && route.port <= 65535
+          ? await dependencies.isPortListening(route.port)
+          : false,
+      resolves:
+        state.lanMode && isExactLocalHostname(route.hostname)
+          ? true
+          : await dependencies.resolvesHostname(route.hostname),
+      managedHost: managedHostnames.has(route.hostname),
+      ...(route.tunnelProvider
+        ? { tunnelProvider: route.tunnelProvider }
+        : route.ngrokUrl || route.ngrokPid
+          ? { tunnelProvider: "ngrok" as const }
+          : {}),
+      ...(routeHasTailscale(route) ? { tailscale: true } : {}),
+      ...(routeHasNetbird(route) ? { netbird: true } : {}),
+    }))
   );
 
   const background = bgEntries.map((entry): DoctorBackgroundSnapshot => {
@@ -569,9 +608,10 @@ export async function collectDoctorSnapshot(
     };
   });
 
-  const customCert = readCustomCertMarker(state.dir);
-  const internalPages = !readInternalPagesDisabledMarker(state.dir);
-  const ca = fs.existsSync(path.join(state.dir, "ca.pem"));
+  const customCert = persisted?.customCert ?? false;
+  const internalPages = !persisted?.internalPagesDisabled;
+  const hasStateFile = (name: string) => !blocked && fs.existsSync(path.join(state.dir, name));
+  const ca = hasStateFile("ca.pem");
   // A Chrome NSS database without certutil is a warning, never incomplete trust.
   const nssWarning = ca ? dependencies.nssCertutilMissingWarning() : undefined;
   if (nssWarning) warnings.push(nssWarning);
@@ -595,7 +635,8 @@ export async function collectDoctorSnapshot(
     state: {
       path: state.dir,
       ...stateSource(state.dir),
-      status: inspectStatePath(state.dir),
+      status: blocked ? "unreadable" : inspectStatePath(state.dir),
+      ...(unavailableRegistries.length ? { unavailableRegistries } : {}),
     },
     proxy: {
       port: proxyPort,
@@ -605,21 +646,22 @@ export async function collectDoctorSnapshot(
       ...(pid !== undefined ? { pid, pidAlive: dependencies.isProcessAlive(pid) } : {}),
       portPid: portListening ? dependencies.findPidOnPort(proxyPort) : null,
       lanMode: state.lanMode,
-      unprivileged: readUnprivilegedMarker(state.dir),
+      unprivileged: persisted?.unprivileged ?? false,
       lanIp: state.lanIp,
       configuredBindTargets: getProxyBindTargets(
         state.lanMode,
-        readUnprivilegedMarker(state.dir)
+        persisted?.unprivileged ?? false
       ).map((target) => target.host),
     },
-    suffixes: persistedSuffixDiagnostics(state.dir, state.tlds),
+    suffixes,
     certificates: {
+      capabilities: dependencies.trustCapabilities(),
       custom: customCert,
       internalPages,
       ca,
-      caKey: fs.existsSync(path.join(state.dir, "ca-key.pem")),
-      serverCert: fs.existsSync(path.join(state.dir, "server.pem")),
-      serverKey: fs.existsSync(path.join(state.dir, "server-key.pem")),
+      caKey: hasStateFile("ca-key.pem"),
+      serverCert: hasStateFile("server.pem"),
+      serverKey: hasStateFile("server-key.pem"),
       trusted: ca ? dependencies.isCATrusted(state.dir) : null,
       certPages,
     },
@@ -796,7 +838,9 @@ export function evaluateDoctor(snapshot: DoctorSnapshot): DoctorReport {
     );
   }
 
-  if (snapshot.proxy.running) {
+  if (snapshot.state.status === "unreadable") {
+    add("info", "Proxy status could not be checked.");
+  } else if (snapshot.proxy.running) {
     add("ok", `Proxy is responding on port ${snapshot.proxy.port}.`);
   } else if (snapshot.proxy.portListening) {
     add(
@@ -828,6 +872,19 @@ export function evaluateDoctor(snapshot: DoctorSnapshot): DoctorReport {
   }
 
   if (snapshot.proxy.tls && !snapshot.certificates.custom) {
+    const capabilities = snapshot.certificates.capabilities;
+    if (capabilities) {
+      const stores = [
+        capabilities.systemStore,
+        capabilities.bundlePath,
+        capabilities.nssDatabase && `Chromium NSS (${capabilities.nssDatabase})`,
+        capabilities.windowsStore && snapshot.platform !== "win32" && "Windows CurrentUser Root",
+      ].filter(Boolean);
+      add(
+        "info",
+        `CA trust (${capabilities.automatic ? "automatic" : "manual"}): ${stores.join(", ")}.`
+      );
+    }
     if (
       snapshot.tools.openssl.status === "ready" ||
       snapshot.tools.openssl.status === "available"
@@ -836,7 +893,9 @@ export function evaluateDoctor(snapshot: DoctorSnapshot): DoctorReport {
     } else {
       add("fail", "OpenSSL is not available for generated certificates.");
     }
-    if (snapshot.certificates.ca && snapshot.certificates.caKey) {
+    if (snapshot.state.status === "unreadable") {
+      add("info", "Generated certificates could not be checked.");
+    } else if (snapshot.certificates.ca && snapshot.certificates.caKey) {
       add("ok", "Generated CA certificate and private key are present.");
     } else if (snapshot.certificates.ca) {
       add("warn", "Generated CA certificate exists without its private key.");
@@ -891,7 +950,10 @@ export function evaluateDoctor(snapshot: DoctorSnapshot): DoctorReport {
 
   const staleRoutes = snapshot.routes.filter((route) => route.pid !== 0 && !route.pidAlive);
   const liveRoutes = snapshot.routes.filter((route) => route.pid === 0 || route.pidAlive);
-  if (snapshot.routes.length === 0) {
+  const routesUnavailable = snapshot.state.unavailableRegistries?.includes("route");
+  if (routesUnavailable) {
+    add("info", "Route information is unavailable.");
+  } else if (snapshot.routes.length === 0) {
     add("info", "No routes are registered.");
   } else if (staleRoutes.length === 0) {
     add("ok", `Routes: ${pluralize(liveRoutes.length, "active route")}.`);
@@ -944,8 +1006,12 @@ export function evaluateDoctor(snapshot: DoctorSnapshot): DoctorReport {
   const healthyBackground = snapshot.background.filter(
     (entry) => entry.pidAlive && entry.routePresent && entry.state === "ready"
   );
-  if (snapshot.background.length === 0) {
+  if (snapshot.state.unavailableRegistries?.includes("background")) {
+    add("info", "Background app information is unavailable.");
+  } else if (snapshot.background.length === 0) {
     add("info", "No background apps are registered.");
+  } else if (routesUnavailable) {
+    add("info", "Background app routes could not be checked.");
   } else if (healthyBackground.length === snapshot.background.length) {
     add(
       "ok",
@@ -964,7 +1030,7 @@ export function evaluateDoctor(snapshot: DoctorSnapshot): DoctorReport {
         "warn",
         `Background app ${entry.label} records PID ${entry.pid}, but that process is not running.`
       );
-    } else if (!entry.routePresent) {
+    } else if (!routesUnavailable && !entry.routePresent) {
       add("warn", `Background app ${entry.label} is running without its registered route.`);
     } else if (entry.state !== "ready") {
       add("warn", `Background app ${entry.label} reports state ${entry.state}.`);

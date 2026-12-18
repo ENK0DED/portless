@@ -160,6 +160,10 @@ describe("renderCertPage", () => {
   it("warns the user before trusting a CA", () => {
     const html = renderCertPage({ suffix: "localhost", downloadPath: "/portless-ca.pem" });
     expect(html).toContain("Only install CA certificates you trust");
+    expect(html).toContain("exactly one PEM certificate");
+    expect(html).toContain("separate trusted channel");
+    expect(html).toContain("openssl x509 -in portless-ca.pem -noout -sha256 -fingerprint");
+    expect(html.indexOf("Verify before installing")).toBeLessThan(html.indexOf("Keychain Access"));
   });
 
   it("shows a prominent back-to-dashboard button when given a dashboard URL", () => {

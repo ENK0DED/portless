@@ -487,10 +487,24 @@ function unregister(
   const runner = options?.runner ?? defaultRunner;
   const { flag } = serveTransport(options?.scheme ?? "https");
   const result = runner([mode, "--yes", `--${flag}=${httpsPort}`, "off"]);
+  checkUnregisterResult(result, `${mode} on port ${httpsPort}`, options?.ignoreMissing);
+}
+
+function checkUnregisterResult(
+  result: TailscaleCommandResult,
+  target: string,
+  ignoreMissing = false
+): void {
   if (result.error) {
     const errno = result.error as NodeJS.ErrnoException;
-    if (errno.code === "ENOENT") return;
-    throw new Error(`Failed to remove tailscale ${mode}: ${result.error.message}`);
+    if (errno.code === "ENOENT") {
+      // Route cleanup can ignore a missing registration only after the CLI confirms it.
+      if (!ignoreMissing) return;
+      throw new Error(
+        `Cannot verify Tailscale ${target}. Restore the Tailscale CLI on PATH and run portless prune.`
+      );
+    }
+    throw new Error(`Failed to remove tailscale ${target}: ${result.error.message}`);
   }
   if (result.status !== 0) {
     const text = `${result.stderr}\n${result.stdout}`.toLowerCase();
@@ -499,10 +513,10 @@ function unregister(
       text.includes("no serve config") ||
       text.includes("nothing to remove") ||
       text.includes("does not exist");
-    if (options?.ignoreMissing && looksLikeMissing) return;
+    if (ignoreMissing && looksLikeMissing) return;
     const details = normalizeSpace(result.stderr || result.stdout);
     throw new Error(
-      `Failed to remove tailscale ${mode} on port ${httpsPort}: ${details || "unknown tailscale error"}`
+      `Failed to remove tailscale ${target}: ${details || "unknown tailscale error"}`
     );
   }
 }
@@ -614,24 +628,7 @@ export function unregisterService(
   const runner = options?.runner ?? defaultRunner;
   const normalizedName = buildTailscaleServiceName(serviceName);
   const result = runner(["serve", "clear", `svc:${normalizedName}`]);
-  if (result.error) {
-    const errno = result.error as NodeJS.ErrnoException;
-    if (errno.code === "ENOENT") return;
-    throw new Error(`Failed to remove tailscale service: ${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    const text = `${result.stderr}\n${result.stdout}`.toLowerCase();
-    const looksLikeMissing =
-      text.includes("not found") ||
-      text.includes("no serve config") ||
-      text.includes("nothing to remove") ||
-      text.includes("does not exist");
-    if (options?.ignoreMissing && looksLikeMissing) return;
-    const details = normalizeSpace(result.stderr || result.stdout);
-    throw new Error(
-      `Failed to remove tailscale service ${normalizedName}: ${details || "unknown tailscale error"}`
-    );
-  }
+  checkUnregisterResult(result, `service ${normalizedName}`, options?.ignoreMissing);
 }
 
 /**

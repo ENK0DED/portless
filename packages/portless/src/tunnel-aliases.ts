@@ -1,13 +1,13 @@
-import * as fs from "node:fs";
+import {
+  openTrustedStateDir,
+  requireStateDir,
+  withEnsuredStateDir,
+  type TrustedStateDir,
+} from "./state-dir.js";
 import * as path from "node:path";
 import type { TunnelAlias } from "./types.js";
-import { DIR_MODE, FILE_MODE, isRetryableLockError } from "./routes.js";
-import { fixOwnership, isErrnoException, isProcessAlive, normalizePathPrefix } from "./utils.js";
-
-const STALE_LOCK_THRESHOLD_MS = 10_000;
-const LOCK_TIMEOUT_MS = 5_000;
-const LOCK_RETRY_BASE_MS = 10;
-const LOCK_RETRY_CAP_MS = 500;
+import { FILE_MODE } from "./routes.js";
+import { isProcessAlive, normalizePathPrefix } from "./utils.js";
 
 function hasControlCharacters(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -96,91 +96,47 @@ function isValidAlias(value: unknown): value is TunnelAlias {
 export class TunnelAliasStore {
   readonly dir: string;
   private readonly aliasesPath: string;
-  private readonly lockPath: string;
   private readonly onWarning: ((message: string) => void) | undefined;
 
   constructor(dir: string, options?: { onWarning?: (message: string) => void }) {
     this.dir = dir;
     this.aliasesPath = path.join(dir, "tunnel-aliases.json");
-    this.lockPath = path.join(dir, "tunnel-aliases.lock");
     this.onWarning = options?.onWarning;
   }
 
   ensureDir(): void {
-    if (!fs.existsSync(this.dir)) {
-      fs.mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    }
-    try {
-      fs.chmodSync(this.dir, DIR_MODE);
-    } catch {
-      // May fail if directory is owned by another user; non-fatal
-    }
-    fixOwnership(this.dir);
+    requireStateDir(this.dir);
   }
 
   getAliasesPath(): string {
     return this.aliasesPath;
   }
 
-  private static readonly sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
-
-  private syncSleep(ms: number): void {
-    Atomics.wait(TunnelAliasStore.sleepBuffer, 0, 0, ms);
+  private withLock<T>(run: (handle: TrustedStateDir) => T): T {
+    return withEnsuredStateDir(this.dir, (handle) =>
+      handle.withLock("tunnel-aliases.lock", () => run(handle))
+    );
   }
 
-  private acquireLock(): boolean {
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    let delay = LOCK_RETRY_BASE_MS;
-
-    while (Date.now() < deadline) {
-      try {
-        fs.mkdirSync(this.lockPath);
-        return true;
-      } catch (err: unknown) {
-        if (isRetryableLockError(err)) {
-          try {
-            const stat = fs.statSync(this.lockPath);
-            if (Date.now() - stat.mtimeMs > STALE_LOCK_THRESHOLD_MS) {
-              fs.rmSync(this.lockPath, { recursive: true, force: true });
-              continue;
-            }
-          } catch {
-            // The lock may have disappeared or be temporarily inaccessible.
-          }
-          const jitter = Math.floor(Math.random() * delay);
-          this.syncSleep(delay + jitter);
-          delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
-        } else {
-          return false;
-        }
-      }
-    }
-    return false;
+  private saveAliases(handle: TrustedStateDir, aliases: TunnelAlias[]): void {
+    handle.writeAtomicFile("tunnel-aliases.json", JSON.stringify(aliases, null, 2), FILE_MODE);
   }
 
-  private releaseLock(): void {
+  loadAliases(strict = false): TunnelAlias[] {
+    const opened = openTrustedStateDir(this.dir);
+    if (opened.status === "missing") return [];
+    if (opened.status !== "ok")
+      throw new Error(`Cannot use state directory ${this.dir}: ${opened.error}`);
     try {
-      fs.rmSync(this.lockPath, { recursive: true, force: true });
-    } catch {
-      // Lock may already be removed; non-fatal
+      return this.readAliases(opened.handle, strict);
+    } finally {
+      opened.handle.close();
     }
   }
 
-  private saveAliases(aliases: TunnelAlias[]): void {
-    fs.writeFileSync(this.aliasesPath, JSON.stringify(aliases, null, 2), { mode: FILE_MODE });
-    fixOwnership(this.aliasesPath);
-  }
-
-  loadAliases(): TunnelAlias[] {
-    return this.readAliases(false);
-  }
-
-  private loadAliasesStrict(): TunnelAlias[] {
-    return this.readAliases(true);
-  }
-
-  private readAliases(strict: boolean): TunnelAlias[] {
-    if (!fs.existsSync(this.aliasesPath)) return [];
+  private readAliases(handle: TrustedStateDir, strict: boolean): TunnelAlias[] {
+    const raw = handle.readFile("tunnel-aliases.json");
+    if (!raw) return [];
     const strictError = new Error(
       `Refusing to modify a corrupt tunnel aliases file: ${this.aliasesPath}. ` +
         `Move or delete the file to reset alias state.`
@@ -190,14 +146,13 @@ export class TunnelAliasStore {
       return [];
     };
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.aliasesPath, "utf-8")) as unknown;
+      const parsed = JSON.parse(raw.toString("utf8")) as unknown;
       if (!Array.isArray(parsed)) {
         this.onWarning?.(`Corrupted tunnel aliases file (expected array): ${this.aliasesPath}`);
         return emptyOnCorruption();
       }
       return parsed.filter(isValidAlias).map(normalizeAlias);
     } catch (err: unknown) {
-      if (isErrnoException(err) && err.code === "ENOENT") return [];
       if (err === strictError) throw err;
       this.onWarning?.(`Corrupted tunnel aliases file (invalid JSON): ${this.aliasesPath}`);
       return emptyOnCorruption();
@@ -206,86 +161,82 @@ export class TunnelAliasStore {
 
   setAlias(alias: TunnelAlias): void {
     const normalized = normalizeAlias(alias);
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire tunnel alias lock");
-    }
-    try {
-      const aliases = this.loadAliasesStrict().filter(
+    return this.withLock((handle) => {
+      const aliases = this.readAliases(handle, true).filter(
         (entry) => entry.externalHostname !== normalized.externalHostname
       );
       aliases.push(normalized);
-      this.saveAliases(aliases);
-    } finally {
-      this.releaseLock();
-    }
+      this.saveAliases(handle, aliases);
+    });
   }
 
   removeAlias(externalHostname: string): boolean {
     const normalizedExternal = normalizeTunnelHostname(externalHostname);
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire tunnel alias lock");
-    }
-    try {
-      const aliases = this.loadAliasesStrict();
+    return this.withLock((handle) => {
+      const aliases = this.readAliases(handle, true);
       const filtered = aliases.filter((entry) => entry.externalHostname !== normalizedExternal);
       if (filtered.length === aliases.length) return false;
-      this.saveAliases(filtered);
+      this.saveAliases(handle, filtered);
       return true;
-    } finally {
-      this.releaseLock();
-    }
+    });
   }
 
-  removeManagedAlias(externalHostname: string, routeOwnerPid?: number): boolean {
+  removeManagedAlias(
+    externalHostname: string,
+    routeOwnerPid: number | undefined,
+    stoppedPids: ReadonlySet<number>
+  ): boolean {
     const normalizedExternal = normalizeTunnelHostname(externalHostname);
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire tunnel alias lock");
-    }
-    try {
-      const aliases = this.loadAliasesStrict();
+    return this.withLock((handle) => {
+      const aliases = this.readAliases(handle, true);
       const filtered = aliases.filter(
         (entry) =>
           entry.externalHostname !== normalizedExternal ||
           !entry.managed ||
+          (entry.tunnelPid !== undefined && !stoppedPids.has(entry.tunnelPid)) ||
           (routeOwnerPid !== undefined && entry.routeOwnerPid !== routeOwnerPid)
       );
       if (filtered.length === aliases.length) return false;
-      this.saveAliases(filtered);
+      this.saveAliases(handle, filtered);
       return true;
-    } finally {
-      this.releaseLock();
-    }
+    });
   }
 
-  pruneManagedAliases(): TunnelAlias[] {
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire tunnel alias lock");
-    }
-    try {
-      const aliases = this.loadAliasesStrict();
-      const alive: TunnelAlias[] = [];
-      const stale: TunnelAlias[] = [];
+  /** A legacy alias may be the only remaining record of its tunnel helper. */
+  pruneManagedAliases(
+    stop: (pid: number) => void,
+    stoppedPids = new Set<number>(),
+    scope: "stale" | "all" = "stale"
+  ): { removed: TunnelAlias[]; failed: number } {
+    return this.withLock((handle) => {
+      const aliases = this.readAliases(handle, true);
+      const kept: TunnelAlias[] = [];
+      const removed: TunnelAlias[] = [];
+      let failed = 0;
       for (const alias of aliases) {
         if (
           !alias.managed ||
-          alias.routeOwnerPid === undefined ||
-          isProcessAlive(alias.routeOwnerPid)
+          (scope === "stale" &&
+            (alias.routeOwnerPid === undefined || isProcessAlive(alias.routeOwnerPid)))
         ) {
-          alive.push(alias);
-        } else {
-          stale.push(alias);
+          kept.push(alias);
+          continue;
         }
+        if (alias.tunnelPid && !stoppedPids.has(alias.tunnelPid)) {
+          try {
+            stop(alias.tunnelPid);
+            stoppedPids.add(alias.tunnelPid);
+          } catch (error) {
+            kept.push(alias);
+            failed++;
+            this.onWarning?.(`Retaining ${alias.externalHostname} for retry: ${String(error)}`);
+            continue;
+          }
+        }
+        removed.push(alias);
       }
-      if (stale.length > 0) {
-        this.saveAliases(alive);
-      }
-      return stale;
-    } finally {
-      this.releaseLock();
-    }
+      if (removed.length > 0) this.saveAliases(handle, kept);
+      return { removed, failed };
+    });
   }
 }

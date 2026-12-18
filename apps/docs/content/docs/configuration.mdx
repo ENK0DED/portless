@@ -68,12 +68,18 @@ The name is inferred from `package.json` if not set in config. The script defaul
       <td>Inclusive range the strategy picks from. Must start at 1024 or higher.</td>
     </tr>
     <tr>
+      <td>`path`</td>
+      <td>string</td>
+      <td>`"/"`</td>
+      <td>Route path prefix. Apps can share a hostname when their paths are distinct.</td>
+    </tr>
+    <tr>
       <td>`proxy`</td>
       <td>boolean</td>
       <td>auto</td>
       <td>
-        Whether to route through the proxy. Auto-detected from the command; set `false` for
-        non-server scripts.
+        Workspace runs detect server commands automatically. Set `false` for non-server scripts.
+        This also bypasses the proxy for a single app launched via `portless` or `portless run`.
       </td>
     </tr>
     <tr>
@@ -86,11 +92,12 @@ The name is inferred from `package.json` if not set in config. The script defaul
     </tr>
     <tr>
       <td>`worktreeBranch`</td>
-      <td>`"last-segment"` or `"full"`</td>
+      <td>`"last-segment"`, `"full"` or `"directory"`</td>
       <td>`"last-segment"`</td>
       <td>
         How a branch name becomes the worktree prefix. `"full"` sanitizes the whole branch
-        (`team-a/login` becomes `team-a-login`).
+        (`team-a/login` becomes `team-a-login`). In linked worktrees, `"directory"` uses the
+        checkout folder instead. Both options work with `worktreeFlat`.
       </td>
     </tr>
     <tr>
@@ -108,7 +115,7 @@ The name is inferred from `package.json` if not set in config. The script defaul
   </tbody>
 </table>
 
-Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `proxy`, `worktreeFlat`, `worktreeBranch`). When `apps` is present, top-level fields apply only in single-app mode, except `appPortStrategy` and `appPortRange`, which are the default for every app that does not fix `appPort`.
+Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `path`, `proxy`, `worktreeFlat`, `worktreeBranch`). The top-level `appPortStrategy` and `appPortRange` are defaults for every app that does not fix `appPort`.
 
 ### package.json "portless" key
 
@@ -121,7 +128,7 @@ Instead of a separate config file, you can add a `"portless"` key to your `packa
 }
 ```
 
-An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `proxy`, `worktreeFlat`, `worktreeBranch`):
+An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `path`, `proxy`, `worktreeFlat`, `worktreeBranch`):
 
 ```json
 {
@@ -187,31 +194,33 @@ An app alone on its hostname keeps the plain name even when it has a path. Names
 
 ### Turborepo
 
-For turborepo projects, use `portless` as the `dev` script and the real command in a separate script:
+Run `portless` at a workspace root with a Turbo configuration to let Turbo schedule package scripts. Keep the actual server command, such as `next dev`, in the package's script. Avoid a root task that runs `portless` again. Set `"turbo": false` in the Portless configuration to start packages directly.
+
+Portless uses a private loader for each run. In Turbo's strict environment mode, let the task inherit `NODE_OPTIONS` for the loader and `NODE_EXTRA_CA_CERTS` for the combined CA bundle. Merge these keys into your existing `turbo.json`.
 
 ```json
 {
-  "scripts": {
-    "dev": "portless",
-    "dev:app": "next dev"
-  },
-  "portless": { "name": "myapp", "script": "dev:app" }
+  "tasks": {
+    "dev": {
+      "cache": false,
+      "persistent": true,
+      "passThroughEnv": ["NODE_OPTIONS", "NODE_EXTRA_CA_CERTS"]
+    }
+  }
 }
 ```
 
-`bun dev` at the root runs turbo, which runs `portless` in each package. Portless detects the package manager and runs `bun run dev:app` through the proxy. No `turbo.json` changes are needed.
-
-People without portless installed can run `bun run dev:app` directly.
-
 ### Precedence
 
-Closest config wins, like Prettier and ESLint:
+For a single app, Portless looks in the current directory only. It reads the first available source in this order.
 
-For `name`: CLI `--name` flag > package `package.json` `"portless"` key > root config app entry > `package.json` inference.
+1. `portless.json`
+2. `.config/portless.json`
+3. The `"portless"` field in `package.json`
 
-For `script`: CLI `--script` flag > package `package.json` `"portless"` key > root config app entry > default `"dev"`.
+It does not merge these three sources or search parent directories. Explicit `--name` and `--script` flags override single-app defaults. In a workspace run, each package's `"portless"` fields override matching fields in the root `apps` entry. A package-specific script overrides the workspace script selection.
 
-For `appPort`: CLI `--app-port` flag > `PORTLESS_APP_PORT` env var > package `package.json` `"portless"` key > root config app entry > auto-assigned. Browser-blocked ports are rejected for fixed app ports.
+For `portless run`, `--app-port` overrides `PORTLESS_APP_PORT`, which overrides the configured `appPort`. Browser-blocked ports are rejected for fixed app ports.
 
 For `appPortStrategy` and `appPortRange`: `PORTLESS_APP_PORT_STRATEGY` / `PORTLESS_APP_PORT_RANGE` env vars (each on its own) > package `package.json` `"portless"` key > root config app entry > top-level config > `random` over 4000 to 4999. A fixed app port from any source above always wins, and `appPort` next to `appPortStrategy` or `appPortRange` in one object is rejected.
 
@@ -243,6 +252,11 @@ Pass `{ worktreePrefix: "qa" }` for an explicit prefix (it also applies outside 
     </tr>
   </thead>
   <tbody>
+    <tr>
+      <td>`PORTLESS_IDLE_EXIT`</td>
+      <td>Idle timeout in whole seconds. Zero disables it. An explicit `--idle-exit` takes precedence.</td>
+      <td>off</td>
+    </tr>
     <tr>
       <td>`PORTLESS_PORT`</td>
       <td>Proxy port</td>
@@ -407,7 +421,7 @@ Pass `{ worktreePrefix: "qa" }` for an explicit prefix (it also applies outside 
 
 ## State directory
 
-Portless stores state in `~/.portless` on all platforms: routes, PID and port files, TLS markers, the generated local CA, server certificates, and cached per-host certificates. Override with `PORTLESS_STATE_DIR`.
+Portless stores state in `~/.portless` on all platforms: routes, PID and port files, TLS markers, the generated local CA, server certificates, and cached per-host certificates. Override with `PORTLESS_STATE_DIR`. Keep the directory private to its owner. Portless rejects unsafe state paths, including symbolic links in place of state files and files writable by other users.
 
 Auto-elevated proxy starts pass the resolved `PORTLESS_STATE_DIR` and proxy flags such as `--skip-trust` through sudo, so a root-owned proxy uses the same per-user state and trust choice as the command that started it. Generated certificates are reused across proxy restarts and regenerated only when removed or cleaned.
 
@@ -428,6 +442,17 @@ Auto-elevated proxy starts pass the resolved `PORTLESS_STATE_DIR` and proxy flag
     <tr>
       <td>`routes.lock`</td>
       <td>Prevents concurrent writes</td>
+    </tr>
+    <tr>
+      <td>`proxy.state.json`</td>
+      <td>
+        Versioned, atomically updated proxy settings and process identity. Portless still reads
+        legacy installations and writes compatibility markers for older clients.
+      </td>
+    </tr>
+    <tr>
+      <td>`mdns.error`</td>
+      <td>Latest LAN advertisement failure, cleared on recovery</td>
     </tr>
     <tr>
       <td>`proxy.pid`</td>
@@ -464,7 +489,17 @@ Auto-elevated proxy starts pass the resolved `PORTLESS_STATE_DIR` and proxy flag
 
 ## Port assignment
 
-Apps get a port in the 4000 to 4999 range that is free on `127.0.0.1`, random by default. `appPortStrategy` changes how it is chosen: `stable` derives the port from the app name (worktree prefix included) and route path, so a checkout keeps its port across restarts and different checkouts spread across the range; `sequential` takes the lowest free port, so the first app on a machine gets the bottom of `appPortRange`. That matters when something outside portless, such as an OAuth redirect URI or an IDE port chip, is registered against one `localhost:<port>`. Portless skips browser-blocked ports during auto-assignment and rejects them for fixed app ports. Portless sets `PORT` and usually `HOST` before running your command. Most frameworks respect `PORT` automatically. For frameworks that ignore it (Vite, VitePress, Astro, React Router, Angular, Laravel, Expo, React Native, Wrangler), portless auto-injects the right `--port` flag and, when needed, a matching `--host` flag or Wrangler's `--ip` flag. Injection also reaches through a safe `bun run`, `npm run`, `pnpm run`, or `yarn run` script when its command resolves directly to a recognized framework or package runner. Only server commands receive flags; builds, checks, comments, compound commands, scripts with their own `--` terminator, environment-prefixed or delegated commands, and runner flags before the script name are left unchanged. Set the port in those scripts yourself.
+Apps get a port in the 4000 to 4999 range that is free on `127.0.0.1`, random by default. `appPortStrategy` changes how it is chosen: `stable` derives the port from the app name (worktree prefix included) and route path, so a checkout keeps its port across restarts and different checkouts spread across the range; `sequential` takes the lowest free port, so the first app on a machine gets the bottom of `appPortRange`. That matters when something outside portless, such as an OAuth redirect URI or an IDE port chip, is registered against one `localhost:<port>`. Portless skips browser-blocked ports during auto-assignment and rejects them for fixed app ports. Portless sets `PORT` and usually `HOST` before running your command. Most frameworks respect `PORT` automatically. For frameworks that ignore it (Vite, VitePress, Astro, React Router, Angular, Laravel, Expo, React Native, Wrangler), portless auto-injects the right `--port` flag and, when needed, a matching `--host` flag or Wrangler's `--ip` flag. Injection also reaches through a safe `bun run`, `npm run`, `pnpm run`, or `yarn run` script when its command resolves directly to a recognized framework or package runner. Only server commands receive flags; builds, checks, comments, compound commands, scripts with their own `--` terminator, environment-prefixed or delegated commands, and ambiguous runner flags are left unchanged. Set the port in those scripts yourself.
+
+Recognized runner options such as `npm run --silent dev` still allow injection. Portless adds the port and host for `php artisan serve`. For Wrangler, it also requests an automatically assigned inspector port unless you set `--inspector-port` or configure `dev.inspector_port`.
+
+Your shell expands `$PORT` before Portless has selected a port. Use a quoted placeholder as a separate argument for commands that need explicit values. Portless replaces exact `{PORT}`, `{HOST}` and `{PORTLESS_URL}` arguments.
+
+```bash
+portless api python -m http.server '{PORT}' --bind '{HOST}'
+```
+
+Concurrent launches in the same state directory claim automatically selected ports when they register their routes. If another launch claims the same port first, Portless tries another available port in the configured range. This applies across suffixes, paths and multiplex labels. Fixed ports and static aliases can still share a backend.
 
 If a tool needs custom argument names, use exact command placeholders:
 

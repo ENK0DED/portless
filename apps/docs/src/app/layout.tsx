@@ -8,10 +8,14 @@ import { DocsProvider } from "@/components/geistdocs-provider";
 import { SiteFooter } from "@/components/site-footer";
 import { SiteNavbar } from "@/components/site-navbar";
 import { config } from "@/lib/geistdocs/config";
+import { versionedOgImage } from "@/lib/og-version";
+import { PAGE_TITLES } from "@/lib/page-titles";
 import { siteUrl } from "@/lib/site";
 import "./globals.css";
 
 export const viewport: Viewport = { viewportFit: "cover" };
+
+const ogImage = versionedOgImage("/og", PAGE_TITLES[""]!);
 
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
@@ -31,13 +35,13 @@ export const metadata: Metadata = {
     siteName: "portless",
     title: "portless | Named .localhost URLs for Development",
     description: "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-    images: [{ url: "/og", width: 1200, height: 630, alt: "portless" }],
+    images: [{ url: ogImage, width: 1200, height: 630, alt: "portless" }],
   },
   twitter: {
     card: "summary_large_image",
     title: "portless | Named .localhost URLs for Development",
     description: "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-    images: ["/og"],
+    images: [ogImage],
   },
 };
 

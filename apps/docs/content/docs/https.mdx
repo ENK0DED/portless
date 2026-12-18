@@ -6,15 +6,25 @@ HTTP/2 + TLS is enabled by default for faster dev server page loads. Browsers li
 
 First run generates a local CA and server certs, then adds the CA to your system trust store. Generated CA and server certificates are stored in the resolved state directory and reused across proxy restarts and machine reboots. They are regenerated only when removed or cleaned. After the CA is trusted, there are no prompts and no browser warnings.
 
+New CAs include name constraints for `localhost`, `local`, the configured DNS suffixes and loopback addresses. Existing unconstrained CAs are retained. For a suffix outside an existing CA's permitted names, use a separate `PORTLESS_STATE_DIR` with that suffix configured at first start or supply a custom certificate.
+
 In WSL, portless also installs the CA into the Windows CurrentUser Root store so Windows browsers trust portless HTTPS URLs served from WSL.
 
-On Linux, portless also trusts the CA in the invoking user's existing Chrome/Chromium NSS database (also under `sudo`): `~/.pki/nssdb` if present, otherwise `~/.local/share/pki/nssdb` (Chromium M146+). This needs NSS `certutil`: install `libnss3-tools` on Debian/Ubuntu, `nss-tools` on Fedora/RHEL, `nss` on Arch, or `mozilla-nss-tools` on openSUSE, then run `portless trust` and restart the browser. No NSS database is created; if neither path exists, open Chrome once and rerun `portless trust`. In WSL the NSS database is updated as well, whichever of the Linux and Windows stores succeeded. `portless clean` removes the CA from the active NSS database too.
+On macOS, `portless clean` selects the local CA by its SHA-256 fingerprint. Certificates with the same name from other state directories are left in place.
 
-If NSS registration fails (including when `certutil` is missing), the system trust that succeeded is kept and `portless trust` exits successfully with a browser-trust warning. Chrome may still reject the certificate until you install the NSS tools and rerun `portless trust`. `portless doctor` reports incomplete trust until the NSS entry verifies. If NSS removal fails during `portless clean`, the CA certificate and key are kept for a retry.
+On Linux, portless also trusts the CA in the invoking user's existing Chrome/Chromium NSS database (also under `sudo`): `~/.pki/nssdb` if present, otherwise `~/.local/share/pki/nssdb` (Chromium M146+). This needs NSS `certutil`: install `libnss3-tools` on Debian/Ubuntu, `nss-tools` on Fedora/RHEL, `nss` on Arch, or `mozilla-nss-tools` on openSUSE, then run `portless trust` and restart the browser. No NSS database is created; if neither path exists, open Chrome once and rerun `portless trust`. In WSL the NSS database is updated as well, whichever of the Linux and Windows stores succeeded. Portless recognizes an existing NSS entry under any nickname if its SHA-256 fingerprint matches the CA and it has TLS CA trust. `portless clean` removes only the matching certificate under the Portless nickname. Entries under custom nicknames stay in the database.
 
-`portless trust` does nothing when every store it writes already has the CA (both the Linux and Windows stores on WSL, plus the NSS database on Linux when one exists), so setup scripts can run it every time without a prompt. It checks the stores themselves rather than the trust marker, so it still repairs a CA that was removed.
+If NSS registration fails, the system trust that succeeded is kept and `portless trust` exits successfully with a browser-trust warning, and `portless doctor` reports incomplete trust until the NSS entry verifies. A missing `certutil` is different: when an NSS database exists but `certutil` is not installed, portless cannot read or write it, so it only warns that Chrome needs `certutil` to trust the CA (from `portless trust`, from the first trust attempt, and from `portless doctor`). That warning never counts as incomplete trust, so it does not block the `portless trust` skip below, make `proxy start` retry trust every time, or fail `doctor`. Install the NSS tools and rerun `portless trust` to finish. If NSS removal fails during `portless clean`, the CA certificate and key are kept for a retry.
+
+`portless trust` does nothing when every store it writes already has the CA (both the Linux and Windows stores on WSL, plus the NSS database on Linux when one exists), so setup scripts can run it every time without a prompt. It checks the stores themselves and repairs a removed CA. If the Linux trust-store refresh fails after the CA is copied, rerun `portless trust` to retry the refresh. This also applies when Windows trust succeeded on WSL.
+
+On Linux, Portless checks the active CA bundle to verify that the trust-store refresh took effect. Run `portless doctor` to see which trust stores the platform supports.
 
 Modern browser HMR WebSockets over HTTPS use HTTP/2 Extended CONNECT. Portless supports that path, including negotiated WebSocket subprotocols such as Vite's `vite-hmr`, so Next.js Turbopack, Vite, Nuxt, and similar dev servers can keep hot reloading while HTTPS and HTTP/2 stay enabled.
+
+With Vite, try the default HMR configuration first. If hot reload connects to the wrong port, remove any hard-coded `server.hmr.host`, `protocol` or `clientPort` settings so the browser uses the page's public hostname and port. Check the WebSocket connection in the browser's network panel.
+
+For an existing HTTPS server, `portless alias api 8443 --https` verifies the backend certificate against `localhost`. This is independent of the browser-facing certificate.
 
 ## Custom certificates
 
@@ -42,7 +52,11 @@ portless proxy start --skip-trust
 
 `portless trust` handles your own machine automatically. For other devices where the CLI is not available (phones, other computers, other browsers), the running proxy serves a certificate trust page at `https://cert.localhost` (or `https://cert.<suffix>` for a custom suffix).
 
-The page offers only the public CA certificate at `/portless-ca.pem`, shows its SHA-256 fingerprint, and lists per-OS install steps for macOS, Linux, Windows, and Firefox. Open it from the target device and follow the steps for that OS.
+The page offers only the public CA certificate at `/portless-ca.pem`, shows its SHA-256 fingerprint, and lists per-OS install steps for macOS, Linux, Windows, and Firefox. Compare the fingerprint with the output of this command on the machine running Portless before trusting the CA on another device.
+
+```bash
+openssl x509 -in "${PORTLESS_STATE_DIR:-$HOME/.portless}/ca.pem" -noout -fingerprint -sha256
+```
 
 In [LAN mode](/commands), devices reach this page over your local network using the proxy's `.local` hostname, which is the common case for trusting the CA on a phone.
 

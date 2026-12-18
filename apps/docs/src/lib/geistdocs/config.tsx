@@ -1,3 +1,4 @@
+import { Wordmark } from "@/components/wordmark";
 import { defineConfig } from "@vercel/geistdocs/config";
 import { siteUrl } from "@/lib/site";
 
@@ -5,7 +6,7 @@ export const config = defineConfig({
   title: "portless",
   siteUrl,
   defaultLanguage: "en",
-  logo: <span className="font-medium">portless</span>,
+  logo: <Wordmark />,
   github: {
     owner: "ENK0DED",
     repo: "portless",

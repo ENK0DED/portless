@@ -1,3 +1,7 @@
+import { holdProxyLease } from "./idle-exit.js";
+import { wranglerConfigSetsInspectorPort } from "./wrangler.js";
+import { ProxyState, parseTldList, DEFAULT_TLD } from "./proxy-state.js";
+export { DEFAULT_TLD };
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -36,6 +40,7 @@ export {
 
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
+  ROUTES_ONLY_HEADER,
   HOSTS_SYNC_AUTH_HEADER,
   HOSTS_SYNC_AUTH_PROOF_HEADER,
   createHostsSyncProof,
@@ -365,7 +370,7 @@ export function ownedProcessIds(
   const impostorAt = rootRow && rootRow[2] > watcherStartedAt ? rootRow[2] : Infinity;
   const created = new Map<number, number>();
   if (rootRow && impostorAt === Infinity) created.set(root, rootRow[2]);
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const [pid, ppid, at] of rows) {
       if (created.has(pid) || pid === root) continue;
@@ -516,194 +521,51 @@ export function resolveStateDir(_port?: number): string {
   return USER_STATE_DIR;
 }
 
-/** Read the proxy port from a given state directory. Returns null if unreadable. */
 export function readPortFromDir(dir: string): number | null {
-  try {
-    const raw = fs.readFileSync(path.join(dir, "proxy.port"), "utf-8").trim();
-    const port = parseInt(raw, 10);
-    return isNaN(port) ? null : port;
-  } catch {
-    return null;
-  }
+  return new ProxyState(dir).read().port;
 }
-
-/** Name of the marker file that indicates the proxy is running with TLS. */
-const TLS_MARKER_FILE = "proxy.tls";
-const CUSTOM_CERT_MARKER_FILE = "proxy.custom-cert";
-const INTERNAL_PAGES_DISABLED_MARKER_FILE = "proxy.internal-pages-disabled";
-
-/** Read the TLS marker from a state directory. */
-export function readTlsMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, TLS_MARKER_FILE));
-  } catch {
-    return false;
-  }
-}
-
-/** Write or remove the TLS marker in the state directory. */
-export function writeTlsMarker(dir: string, enabled: boolean): void {
-  const markerPath = path.join(dir, TLS_MARKER_FILE);
-  if (enabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
-}
-
-/** Name of the marker file that remembers unprivileged mode across proxy restarts. */
-const UNPRIVILEGED_MARKER_FILE = "proxy.unprivileged";
-
-/** Read the unprivileged-mode marker from a state directory. */
-export function readUnprivilegedMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, UNPRIVILEGED_MARKER_FILE));
-  } catch {
-    return false;
-  }
-}
-
-/** Write or remove the unprivileged-mode marker in the state directory. */
-export function writeUnprivilegedMarker(dir: string, enabled: boolean): void {
-  const markerPath = path.join(dir, UNPRIVILEGED_MARKER_FILE);
-  if (enabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
-}
-
-/** Read whether the active HTTPS proxy uses user-provided certificate files. */
-export function readCustomCertMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, CUSTOM_CERT_MARKER_FILE));
-  } catch {
-    return false;
-  }
-}
-
-/** Persist custom certificate state for read-only diagnostics. */
-export function writeCustomCertMarker(dir: string, enabled: boolean): void {
-  const markerPath = path.join(dir, CUSTOM_CERT_MARKER_FILE);
-  if (enabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
-}
-
-/** Read whether the active proxy intentionally disables its internal pages. */
-export function readInternalPagesDisabledMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, INTERNAL_PAGES_DISABLED_MARKER_FILE));
-  } catch {
-    return false;
-  }
-}
-
-/** Persist intentionally disabled internal-page state for diagnostics. */
-export function writeInternalPagesDisabledMarker(dir: string, disabled: boolean): void {
-  const markerPath = path.join(dir, INTERNAL_PAGES_DISABLED_MARKER_FILE);
-  if (disabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
-}
-
-/**
- * Name of the marker file that remembers LAN mode across proxy restarts.
- * While the proxy is running, the file stores the last known LAN IP.
- */
-const LAN_MARKER_FILE = "proxy.lan";
-
-/** Read the LAN marker from a state directory. Returns the last known IP or null. */
 export function readLanMarker(dir: string): string | null {
-  try {
-    const raw = fs.readFileSync(path.join(dir, LAN_MARKER_FILE), "utf-8").trim();
-    return raw || null;
-  } catch {
-    return null;
-  }
+  return new ProxyState(dir).read().lanIp;
 }
-
-/** Return whether the LAN marker exists, regardless of whether it has an IP. */
 export function hasLanMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, LAN_MARKER_FILE));
-  } catch {
-    return false;
-  }
+  return new ProxyState(dir).read().lanMode;
 }
-
-/** Write or remove the LAN marker in the state directory. */
 export function writeLanMarker(dir: string, ip: string | null): void {
-  const markerPath = path.join(dir, LAN_MARKER_FILE);
-  if (!ip) {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  } else {
-    fs.writeFileSync(markerPath, ip, { mode: 0o644 });
-  }
+  writeLanModeMarker(dir, !!ip, ip);
 }
-
-/** Persist LAN mode even when the current network has no usable IP. */
 export function writeLanModeMarker(dir: string, enabled: boolean, ip: string | null): void {
-  if (!enabled) {
-    writeLanMarker(dir, null);
-    return;
-  }
-
-  fs.writeFileSync(path.join(dir, LAN_MARKER_FILE), ip ?? "", { mode: 0o644 });
+  new ProxyState(dir).update({ lanMode: enabled, lanIp: enabled ? ip : null });
 }
-
-/** Name of the marker file that indicates wildcard routing is enabled. */
-const WILDCARD_MARKER_FILE = "proxy.wildcard";
-
-/** Read whether wildcard routing is enabled in a state directory. */
+export function readTlsMarker(dir: string): boolean {
+  return new ProxyState(dir).read().tls;
+}
+export function writeTlsMarker(dir: string, enabled: boolean): void {
+  new ProxyState(dir).update({ tls: enabled });
+}
+export function readUnprivilegedMarker(dir: string): boolean {
+  return new ProxyState(dir).read().unprivileged;
+}
+export function writeUnprivilegedMarker(dir: string, enabled: boolean): void {
+  new ProxyState(dir).update({ unprivileged: enabled });
+}
 export function readWildcardMarker(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, WILDCARD_MARKER_FILE));
-  } catch {
-    return false;
-  }
+  return new ProxyState(dir).read().useWildcard;
 }
-
-/** Write or remove the wildcard routing marker in the state directory. */
 export function writeWildcardMarker(dir: string, enabled: boolean): void {
-  const markerPath = path.join(dir, WILDCARD_MARKER_FILE);
-  if (enabled) {
-    fs.writeFileSync(markerPath, "1", { mode: 0o644 });
-  } else {
-    try {
-      fs.unlinkSync(markerPath);
-    } catch {
-      // Marker may already be absent; non-fatal
-    }
-  }
+  new ProxyState(dir).update({ useWildcard: enabled });
 }
-
-/** Default suffix when PORTLESS_TLD is not set. */
-export const DEFAULT_TLD = "localhost";
+export function readCustomCertMarker(dir: string): boolean {
+  return new ProxyState(dir).read().customCert;
+}
+export function writeCustomCertMarker(dir: string, enabled: boolean): void {
+  new ProxyState(dir).update({ customCert: enabled });
+}
+export function readInternalPagesDisabledMarker(dir: string): boolean {
+  return new ProxyState(dir).read().internalPagesDisabled;
+}
+export function writeInternalPagesDisabledMarker(dir: string, enabled: boolean): void {
+  new ProxyState(dir).update({ internalPagesDisabled: enabled });
+}
 
 /** Preferred environment variable for configuring a custom suffix. */
 export const SUFFIX_ENV = "PORTLESS_SUFFIX";
@@ -750,107 +612,9 @@ export function getRiskyTldReason(tld: string): string | undefined {
   return undefined;
 }
 
-/**
- * Validate a TLD string. Returns an error message if invalid, or null if OK.
- * Does not check for risky TLDs (those produce warnings, not errors).
- */
-export function validateTld(tld: string): string | null {
-  if (!tld) return "TLD cannot be empty";
-  if (tld.length > 253) {
-    return `Invalid TLD "${tld}": exceeds 253-character DNS limit`;
-  }
-
-  const labelRe = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
-  const labels = tld.split(".");
-  for (const label of labels) {
-    if (!label) {
-      return `Invalid TLD "${tld}": labels cannot be empty`;
-    }
-    if (label.length > 63) {
-      return `Invalid TLD "${tld}": label "${label}" exceeds 63-character DNS limit`;
-    }
-    if (!labelRe.test(label)) {
-      return `Invalid TLD "${tld}": labels must contain only lowercase letters, digits, and interior hyphens`;
-    }
-  }
-
-  return null;
-}
-
-/** Name of the file that stores the proxy's active TLD. */
-const TLD_FILE = "proxy.tld";
-const TLDS_FILE = "proxy.tlds";
-
-/** Parse a comma-separated suffix list and remove duplicates in order. */
-export function parseTldList(value: string, source = "TLD"): string[] {
-  const trimmed = value.trim();
-  if (!trimmed) return [];
-
-  const tlds: string[] = [];
-  const seen = new Set<string>();
-  for (const rawPart of trimmed.split(",")) {
-    const tld = rawPart.trim().toLowerCase();
-    const err = validateTld(tld);
-    if (err) throw new Error(source === "TLD" ? err : `${source}: ${err}`);
-    if (!seen.has(tld)) {
-      seen.add(tld);
-      tlds.push(tld);
-    }
-  }
-  return tlds;
-}
-
-function readLegacyTldFromDir(dir: string): string {
-  try {
-    const raw = fs.readFileSync(path.join(dir, TLD_FILE), "utf-8").trim();
-    if (!raw) return DEFAULT_TLD;
-
-    const error = validateTld(raw);
-    if (error) {
-      console.warn(`Warning: ignoring invalid TLD entry in ${TLD_FILE}: ${error}`);
-      return DEFAULT_TLD;
-    }
-
-    return raw;
-  } catch {
-    return DEFAULT_TLD;
-  }
-}
-
-/** Read all persisted suffixes, falling back to the compatibility marker. */
+export { validateTld, parseTldList } from "./proxy-state.js";
 export function readTldsFromDir(dir: string): string[] {
-  try {
-    const raw = fs.readFileSync(path.join(dir, TLDS_FILE), "utf-8").trim();
-    const parsed = raw.startsWith("[")
-      ? JSON.parse(raw)
-      : raw
-          .split(/\r?\n/)
-          .flatMap((line) => line.split(","))
-          .map((line) => line.trim())
-          .filter(Boolean);
-    if (!Array.isArray(parsed)) return [readLegacyTldFromDir(dir)];
-
-    const tlds: string[] = [];
-    const seen = new Set<string>();
-    for (const value of parsed) {
-      if (typeof value !== "string") continue;
-      try {
-        for (const tld of parseTldList(value)) {
-          if (!seen.has(tld)) {
-            seen.add(tld);
-            tlds.push(tld);
-          }
-        }
-      } catch (err) {
-        console.warn(
-          `Warning: ignoring invalid TLD entry in ${TLDS_FILE}: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-    return tlds.length > 0 ? tlds : [DEFAULT_TLD];
-  } catch {
-    return [readLegacyTldFromDir(dir)];
-  }
+  return new ProxyState(dir).read().tlds;
 }
 
 /** Read the primary persisted suffix. */
@@ -860,24 +624,7 @@ export function readTldFromDir(dir: string): string {
 
 /** Persist all suffixes and retain proxy.tld as the primary compatibility marker. */
 export function writeTldsFile(dir: string, tlds: readonly string[]): void {
-  const uniqueTlds = [...new Set(tlds.length > 0 ? tlds : [DEFAULT_TLD])];
-  const tldsPath = path.join(dir, TLDS_FILE);
-  const tldPath = path.join(dir, TLD_FILE);
-  if (uniqueTlds.length === 1 && uniqueTlds[0] === DEFAULT_TLD) {
-    try {
-      fs.unlinkSync(tldsPath);
-    } catch {
-      // File may already be absent; non-fatal
-    }
-    try {
-      fs.unlinkSync(tldPath);
-    } catch {
-      // File may already be absent; non-fatal
-    }
-  } else {
-    fs.writeFileSync(tldsPath, `${uniqueTlds.join("\n")}\n`, { mode: 0o644 });
-    fs.writeFileSync(tldPath, uniqueTlds[0] ?? DEFAULT_TLD, { mode: 0o644 });
-  }
+  new ProxyState(dir).update({ tlds: [...new Set(tlds.length ? tlds : [DEFAULT_TLD])] });
 }
 
 /** Write or remove a single suffix through the compatibility API. */
@@ -985,24 +732,11 @@ export function readPersistedProxyState(): {
   unprivileged: boolean;
 } | null {
   const dir = process.env.PORTLESS_STATE_DIR || USER_STATE_DIR;
-  const port = readPortFromDir(dir);
-  if (port !== null) {
-    const tls = readTlsMarker(dir);
-    const tlds = readTldsFromDir(dir);
-    const tld = tlds[0] ?? DEFAULT_TLD;
-    const useWildcard = readWildcardMarker(dir);
-    return {
-      port,
-      tls,
-      tld,
-      tlds,
-      lanMode: hasLanMarker(dir),
-      unprivileged: readUnprivilegedMarker(dir),
-      useWildcard,
-    };
-  }
-
-  return null;
+  const settings = new ProxyState(dir).read();
+  const port = settings.port ?? settings.idlePort;
+  if (port === null) return null;
+  const { tls, tlds, lanMode, unprivileged, useWildcard } = settings;
+  return { port, tls, tld: tlds[0] ?? DEFAULT_TLD, tlds, lanMode, unprivileged, useWildcard };
 }
 
 export function buildSudoEnvArgs(
@@ -1148,117 +882,74 @@ export async function discoverState(): Promise<{
   lanMode: boolean;
   lanIp: string | null;
 }> {
-  // Env var override
-  if (process.env.PORTLESS_STATE_DIR) {
-    const dir = process.env.PORTLESS_STATE_DIR;
-    const filePort = readPortFromDir(dir);
-    const port = filePort ?? getDefaultPort();
-    const lanIp = readLanMarker(dir);
-    // Without a port file this state dir has no proxy of its own. Probing the
-    // default port would reach whatever proxy listens there, so report it as
-    // not running instead.
-    if (filePort !== null && ((await isProxyRunning(port)) || (await isPortListening(port)))) {
-      const tls = readTlsMarker(dir);
-      const tlds = readTldsFromDir(dir);
-      const tld = tlds[0] ?? DEFAULT_TLD;
-      return { dir, port, tls, tld, tlds, lanMode: hasLanMarker(dir), lanIp };
-    }
+  const explicit = process.env.PORTLESS_STATE_DIR;
+  const dir = explicit || USER_STATE_DIR;
+  const state = new ProxyState(dir).read();
+  const project = (directory: string, settings: ReturnType<ProxyState["read"]>, port: number) => ({
+    dir: directory,
+    port,
+    tls: settings.tls,
+    tlds: settings.tlds,
+    tld: settings.tlds[0] ?? DEFAULT_TLD,
+    lanMode: settings.lanMode,
+    lanIp: settings.lanIp,
+  });
+  if (
+    state.port !== null &&
+    ((await isProxyRunning(state.port)) || (explicit && (await isPortListening(state.port))))
+  )
+    return project(dir, state, state.port);
 
-    return {
-      dir,
-      port,
-      tls: readTlsMarker(dir),
-      tld: getConfiguredTldEnv() ? getDefaultTld() : readTldFromDir(dir),
-      tlds: getConfiguredTldEnv() ? getDefaultTlds() : readTldsFromDir(dir),
-      lanMode: hasLanMarker(dir),
-      lanIp: null,
-    };
-  }
-
-  // Check user-level state first (~/.portless)
-  const userPort = readPortFromDir(USER_STATE_DIR);
-  if (userPort !== null) {
-    // Always use plain HTTP for the liveness check. The TLS-enabled proxy
-    // accepts plain HTTP via byte-peeking, so this works for both modes and
-    // avoids TLS handshake timeouts that can cause false negatives.
-    if (await isProxyRunning(userPort)) {
-      const tls = readTlsMarker(USER_STATE_DIR);
-      const tlds = readTldsFromDir(USER_STATE_DIR);
-      const tld = tlds[0] ?? DEFAULT_TLD;
-      const lanIp = readLanMarker(USER_STATE_DIR);
-      return {
-        dir: USER_STATE_DIR,
-        port: userPort,
-        tls,
-        tld,
-        tlds,
-        lanMode: hasLanMarker(USER_STATE_DIR),
-        lanIp,
-      };
-    }
-  }
-
-  // Check legacy system-level state (/tmp/portless) for proxies started with
-  // older versions. Read-only: no root operations are performed on this path.
-  const legacyPort = readPortFromDir(LEGACY_SYSTEM_STATE_DIR);
-  if (legacyPort !== null) {
-    if (await isProxyRunning(legacyPort)) {
-      const tls = readTlsMarker(LEGACY_SYSTEM_STATE_DIR);
-      const tlds = readTldsFromDir(LEGACY_SYSTEM_STATE_DIR);
-      const tld = tlds[0] ?? DEFAULT_TLD;
-      const lanIp = readLanMarker(LEGACY_SYSTEM_STATE_DIR);
-      return {
-        dir: LEGACY_SYSTEM_STATE_DIR,
-        port: legacyPort,
-        tls,
-        tld,
-        tlds,
-        lanMode: hasLanMarker(LEGACY_SYSTEM_STATE_DIR),
-        lanIp,
-      };
-    }
-  }
-
-  // State files didn't help. Probe well-known ports as a last resort.
-  // Standard ports first (443, 80) since those are the new defaults, then the
-  // legacy fallback port, then any PORTLESS_PORT override.
   const configuredPort = getDefaultPort();
-  const probePorts = new Set([443, 80, FALLBACK_PROXY_PORT, configuredPort]);
-  for (const port of probePorts) {
-    if (await isProxyRunning(port)) {
-      const dir = resolveStateDir(port);
-      const markerTls = readTlsMarker(dir);
-      // When the marker is missing, infer TLS from the port:
-      // 443 is always HTTPS, 80 is always HTTP.
-      const tls = markerTls || port === getProtocolPort(true);
-      const tlds = readTldsFromDir(dir);
-      const tld = tlds[0] ?? DEFAULT_TLD;
-      const lanIp = readLanMarker(dir);
-      return { dir, port, tls, tld, tlds, lanMode: hasLanMarker(dir), lanIp };
-    }
+  if (explicit) {
+    const tlds = getConfiguredTldEnv() ? getDefaultTlds() : state.tlds;
+    return project(
+      dir,
+      { ...state, tlds, lanIp: null },
+      state.port ?? state.idlePort ?? configuredPort
+    );
   }
 
-  const dir = resolveStateDir(configuredPort);
-  return {
-    dir,
-    port: configuredPort,
-    tls: readTlsMarker(dir),
-    tld: readTldFromDir(dir),
-    tlds: readTldsFromDir(dir),
-    lanMode: hasLanMarker(dir),
-    lanIp: null,
-  };
+  const legacy = new ProxyState(LEGACY_SYSTEM_STATE_DIR).read();
+  if (legacy.port !== null && (await isProxyRunning(legacy.port)))
+    return project(LEGACY_SYSTEM_STATE_DIR, legacy, legacy.port);
+  for (const port of new Set([443, 80, FALLBACK_PROXY_PORT, configuredPort])) {
+    if (await isProxyRunning(port))
+      return project(dir, { ...state, tls: state.tls || port === 443 }, port);
+  }
+  return project(dir, { ...state, lanIp: null }, state.idlePort ?? configuredPort);
+}
+
+export type EnsureProxyResult =
+  { started: true; state: Awaited<ReturnType<typeof discoverState>> } | { started: false };
+
+/** Acquire the lease before doing slower setup, such as a trust prompt. */
+export async function ensureWithLease(
+  current: { dir: string; port: number; tls: boolean },
+  ensure: () => Promise<EnsureProxyResult>,
+  lease = holdProxyLease
+): Promise<EnsureProxyResult> {
+  for (let attempt = 0; ; attempt++) {
+    const result = await ensure();
+    const { dir, port, tls } = result.started ? result.state : current;
+    const state = new ProxyState(dir);
+    if (!state.read().idleExit) return result;
+    const status = await lease(port, tls, readHostsSyncToken(dir));
+    if (status === "held") return result;
+    // Only idle shutdown saves the previous port. Never undo an explicit stop.
+    if (
+      attempt === 0 &&
+      (status === "closing" || status === "unreachable") &&
+      state.read().idlePort === port
+    )
+      continue;
+    throw new Error(`Cannot hold the idle proxy open (${status}). Check portless proxy status.`);
+  }
 }
 
 /** Read the proxy pid from a given state directory. Returns null if unreadable. */
 export function readPidFromDir(dir: string): number | null {
-  try {
-    const raw = fs.readFileSync(path.join(dir, "proxy.pid"), "utf-8").trim();
-    const pid = parseInt(raw, 10);
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
+  return new ProxyState(dir).read().pid;
 }
 
 /**
@@ -1268,6 +959,7 @@ export function readPidFromDir(dir: string): number | null {
  * `stateDir` are null while the proxy is not running.
  */
 export interface ProxyStatus {
+  idleExit: number | null;
   running: boolean;
   /** Process id of the running proxy, or null when it cannot be read. */
   pid: number | null;
@@ -1292,7 +984,7 @@ export interface ProxyStatus {
  */
 export async function getProxyStatus(): Promise<ProxyStatus> {
   const state = await discoverState();
-  if (!(await isProxyRunning(state.port))) {
+  if (isExplicitStateDirEmpty() || !(await isProxyRunning(state.port))) {
     return {
       running: false,
       pid: null,
@@ -1303,10 +995,12 @@ export async function getProxyStatus(): Promise<ProxyStatus> {
       unprivileged: null,
       stateDir: state.dir,
       wildcard: null,
+      idleExit: null,
       lanIp: null,
     };
   }
-  const pid = readPidFromDir(state.dir);
+  const snapshot = new ProxyState(state.dir).read();
+  const pid = snapshot.pid;
   return {
     running: true,
     pid: pid !== null && isProcessAlive(pid) ? pid : null,
@@ -1314,9 +1008,10 @@ export async function getProxyStatus(): Promise<ProxyStatus> {
     tls: state.tls,
     tlds: state.tlds,
     lan: state.lanMode,
-    unprivileged: readUnprivilegedMarker(state.dir),
+    unprivileged: snapshot.unprivileged,
     stateDir: state.dir,
-    wildcard: readWildcardMarker(state.dir),
+    wildcard: snapshot.useWildcard,
+    idleExit: snapshot.idleExit || null,
     lanIp: state.lanMode ? state.lanIp : null,
   };
 }
@@ -1556,7 +1251,8 @@ function probeHostsSyncAuth(
   tls: boolean,
   token: string | null,
   challenge: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  routesOnly: boolean
 ): Promise<"available" | "absent" | "mute"> {
   return new Promise((resolve) => {
     const requestFn = tls ? https.request : http.request;
@@ -1575,6 +1271,7 @@ function probeHostsSyncAuth(
         const suppliedProof = res.headers[HOSTS_SYNC_AUTH_PROOF_HEADER];
         const available =
           res.headers[PORTLESS_HEADER.toLowerCase()] === "1" &&
+          (!routesOnly || res.headers[ROUTES_ONLY_HEADER] === "1") &&
           typeof suppliedProof === "string" &&
           expectedProof !== null &&
           isValidHostsSyncToken(suppliedProof) &&
@@ -1594,12 +1291,14 @@ function probeHostsSyncAuth(
 export async function triggerHostsSync(
   port: number,
   tls = false,
-  stateDir = resolveStateDir(port)
+  stateDir = resolveStateDir(port),
+  routesOnly = false
 ): Promise<HostsSyncTrigger> {
   const signal = AbortSignal.timeout(HOSTS_SYNC_TRIGGER_TIMEOUT_MS);
   const token = readHostsSyncToken(stateDir);
   const challenge = generateHostsSyncChallenge();
-  const capability = await probeHostsSyncAuth(port, tls, token, challenge, signal);
+  if (routesOnly && !token) return "mute";
+  const capability = await probeHostsSyncAuth(port, tls, token, challenge, signal, routesOnly);
   if (capability !== "available") return capability;
   if (!token) return Promise.resolve("mute");
   return new Promise((resolve) => {
@@ -1610,7 +1309,10 @@ export async function triggerHostsSync(
         port,
         path: HOSTS_SYNC_PATH,
         method: "POST",
-        headers: { [HOSTS_SYNC_AUTH_HEADER]: token },
+        headers: {
+          [HOSTS_SYNC_AUTH_HEADER]: token,
+          ...(routesOnly ? { [ROUTES_ONLY_HEADER]: "1" } : {}),
+        },
         signal,
         ...(tls ? { rejectUnauthorized: false } : {}),
       },
@@ -1661,13 +1363,14 @@ export async function reportHostsSync(
   ceilingMs = HOSTS_SYNC_POLL_CEILING_MS,
   readManaged: () => string[] = getManagedHostnames,
   sleep: (delayMs: number) => Promise<void> = (delayMs) =>
-    new Promise<void>((resolve) => setTimeout(resolve, delayMs))
+    new Promise<void>((resolve) => setTimeout(resolve, delayMs)),
+  refresh: () => Promise<HostsSyncTrigger> = () =>
+    triggerHostsSync(port, tls, resolveStateDir(port), true)
 ): Promise<void> {
   const uniqueHostnames = [...new Set(hostnames)];
   const checkedHostnames = lanMode
     ? uniqueHostnames.filter((hostname) => !hostname.endsWith(".local"))
     : uniqueHostnames;
-  if (checkedHostnames.length === 0) return;
 
   const unresolved = async () => {
     const checked = await Promise.all(checkedHostnames.map((hostname) => resolves(hostname)));
@@ -1678,13 +1381,20 @@ export async function reportHostsSync(
     if (missing.length > 0) onWarn(hostsUnresolvedMessage(missing));
   };
 
-  // Nothing will write the block, so there is nothing to wait for.
+  // A local opt-out must not trigger writes on a daemon running with sync
+  // enabled. Only ask for a cache refresh when the daemon advertises it.
+  const waitForWatcher = () => sleep(Math.min(200, Math.max(0, ceilingMs)));
   if (!shouldAutoSyncHosts(process.env.PORTLESS_SYNC_HOSTS)) {
+    const refreshed = await refresh();
+    if (refreshed !== "acted") await waitForWatcher();
     await warnUnresolved();
     return;
   }
 
+  // The daemon reloads routes before replying, even for mDNS-only names.
   const found = await trigger(port, tls);
+  if (found === "mute") await waitForWatcher();
+  if (checkedHostnames.length === 0) return;
   if (found !== "mute") {
     await warnUnresolved();
     return;
@@ -1766,6 +1476,43 @@ export function parsePidFromNetstat(output: string, port: number): number | null
 }
 
 /**
+ * PIDs holding a listening TCP socket on `port`, read from /proc. Like lsof
+ * without root, it sees only processes whose file descriptors are readable.
+ */
+function findPidsOnPortFromProc(port: number): number[] {
+  const sockets = new Set<string>();
+  for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    if (!fs.existsSync(table)) continue;
+    for (const line of fs.readFileSync(table, "utf-8").split("\n").slice(1)) {
+      const fields = line.trim().split(/\s+/);
+      if (fields[3] === "0A" && fields[9] && parseInt(fields[1].split(":")[1], 16) === port) {
+        sockets.add(`socket:[${fields[9]}]`);
+      }
+    }
+  }
+  if (sockets.size === 0) return [];
+  return fs
+    .readdirSync("/proc")
+    .filter((entry) => /^\d+$/.test(entry))
+    .filter((pid) => {
+      let fds: string[];
+      try {
+        fds = fs.readdirSync(`/proc/${pid}/fd`);
+      } catch {
+        return false;
+      }
+      return fds.some((fd) => {
+        try {
+          return sockets.has(fs.readlinkSync(`/proc/${pid}/fd/${fd}`));
+        } catch {
+          return false;
+        }
+      });
+    })
+    .map(Number);
+}
+
+/**
  * Find all PIDs listening on the given TCP port.
  * Uses lsof on macOS/Linux and netstat on Windows.
  */
@@ -1781,7 +1528,8 @@ export function findPidsOnPort(port: number): number[] {
       return pid === null ? [] : [pid];
     }
 
-    const output = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN`, {
+    const output = execFileSync("lsof", ["-ti", `tcp:${port}`, "-sTCP:LISTEN"], {
+      stdio: ["ignore", "pipe", "ignore"],
       encoding: "utf-8",
       timeout: PID_LOOKUP_TIMEOUT_MS,
     });
@@ -1790,7 +1538,14 @@ export function findPidsOnPort(port: number): number[] {
       .split("\n")
       .map((s) => parseInt(s, 10))
       .filter((n) => !isNaN(n) && n > 0);
-  } catch {
+  } catch (error) {
+    if (process.platform === "linux" && (error as NodeJS.ErrnoException).code === "ENOENT") {
+      try {
+        return findPidsOnPortFromProc(port);
+      } catch {
+        // Procfs can be absent or restricted in containers.
+      }
+    }
     return [];
   }
 }
@@ -1933,11 +1688,13 @@ export function resolveWindowsExecutable(cmd: string, pathStr: string): string |
     .map((ext) => ext.toLowerCase())
     .filter(Boolean);
 
+  // Node ships npm.cmd alongside a Unix launcher named npm. Prefer PATHEXT
+  // for bare commands, but honor an explicit filename such as npm.cmd first.
+  if (path.extname(cmd)) exts.unshift("");
+  else exts.push("");
+
   for (const dir of pathStr.split(path.delimiter)) {
     if (!dir) continue;
-
-    const literal = path.join(dir, cmd);
-    if (fs.existsSync(literal)) return literal;
 
     for (const ext of exts) {
       const candidate = path.join(dir, cmd + ext);
@@ -2045,6 +1802,20 @@ export function resolveWindowsCommandInvocation(
   };
 }
 
+/** Cleanup errors must not mask a child failure or turn a successful exit into a false success. */
+export async function cleanupExitCode(
+  code: number,
+  onCleanup?: () => void | Promise<void>
+): Promise<number> {
+  try {
+    await onCleanup?.();
+    return code || (Number(process.exitCode) ? 1 : 0);
+  } catch (error) {
+    console.warn("Cleanup failed:", error);
+    return code || 1;
+  }
+}
+
 /**
  * Spawn a command with proper signal forwarding, error handling, and exit
  * code propagation. Prepends node_modules/.bin to PATH so local project
@@ -2054,7 +1825,8 @@ export function spawnCommand(
   commandArgs: string[],
   options?: {
     env?: NodeJS.ProcessEnv;
-    onCleanup?: () => void;
+    onCleanup?: () => void | Promise<void>;
+    noStdin?: boolean;
     /**
      * Awaited after the command exits on its own (not after a signal), before
      * cleanup runs and the process exits. Best-effort: failures are ignored.
@@ -2092,13 +1864,19 @@ export function spawnCommand(
   // On Unix, spawn detached so the child gets its own process group. This
   // lets us kill the entire tree (shell + grandchild dev server) with a
   // single process.kill(-pid, signal) instead of only the immediate child.
+  const stdio: ["ignore" | "inherit", "inherit", "inherit"] = [
+    options?.noStdin ? "ignore" : "inherit",
+    "inherit",
+    "inherit",
+  ];
   let child: ReturnType<typeof spawn>;
   if (isWindows) {
     const resolved = resolveWindowsExecutable(commandArgs[0]!, env.PATH ?? "");
     if (resolved === null) {
       console.error(`Failed to run command: "${commandArgs[0]}" not found in PATH`);
       console.error(`Is "${commandArgs[0]}" installed and in your PATH?`);
-      process.exit(1);
+      void cleanupExitCode(1, options?.onCleanup).then((code) => process.exit(code));
+      return;
     }
 
     const ext = path.extname(resolved).toLowerCase();
@@ -2106,19 +1884,19 @@ export function spawnCommand(
       const cmdline =
         '"' + [cmdEscapeCommand(resolved), ...commandArgs.slice(1).map(cmdEscape)].join(" ") + '"';
       child = spawn("cmd.exe", ["/d", "/v:off", "/s", "/c", cmdline], {
-        stdio: "inherit",
+        stdio,
         env,
         windowsVerbatimArguments: true,
       });
     } else {
       child = spawn(resolved, commandArgs.slice(1), {
-        stdio: "inherit",
+        stdio,
         env,
       });
     }
   } else {
     child = spawn("/bin/sh", ["-c", commandArgs.map(shellEscape).join(" ")], {
-      stdio: "inherit",
+      stdio,
       env,
       detached: true,
     });
@@ -2139,17 +1917,25 @@ export function spawnCommand(
     if (graceTimer) clearTimeout(graceTimer);
     if (forceTimer) clearTimeout(forceTimer);
     if (shutdownPoll) clearInterval(shutdownPoll);
-    process.removeListener("SIGHUP", onSigHup);
-    process.removeListener("SIGINT", onSigInt);
-    process.removeListener("SIGTERM", onSigTerm);
-    options?.onCleanup?.();
   };
+
+  function awaitCleanup(code: number) {
+    // Keep signal handlers installed until the owned routes and providers are released.
+    const timeout = setTimeout(() => process.exit(code || 1), COMMAND_SHUTDOWN_FORCE_MS);
+    void cleanupExitCode(code, options?.onCleanup).then((exitCode) => {
+      clearTimeout(timeout);
+      process.removeListener("SIGHUP", onSigHup);
+      process.removeListener("SIGINT", onSigInt);
+      process.removeListener("SIGTERM", onSigTerm);
+      process.exit(exitCode);
+    });
+  }
 
   const finish = (code: number) => {
     if (exiting) return;
     exiting = true;
     cleanup();
-    process.exit(code);
+    awaitCleanup(code);
   };
 
   const finishShutdownIfComplete = () => {
@@ -2158,6 +1944,7 @@ export function spawnCommand(
   };
 
   const handleSignal = (signal: NodeJS.Signals) => {
+    if (exiting) return;
     if (shutdownSignal) {
       if (child.pid) trackProcessTree(child.pid, trackedProcesses);
       signalTrackedProcesses(trackedProcesses, signal);
@@ -2189,7 +1976,9 @@ export function spawnCommand(
   process.on("SIGTERM", onSigTerm);
 
   child.on("error", (err) => {
-    if (exiting || shutdownSignal) return;
+    if (exiting) return;
+    childExited = true;
+    if (shutdownSignal) return finishShutdownIfComplete();
     console.error(`Failed to run command: ${err.message}`);
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       console.error(`Is "${commandArgs[0]}" installed and in your PATH?`);
@@ -2217,7 +2006,9 @@ export function spawnCommand(
       .catch(() => {
         // Exit hooks are best-effort.
       })
-      .finally(() => finish(code ?? 1));
+      .finally(() =>
+        finish(shutdownSignal ? 128 + (SIGNAL_CODES[shutdownSignal] || 15) : (code ?? 1))
+      );
   });
 }
 
@@ -2342,6 +2133,7 @@ const FRAMEWORKS_NEEDING_PORT: Record<string, FrameworkSpec> = {
     defaultIsServer: true,
   },
   wrangler: {
+    valueFlags: ["--cwd", "-c", "--config", "--inspector-port", "--ip", "--port", "-e", "--env"],
     strictPort: false,
     hostFlag: "--ip",
     serverSubcommands: ["dev"],
@@ -2385,7 +2177,7 @@ const PACKAGE_RUNNERS: Record<string, PackageRunnerSpec> = {
   bun: { subcommands: ["run"] },
   pnpx: { subcommands: [], valueFlags: ["-p", "--package"] },
   yarn: { subcommands: ["dlx", "exec"] },
-  pnpm: { subcommands: ["dlx", "exec"] },
+  pnpm: { subcommands: ["dlx", "exec"], valueFlags: ["--package"] },
 };
 
 type FrameworkInvocation = {
@@ -2403,7 +2195,10 @@ type FrameworkInvocation = {
  * Find the framework command inside `commandArgs`, looking past known package
  * runners and preserving the insertion point before a framework `--` marker.
  */
-function parseFrameworkInvocation(commandArgs: string[]): FrameworkInvocation | null {
+function parseFrameworkInvocation(
+  commandArgs: string[],
+  packageDir: string
+): FrameworkInvocation | null {
   if (commandArgs.length === 0) return null;
 
   const first = path.basename(commandArgs[0]);
@@ -2470,6 +2265,13 @@ function parseFrameworkInvocation(commandArgs: string[]): FrameworkInvocation | 
   }
 
   if (frameworkIndex === null) return null;
+  if (first === "bun") {
+    // Bun prefers a script to a binary with the same name. The direct pass
+    // must not bypass the script pass's safety checks or follow a delegation.
+    const invocation = resolvePackageScriptInvocation(commandArgs, packageDir);
+    if (!invocation || invocation.rawScript || invocation.scriptIndex !== frameworkIndex)
+      return null;
+  }
   const basename = path.basename(commandArgs[frameworkIndex]!);
   const framework = FRAMEWORKS_NEEDING_PORT[basename];
   if (!framework) return null;
@@ -2509,10 +2311,6 @@ function parseFrameworkInvocation(commandArgs: string[]): FrameworkInvocation | 
     insertionIndex,
     ...(needsSeparator && optionEnd === -1 ? { separator: "--" } : {}),
   };
-}
-
-function findFrameworkBasename(commandArgs: string[]): string | null {
-  return parseFrameworkInvocation(commandArgs)?.basename ?? null;
 }
 
 /**
@@ -2595,8 +2393,12 @@ export function replacePlaceholders(commandArgs: string[], vars: PlaceholderVars
  * HMR WebSocket to degrade. Outside LAN mode, `--host localhost` keeps the
  * server local.
  */
-export function injectFrameworkFlags(commandArgs: string[], port: number): string[] {
-  const invocation = parseFrameworkInvocation(commandArgs);
+export function injectFrameworkFlags(
+  commandArgs: string[],
+  port: number,
+  packageDir = process.cwd()
+): string[] {
+  const invocation = parseFrameworkInvocation(commandArgs, packageDir);
   if (!invocation) return [];
   const { basename, framework, frameworkArgs, insertionIndex, separator } = invocation;
 
@@ -2630,13 +2432,58 @@ export function injectFrameworkFlags(commandArgs: string[], port: number): strin
     }
   }
 
+  if (
+    basename === "wrangler" &&
+    !hasCliOption(frameworkArgs, "--inspector-port") &&
+    !wranglerConfigSetsInspectorPort(frameworkArgs, packageDir)
+  ) {
+    flags.push("--inspector-port", "0");
+  }
+
   const inserted = separator && flags.length > 0 ? [separator, ...flags] : flags;
   commandArgs.splice(insertionIndex, 0, ...inserted);
   return inserted;
 }
 
 /** Package managers whose `run` command delegates to package.json scripts. */
-const PACKAGE_SCRIPT_MANAGERS = new Set(["bun", "npm", "pnpm", "yarn"]);
+const SCRIPT_OPTIONS = new Map<string, { switches: string[]; values: string[] }>([
+  [
+    "bun",
+    {
+      switches: ["--bun", "--silent", "--if-present", "--no-install", "--smol"],
+      values: ["--env-file", "--shell", "--preload"],
+    },
+  ],
+  [
+    "npm",
+    {
+      switches: [
+        "--silent",
+        "-s",
+        "--if-present",
+        "--ignore-scripts",
+        "--verbose",
+        "--no-color",
+        "--force",
+      ],
+      values: ["--script-shell", "--loglevel", "--omit", "--include"],
+    },
+  ],
+  [
+    "pnpm",
+    {
+      switches: ["--silent", "-s", "--if-present", "--ignore-scripts", "--stream"],
+      values: ["--reporter", "--loglevel"],
+    },
+  ],
+  [
+    "yarn",
+    {
+      switches: ["--silent", "--verbose", "--no-color", "--ignore-scripts"],
+      values: ["--cache-folder"],
+    },
+  ],
+]);
 
 /**
  * Return true when shell syntax means flags appended to the raw script would
@@ -2699,16 +2546,51 @@ function hasCliOption(args: string[], option: string): boolean {
   return args.some((arg) => arg === option || arg.startsWith(`${option}=`));
 }
 
-function resolvePackageScriptTokens(commandArgs: string[], packageDir: string): string[] | null {
-  if (commandArgs.length < 3) return null;
-
+function resolvePackageScriptInvocation(commandArgs: string[], packageDir: string) {
+  if (commandArgs.length < 2) return null;
   const runner = path.basename(commandArgs[0]!);
-  if (!PACKAGE_SCRIPT_MANAGERS.has(runner)) return null;
+  const options = SCRIPT_OPTIONS.get(runner);
+  if (!options) return null;
 
-  const [, runSubcommand, scriptName] = commandArgs;
-  if (runSubcommand !== "run" || !scriptName || scriptName.startsWith("-")) return null;
-
-  return resolveScript(scriptName, packageDir);
+  // Unknown flags may consume the next token or select another workspace.
+  // Never look up a local script for those invocations.
+  let index = 1;
+  function skipOptions(): boolean {
+    while (commandArgs[index]?.startsWith("-")) {
+      const arg = commandArgs[index++]!;
+      if (options!.switches.includes(arg)) continue;
+      if (!options!.values.includes(arg.split("=")[0]!)) return false;
+      if (!arg.includes("=")) {
+        const value = commandArgs[index++];
+        if (!value || value.startsWith("-")) return false;
+      }
+    }
+    return true;
+  }
+  if (!skipOptions()) return null;
+  const subcommand = commandArgs[index];
+  if (subcommand === "run" || (runner === "npm" && subcommand === "run-script")) {
+    index++;
+    if (!skipOptions()) return null;
+  } else if (
+    runner !== "bun" ||
+    !subcommand ||
+    !Object.hasOwn(FRAMEWORKS_NEEDING_PORT, subcommand)
+  ) {
+    // Limit Bun shorthand to framework names. Other tokens can be Bun built-ins.
+    return null;
+  }
+  const scriptName = commandArgs[index];
+  if (!scriptName) return null;
+  if (runner === "npm") {
+    // npm may select a different package even after the script name.
+    for (const arg of commandArgs.slice(index + 1)) {
+      if (arg === "--") break;
+      if (/^(?:-w|--(?:workspace|workspaces|prefix)(?:=|$))/.test(arg)) return null;
+    }
+  }
+  const rawScript = resolveScript(scriptName, packageDir);
+  return { scriptName, scriptIndex: index, runner, rawScript };
 }
 
 function isSafeToInjectIntoScript(
@@ -2721,7 +2603,7 @@ function isSafeToInjectIntoScript(
   // A `--` after the framework name ends its option list, so appended flags
   // would arrive as positional data. A `--` before it (`npm exec -- vite dev`)
   // belongs to the runner and is fine.
-  const invocation = parseFrameworkInvocation(rawScript);
+  const invocation = parseFrameworkInvocation(rawScript, packageDir);
   if (invocation && rawScript.includes("--", invocation.frameworkIndex + 1)) return false;
   return true;
 }
@@ -2736,10 +2618,8 @@ export function resolveFrameworkBasename(
   commandArgs: string[],
   packageDir: string = process.cwd()
 ): string | null {
-  const direct = findFrameworkBasename(commandArgs);
-  if (direct) return direct;
-  const scriptTokens = resolvePackageScriptTokens(commandArgs, packageDir);
-  return scriptTokens ? findFrameworkBasename(scriptTokens) : null;
+  const script = resolvePackageScriptInvocation(commandArgs, packageDir);
+  return parseFrameworkInvocation(script?.rawScript ?? commandArgs, packageDir)?.basename ?? null;
 }
 
 /**
@@ -2752,20 +2632,28 @@ export function injectPackageScriptFrameworkFlags(
   port: number,
   packageDir: string = process.cwd()
 ): void {
-  const rawScript = resolvePackageScriptTokens(commandArgs, packageDir);
-  if (!rawScript) return;
-  const [, , scriptName] = commandArgs;
-  if (!scriptName || !isSafeToInjectIntoScript(scriptName, rawScript, packageDir)) return;
+  const script = resolvePackageScriptInvocation(commandArgs, packageDir);
+  if (!script?.rawScript) return;
+  const { scriptName, scriptIndex, runner, rawScript } = script;
+  if (!isSafeToInjectIntoScript(scriptName, rawScript, packageDir)) return;
 
-  const userExtras = commandArgs.slice(3).filter((arg) => arg !== "--");
-  const probe = [...rawScript, ...userExtras];
-  const forwardedFlags = injectFrameworkFlags(probe, port);
-  if (forwardedFlags.length === 0) return;
-
-  if (path.basename(commandArgs[0]!) === "npm" && !commandArgs.includes("--")) {
-    commandArgs.push("--");
+  const start = scriptIndex + 1;
+  const firstSeparator = commandArgs.indexOf("--", start);
+  const runnerSeparator =
+    runner === "npm" || (runner === "bun" && firstSeparator === start) ? firstSeparator : -1;
+  const childStart = runnerSeparator === -1 ? start : runnerSeparator + 1;
+  const end = commandArgs.indexOf("--", childStart);
+  const insertAt = end === -1 ? commandArgs.length : end;
+  const probe = [...rawScript, ...commandArgs.slice(childStart, insertAt)];
+  const flags = injectFrameworkFlags(probe, port, packageDir);
+  if (flags.length === 0) return;
+  if (
+    runnerSeparator === -1 &&
+    (runner === "npm" || (runner === "bun" && flags[0] === "--" && insertAt === start))
+  ) {
+    flags.unshift("--");
   }
-  commandArgs.push(...forwardedFlags);
+  commandArgs.splice(insertAt, 0, ...flags);
 }
 
 /**

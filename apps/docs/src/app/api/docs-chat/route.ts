@@ -87,10 +87,10 @@ export async function POST(req: Request) {
 
   const result = streamText({
     model: DEFAULT_MODEL,
-    system: SYSTEM_PROMPT,
+    instructions: SYSTEM_PROMPT,
     messages: await convertToModelMessages(messages),
     stopWhen: stepCountIs(5),
-    // @ts-expect-error - the types are not compatible with the bash-tool package
+    // @ts-expect-error bash-tool exposes a broader Tool union than the SDK accepts here.
     tools: { bash, readFile: readFileTool },
     prepareStep: ({ messages: stepMessages }) => ({
       messages: addCacheControl(stepMessages),

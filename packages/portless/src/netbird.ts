@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
-import { guardWindowsOrphans } from "./cli-utils.js";
+import { getProcessCommand, guardWindowsOrphans, isWindows } from "./cli-utils.js";
+import { checkUnverifiedHelper, getWindowsCommandLine } from "./tunnel-runner.js";
 
 const NETBIRD_BINARY = "netbird";
 const NETBIRD_START_TIMEOUT_MS = 30_000;
@@ -285,11 +286,36 @@ export function stopNetbirdExpose(
   }
 }
 
-export function stopNetbird(route: { netbirdPid?: number }): void {
-  if (!route.netbirdPid) return;
+/** A persisted PID can be reused by an unrelated process, including the NetBird daemon. */
+export function isNetbirdExposeCommand(command: string, port: number): boolean {
+  const match =
+    /^(?:"(?:[^"]*[\\/])?netbird(?:\.exe)?"|(?:[^\s]*[\\/])?netbird(?:\.exe)?)\s+expose\s+(?:.*\s+)?(\d+)$/i.exec(
+      command.trim()
+    );
+  return !!match && Number(match[1]) === port;
+}
+
+export function stopNetbird(route: { netbirdPid?: number; port: number }): void {
+  const pid = route.netbirdPid;
+  if (!pid || !Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) return;
+  let command: string | null;
+  if (isWindows) {
+    command = getWindowsCommandLine(pid);
+  } else {
+    const binary = getProcessCommand(pid);
+    if (!binary) return checkUnverifiedHelper(pid, "NetBird");
+    if (binary !== NETBIRD_BINARY) return;
+    const result = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: NETBIRD_COMMAND_TIMEOUT_MS,
+    });
+    command = result.status === 0 && !result.error ? result.stdout?.trim() : null;
+  }
+  if (!command) return checkUnverifiedHelper(pid, "NetBird");
+  if (!isNetbirdExposeCommand(command, route.port)) return;
   try {
-    process.kill(route.netbirdPid, "SIGTERM");
-  } catch {
-    // Process may already be gone, or may belong to another user.
+    process.kill(pid, "SIGTERM");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
 }

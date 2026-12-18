@@ -53,11 +53,29 @@ VeuruL5f30jD8PbGa2A91T5e1oaoL5ap6bdl
 -----END CERTIFICATE-----
 `;
 
+// Temporary HOME and PORTLESS_STATE_DIR do not isolate the startup service,
+// system hosts file or legacy state. Only disposable runners may run full clean.
+function canCleanMachine(): boolean {
+  return (
+    process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted"
+  );
+}
+const itOnHostedCI = it.runIf(canCleanMachine());
+
 /** Run the CLI with the given args and optional env/cwd overrides. */
 function run(
   args: string[],
   options?: { env?: Record<string, string | undefined>; cwd?: string; timeoutMs?: number }
 ) {
+  // Fail closed even for malformed launcher arguments. These tests must stay
+  // safe if a future parser silently drops a flag or an unexpected argument.
+  const clean = args.indexOf("clean");
+  const background = clean === 1 && args[0] === "bg";
+  const readOnly =
+    clean === 0 && args.length === 2 && ["--help", "-h", "--dry-run"].includes(args[1]!);
+  if (clean !== -1 && !background && !readOnly && !canCleanMachine()) {
+    throw new Error("Refusing machine-wide cleanup outside a GitHub-hosted runner.");
+  }
   const env: Record<string, string | undefined> = {
     ...process.env,
     NO_COLOR: "1",
@@ -133,8 +151,8 @@ async function stopChild(child: ReturnType<typeof spawn>): Promise<void> {
 }
 
 function writeJson(filePath: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n");
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
 }
 
 function nodePrintScript(text: string): string {
@@ -682,6 +700,24 @@ describe("CLI", () => {
       expect(stdout).toContain("portless completion <shell>");
     });
 
+    it.each(["bash", "zsh", "fish"])(
+      "keeps foreground-only flags out of %s background completion",
+      (shell) => {
+        const { stdout } = run(["completion", shell]);
+        const flags = stdout
+          .split("\n")
+          .filter((line) =>
+            shell === "fish"
+              ? line.includes("__fish_seen_subcommand_from bg")
+              : line.includes("--no-wait")
+          )
+          .join("\n");
+        expect(flags).toContain("no-wait");
+        expect(flags).not.toContain("quiet");
+        expect(flags).not.toContain("no-stdin");
+      }
+    );
+
     it("prints bash completion with current commands and flags", () => {
       const { status, stdout } = run(["completion", "bash"]);
       expect(status).toBe(0);
@@ -837,13 +873,14 @@ describe("CLI", () => {
     );
 
     it("outputs active routes as JSON", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
           { hostname: "myapp.localhost", port: 4100, pid: process.pid },
           { hostname: "redis.localhost", port: 6379, pid: 0 },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list", "--json"], {
@@ -875,13 +912,14 @@ describe("CLI", () => {
 
     it("includes registered_at in JSON only for routes that recorded it", () => {
       const registeredAt = Date.now() - 5 * 60_000;
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
           { hostname: "new.localhost", port: 4100, pid: process.pid, registeredAt },
           { hostname: "old.localhost", port: 4101, pid: process.pid },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list", "--json"], {
@@ -895,7 +933,7 @@ describe("CLI", () => {
     });
 
     it("shows uptime for apps in the human-readable list but not for aliases", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
@@ -907,7 +945,8 @@ describe("CLI", () => {
           },
           { hostname: "redis.localhost", port: 6379, pid: 0, registeredAt: Date.now() - 60_000 },
           { hostname: "legacy.localhost", port: 4102, pid: process.pid },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list"], { env: { PORTLESS_STATE_DIR: tmpDir } });
@@ -920,10 +959,11 @@ describe("CLI", () => {
     });
 
     it.each(["ls", "status"])("outputs JSON through the %s alias", (cmd) => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
-        JSON.stringify([{ hostname: "myapp.localhost", port: 4100, pid: process.pid }])
+        JSON.stringify([{ hostname: "myapp.localhost", port: 4100, pid: process.pid }]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run([cmd, "--json"], {
@@ -939,10 +979,11 @@ describe("CLI", () => {
     });
 
     it("outputs h2c protocol metadata in JSON", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
-        JSON.stringify([{ hostname: "grpc.localhost", port: 50051, pid: 0, protocol: "h2c" }])
+        JSON.stringify([{ hostname: "grpc.localhost", port: 50051, pid: 0, protocol: "h2c" }]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list", "--json"], {
@@ -964,12 +1005,13 @@ describe("CLI", () => {
     });
 
     it("outputs path prefixes in JSON URLs", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
           { hostname: "api.localhost", port: 4100, pid: process.pid, pathPrefix: "/v1" },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["list", "--json"], {
@@ -1003,7 +1045,7 @@ describe("CLI", () => {
               encoding: "utf-8",
             }
           );
-          fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
           fs.writeFileSync(
             path.join(tmpDir, "routes.json"),
             JSON.stringify([
@@ -1014,7 +1056,8 @@ describe("CLI", () => {
                 childPgid: pgid,
                 childStartTime: getProcessStartTime(pgid),
               },
-            ])
+            ]),
+            { mode: 0o600 }
           );
 
           const json = run(["list", "--json"], { env: { PORTLESS_STATE_DIR: tmpDir } });
@@ -1038,7 +1081,7 @@ describe("CLI", () => {
     );
 
     it("appends path prefixes to every sharing URL in text and JSON output", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
@@ -1054,7 +1097,8 @@ describe("CLI", () => {
             tunnelProvider: "cloudflare",
             netbirdUrl: "https://api.netbird.cloud",
           },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const textResult = run(["list"], { env: { PORTLESS_STATE_DIR: tmpDir } });
@@ -1083,7 +1127,7 @@ describe("CLI", () => {
     });
 
     it("prints path-qualified labels while pruning stale routes", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
       fs.writeFileSync(
         path.join(tmpDir, "routes.json"),
         JSON.stringify([
@@ -1093,7 +1137,8 @@ describe("CLI", () => {
             pid: 999999,
             pathPrefix: "/v1",
           },
-        ])
+        ]),
+        { mode: 0o600 }
       );
 
       const { status, stdout } = run(["prune"], {
@@ -1156,7 +1201,7 @@ describe("CLI", () => {
 
         try {
           writeMdnsShim(shimDir);
-          fs.writeFileSync(routesPath, JSON.stringify(routes(4101, 4102)));
+          fs.writeFileSync(routesPath, JSON.stringify(routes(4101, 4102)), { mode: 0o600 });
 
           const childEnv: Record<string, string | undefined> = { ...process.env };
           for (const key of Object.keys(childEnv)) {
@@ -1202,7 +1247,7 @@ describe("CLI", () => {
           }
           expect(countFileLines(mdnsLog, "start")).toBe(1);
 
-          fs.writeFileSync(routesPath, JSON.stringify(routes(4201, 4202)));
+          fs.writeFileSync(routesPath, JSON.stringify(routes(4201, 4202)), { mode: 0o600 });
           await new Promise((resolve) => setTimeout(resolve, 500));
 
           expect(countFileLines(mdnsLog, "start")).toBe(1);
@@ -2285,43 +2330,47 @@ describe("CLI", () => {
         expect(readBgRegistry(tmpDir)).toHaveLength(1);
       });
 
-      it("portless clean stops bg entries before removing state", async () => {
-        const appPort = await getFreePort();
-        const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-cli-home-"));
-        expect(
-          run(
-            [
-              "bg",
-              "start",
-              "--name",
-              "clean-all",
-              "--app-port",
-              String(appPort),
-              ...longRunningCommand(),
-            ],
-            {
-              env: bgEnv(),
-            }
-          ).status
-        ).toBe(0);
-        const [entry] = readBgRegistry(tmpDir);
-
-        try {
-          // clean stops the proxy and the bg entry and waits for both to exit,
-          // which can pass the default 10 s on a loaded CI runner.
+      itOnHostedCI(
+        "portless clean stops bg entries before removing state",
+        async () => {
+          const appPort = await getFreePort();
+          const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-cli-home-"));
           expect(
-            run(["clean"], {
-              env: bgEnv({ HOME: homeDir, USERPROFILE: homeDir }),
-              timeoutMs: 30_000,
-            }).status
+            run(
+              [
+                "bg",
+                "start",
+                "--name",
+                "clean-all",
+                "--app-port",
+                String(appPort),
+                ...longRunningCommand(),
+              ],
+              {
+                env: bgEnv(),
+              }
+            ).status
           ).toBe(0);
-        } finally {
-          fs.rmSync(homeDir, { recursive: true, force: true });
-        }
+          const [entry] = readBgRegistry(tmpDir);
 
-        await expect(waitForPidGone(entry.pid)).resolves.toBe(true);
-        expect(fs.existsSync(path.join(tmpDir, "bg"))).toBe(false);
-      }, 60_000);
+          try {
+            // clean stops the proxy and the bg entry and waits for both to exit,
+            // which can pass the default 10 s on a loaded CI runner.
+            expect(
+              run(["clean"], {
+                env: bgEnv({ HOME: homeDir, USERPROFILE: homeDir }),
+                timeoutMs: 30_000,
+              }).status
+            ).toBe(0);
+          } finally {
+            fs.rmSync(homeDir, { recursive: true, force: true });
+          }
+
+          await expect(waitForPidGone(entry.pid)).resolves.toBe(true);
+          expect(fs.existsSync(path.join(tmpDir, "bg"))).toBe(false);
+        },
+        60_000
+      );
 
       it("portless prune removes dead bg entries without stopping live entries", async () => {
         const livePort = await getFreePort();
@@ -3000,6 +3049,29 @@ describe("CLI", () => {
   });
 
   describe("clean subcommand", () => {
+    it("blocks machine-wide cleanup on developer and self-hosted runners", () => {
+      // A nonexistent cwd also prevents a real launch if the guard regresses.
+      const cwd = path.join(CLI_PATH, "invalid-cwd");
+      try {
+        for (const runner of [undefined, "self-hosted"]) {
+          vi.stubEnv("RUNNER_ENVIRONMENT", runner);
+          for (const args of [
+            ["clean"],
+            ["clean", "typo"],
+            ["--script=dev", "clean"],
+            ["--script", "dev", "clean"],
+            ["clean", "typo", "--help"],
+            ["clean", "--dry-run", "typo"],
+            ["--script=dev", "clean", "--dry-run"],
+          ]) {
+            expect(() => run(args, { cwd })).toThrow("machine-wide cleanup");
+          }
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it("prints help with --help", () => {
       const { status, stdout } = run(["clean", "--help"]);
       expect(status).toBe(0);
@@ -3014,13 +3086,13 @@ describe("CLI", () => {
       expect(stdout).toContain("portless clean");
     });
 
-    it("rejects unknown arguments", () => {
-      const { status, stderr } = run(["clean", "typo"]);
+    itOnHostedCI("rejects a global script flag before cleanup", () => {
+      const { status, stderr } = run(["--script=dev", "clean"]);
       expect(status).toBe(1);
-      expect(stderr).toContain("Unknown argument");
+      expect(stderr).toContain("--script does not apply to clean");
     });
 
-    it("does not bypass when PORTLESS=0 is set", () => {
+    itOnHostedCI("does not bypass when PORTLESS=0 is set", () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-bypass-clean-"));
       const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-home-"));
       const { stderr } = run(["clean"], {
@@ -3036,7 +3108,7 @@ describe("CLI", () => {
       expect(stderr).not.toContain("ENOENT");
     });
 
-    it("does not bypass clean with extra args when PORTLESS=0", () => {
+    itOnHostedCI("does not bypass clean with extra args when PORTLESS=0", () => {
       const { status, stderr } = run(["clean", "typo"], { env: { PORTLESS: "0" } });
       expect(status).toBe(1);
       expect(stderr).toContain("Unknown argument");
@@ -3197,6 +3269,7 @@ describe("CLI", () => {
           stateDir: tmpDir,
           wildcard: null,
           lanIp: null,
+          idleExit: null,
         });
       });
 
@@ -3216,12 +3289,14 @@ describe("CLI", () => {
       it("reports a running proxy from its state files", async () => {
         const proxy = await startMockProxy();
         try {
-          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString());
-          fs.writeFileSync(path.join(tmpDir, "proxy.pid"), proxy.child.pid!.toString());
-          fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1");
-          fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "localhost\ntest\n");
-          fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1");
-          fs.writeFileSync(path.join(tmpDir, "proxy.wildcard"), "1");
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString(), { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.pid"), proxy.child.pid!.toString(), {
+            mode: 0o600,
+          });
+          fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1", { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "localhost\ntest\n", { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1", { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.wildcard"), "1", { mode: 0o600 });
           const env = statusEnv();
 
           expect(JSON.parse(run(["proxy", "status", "--json"], { env }).stdout)).toEqual({
@@ -3235,6 +3310,7 @@ describe("CLI", () => {
             stateDir: tmpDir,
             wildcard: true,
             lanIp: null,
+            idleExit: null,
           });
 
           const text = run(["proxy", "status"], { env }).stdout;
@@ -3254,8 +3330,8 @@ describe("CLI", () => {
       it("reports LAN mode and the LAN IP from the persisted marker", async () => {
         const proxy = await startMockProxy();
         try {
-          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString());
-          fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString(), { mode: 0o600 });
+          fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
           const status = JSON.parse(
             run(["proxy", "status", "--json"], { env: statusEnv() }).stdout
           );
@@ -3283,7 +3359,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         const { status, stderr } = run(["proxy", "start", "--lan"], {
           env: { PORTLESS_STATE_DIR: tmpDir },
@@ -3322,7 +3398,7 @@ describe("CLI", () => {
         PORTLESS_HTTPS: "0",
         PORTLESS_UNPRIVILEGED: envValue,
       };
-      fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1");
+      fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1", { mode: 0o600 });
 
       try {
         const start = run(["proxy", "start"], { env });
@@ -3351,7 +3427,7 @@ describe("CLI", () => {
         const proxyPort = await getFreePort();
         const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), "portless-empty-path-"));
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+        fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
 
         try {
           const { status, stderr } = run(["proxy", "start"], {
@@ -3379,7 +3455,7 @@ describe("CLI", () => {
         PORTLESS_HTTPS: "0",
       };
 
-      fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+      fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
 
       try {
         const { status, stdout } = run(["myapp", "node", "-e", "process.exit(0)"], { env });
@@ -3476,9 +3552,9 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
-        fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "local");
-        fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
+        fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "local", { mode: 0o600 });
+        fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
         writeExpoShim(shimDir);
 
         const { status } = run(["run", "--name", "mobile", "--app-port", "4567", "expo", "start"], {
@@ -3574,7 +3650,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         writeRsbuildShim(shimDir);
 
@@ -3638,12 +3714,12 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
         if (opts.tls !== false) {
-          fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1");
+          fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1", { mode: 0o600 });
         }
         if (opts.writeCaPem !== false) {
-          fs.writeFileSync(path.join(tmpDir, "ca.pem"), TEST_CA_PEM);
+          fs.writeFileSync(path.join(tmpDir, "ca.pem"), TEST_CA_PEM, { mode: 0o600 });
         }
 
         const capturePath = path.join(tmpDir, "capture.json");
@@ -3722,7 +3798,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         const { status, stdout, stderr } = run(
           [
@@ -3823,8 +3899,8 @@ describe("CLI", () => {
     });
 
     it("prints service info as JSON", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "443");
-      fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "443", { mode: 0o600 });
+      fs.writeFileSync(path.join(tmpDir, "proxy.tls"), "1", { mode: 0o600 });
 
       const { status, stdout } = run(["get", "backend", "--json"], { env: getEnv() });
 
@@ -3841,7 +3917,7 @@ describe("CLI", () => {
     });
 
     it("prints service URL with a path prefix", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
 
       const { status, stdout } = run(["get", "backend", "--path", "/api"], { env: getEnv() });
 
@@ -3850,7 +3926,7 @@ describe("CLI", () => {
     });
 
     it("prints service JSON with a path prefix from PORTLESS_PATH", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
 
       const { status, stdout } = run(["get", "backend", "--json"], {
         env: { ...getEnv(), PORTLESS_PATH: "/api" },
@@ -3865,7 +3941,7 @@ describe("CLI", () => {
     });
 
     it("prints service info as JSON through the url alias", () => {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o600 });
 
       const { status, stdout } = run(["url", "backend", "--json"], { env: getEnv() });
 
@@ -4062,8 +4138,8 @@ describe("CLI", () => {
         const start2 = run(["proxy", "start"], { env: otherEnv });
         expect(start2.status).toBe(0);
         const otherPid = fs.readFileSync(path.join(otherDir, "proxy.pid"), "utf-8").trim();
-        fs.writeFileSync(path.join(tmpDir, "proxy.pid"), otherPid);
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(otherPort));
+        fs.writeFileSync(path.join(tmpDir, "proxy.pid"), otherPid, { mode: 0o600 });
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(otherPort), { mode: 0o600 });
 
         const stop = run(["proxy", "stop", "-p", String(testPort)], { env: proxyEnv() });
         expect(stop.status).toBe(0);
@@ -4086,8 +4162,8 @@ describe("CLI", () => {
     it("clears a dead proxy's state when stopping another port", async () => {
       const deadPort = await getFreePort();
       const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
-      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), String(deadPid));
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(deadPort));
+      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), String(deadPid), { mode: 0o600 });
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(deadPort), { mode: 0o600 });
 
       const stop = run(["proxy", "stop", "-p", String(testPort)], { env: proxyEnv() });
       expect(stop.status).toBe(0);
@@ -4456,7 +4532,8 @@ describe("CLI", () => {
 
         fs.writeFileSync(
           new RouteStore(tmpDir).getRoutesPath(),
-          JSON.stringify([{ hostname: "foreign.localhost", port: backendPort, pid: 1 }])
+          JSON.stringify([{ hostname: "foreign.localhost", port: backendPort, pid: 1 }]),
+          { mode: 0o600 }
         );
         expect(await waitFor(async () => (await status("foreign.localhost")) === 200, 3000)).toBe(
           true
@@ -4511,6 +4588,7 @@ describe("CLI", () => {
         stateDir: tmpDir,
         wildcard: false,
         lanIp: null,
+        idleExit: null,
       });
 
       expect(run(["proxy", "stop"], { env: proxyEnv() }).status).toBe(0);
@@ -4694,7 +4772,7 @@ describe("CLI", () => {
       const atomicWrite = (routes: unknown[]): void => {
         const routesPath = path.join(tmpDir, "routes.json");
         const tempPath = path.join(tmpDir, `routes.json.tmp-test-${Date.now()}`);
-        fs.writeFileSync(tempPath, JSON.stringify(routes));
+        fs.writeFileSync(tempPath, JSON.stringify(routes), { mode: 0o600 });
         fs.renameSync(tempPath, routesPath);
       };
 
@@ -5065,8 +5143,9 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
-        if (options.lan) fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42");
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
+        if (options.lan)
+          fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "192.168.1.42", { mode: 0o600 });
         fs.writeFileSync(
           path.join(tmpDir, "package.json"),
           JSON.stringify({
@@ -5250,7 +5329,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
         fs.writeFileSync(
           path.join(tmpDir, "package.json"),
           JSON.stringify({
@@ -5340,7 +5419,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         const captureScriptPath = path.join(shimDir, "capture-vite.js");
         fs.writeFileSync(
@@ -5438,7 +5517,7 @@ describe("CLI", () => {
           });
         });
 
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
 
         const captureScriptPath = path.join(shimDir, "capture-bun-native.js");
         fs.writeFileSync(
@@ -5556,8 +5635,10 @@ describe("CLI", () => {
               }
             });
           });
-          fs.mkdirSync(stateDir, { recursive: true });
-          fs.writeFileSync(path.join(stateDir, "proxy.port"), proxyPort.toString());
+          fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+          fs.writeFileSync(path.join(stateDir, "proxy.port"), proxyPort.toString(), {
+            mode: 0o600,
+          });
 
           if (process.platform === "win32") {
             fs.writeFileSync(path.join(shimDir, "pnpm.cmd"), "@echo off\r\nexit /b 0\r\n");
@@ -6100,7 +6181,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
             if (addr && typeof addr !== "string") resolve(addr.port);
           });
         });
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
         writeNgrokShim(binDir);
 
         const { status, stdout, stderr } = run(
@@ -6152,7 +6233,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
             }
           });
         });
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
         writeCloudflaredShim(binDir);
 
         const capturePath = path.join(tmpDir, "capture.json");
@@ -6241,8 +6322,8 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
             if (addr && typeof addr !== "string") resolve(addr.port);
           });
         });
-        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString());
-        fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "localhost\ntest\n");
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxyPort.toString(), { mode: 0o600 });
+        fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "localhost\ntest\n", { mode: 0o600 });
         writeCloudflaredShim(binDir, "https://tunnel.trycloudflare.com");
 
         const viteDir = path.join(appDir, "node_modules", "vite");
@@ -6742,7 +6823,7 @@ describe("worktree prefix surface", { timeout: 30_000 }, () => {
     });
 
     beforeEach(() => {
-      fs.writeFileSync(path.join(stateDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(stateDir, "proxy.port"), "1355", { mode: 0o600 });
     });
 
     it("applies --worktree-prefix outside a git checkout", () => {
@@ -7062,7 +7143,7 @@ const state = process.env.PORTLESS_STATE_DIR;
 const seen = {
   nodeOptions: process.env.NODE_OPTIONS,
   manifestInState: fs.existsSync(path.join(state, "dev-manifest.json")),
-  loaderInState: fs.existsSync(path.join(state, "turbo-env-loader.cjs")),
+  loaderInState: fs.readdirSync(state).find(name=>name.startsWith("turbo-env-") && name.endsWith(".cjs")),
   apps: {},
 };
 const probe =
@@ -7115,14 +7196,14 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
           const seen = JSON.parse(fs.readFileSync(capFile, "utf-8")) as {
             nodeOptions: string;
             manifestInState: boolean;
-            loaderInState: boolean;
+            loaderInState: string;
             apps: Record<string, Record<string, string>>;
           };
-          const loader = path.join(stateDir, "turbo-env-loader.cjs");
+          const loader = path.join(stateDir, seen.loaderInState);
 
           // Written to the isolated state dir while the run is live ...
-          expect(seen.manifestInState).toBe(true);
-          expect(seen.loaderInState).toBe(true);
+          expect(seen.manifestInState).toBe(false);
+          expect(seen.loaderInState).toMatch(/^turbo-env-.+\.cjs$/);
           expect(seen.nodeOptions).toBe(`--require ${loader}`);
           // ... and the loader reads the manifest from there, so each package
           // gets its own env, peer URL variables included.
@@ -7143,9 +7224,9 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
           });
           expect(seen.apps.web.PORT).not.toBe(seen.apps.api.PORT);
 
-          // Cleanup removes the manifest from the same place; the loader stays.
+          // Cleanup removes the run’s private loader.
           expect(fs.existsSync(path.join(stateDir, "dev-manifest.json"))).toBe(false);
-          expect(fs.readFileSync(loader, "utf-8")).toContain(JSON.stringify(stateDir));
+          expect(fs.existsSync(loader)).toBe(false);
           // Nothing reached the default state dir.
           expect(fs.existsSync(path.join(fakeHome, ".portless"))).toBe(false);
         } finally {
@@ -7172,7 +7253,8 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
       configExtra: Record<string, unknown>,
       apps: Record<string, Record<string, unknown>>,
       branch: string,
-      cliArgs: string[]
+      cliArgs: string[],
+      checkNotice?: (output: string) => void
     ): Promise<Record<string, string>> {
       const root = tmpDir;
       const proxyPort = await getFreePort();
@@ -7224,6 +7306,13 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
         childEnv.PORTLESS_PORT = proxyPort.toString();
         childEnv.PORTLESS_HTTPS = "0";
         childEnv.NO_COLOR = "1";
+        if (checkNotice) {
+          childEnv.PORTLESS_SUFFIX = "localhost,test,dev.test";
+          childEnv.PORTLESS_SYNC_HOSTS = "0";
+          const vite = path.join(root, "node_modules", "vite");
+          fs.mkdirSync(vite, { recursive: true });
+          writeJson(path.join(vite, "package.json"), { name: "vite", version: "7.3.7" });
+        }
 
         let output = "";
         cli = spawn(process.execPath, [CLI_PATH, ...cliArgs], {
@@ -7243,6 +7332,7 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
         if (names.some((name) => !urls[name])) {
           throw new Error(`capture incomplete (${JSON.stringify(urls)}). CLI output:\n${output}`);
         }
+        checkNotice?.(output);
         return Object.fromEntries(
           names.map((name) => [name, urls[name].replace(`:${proxyPort}`, ":PORT")])
         );
@@ -7251,6 +7341,20 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
         run(["proxy", "stop"], { env: { PORTLESS_STATE_DIR: stateDir, PORTLESS_HTTPS: "0" } });
       }
     }
+
+    it.skipIf(process.platform === "win32").each([false, true])(
+      "respects quiet=%s for direct workspace Vite notices",
+      async (quiet) => {
+        await runMulti(
+          {},
+          { "packages/web": { name: "web" }, "packages/api": { name: "api" } },
+          "preview",
+          quiet ? ["--quiet"] : [],
+          (output) => expect(output.includes("reads one additional allowed host")).toBe(!quiet)
+        );
+      },
+      60_000
+    );
 
     it.skipIf(process.platform === "win32")(
       "uses worktreeBranch per app and replaces the prefix with --worktree-prefix",
@@ -7300,4 +7404,236 @@ fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify(seen));
       90_000
     );
   });
+});
+
+describe("single app proxy opt-out", () => {
+  it.each([{ args: [] }, { args: ["run"] }, { args: ["run", "node", "probe.cjs"] }])(
+    "runs without touching state for %s",
+    ({ args }) => {
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "portless-optout-"));
+      const state = path.join(cwd, "state");
+      try {
+        fs.writeFileSync(
+          path.join(cwd, "package.json"),
+          JSON.stringify({
+            name: "optout",
+            scripts: { dev: "node probe.cjs" },
+            portless: { proxy: false },
+          })
+        );
+        fs.writeFileSync(
+          path.join(cwd, "probe.cjs"),
+          'console.log("proxy="+process.env.PORTLESS_URL)'
+        );
+        const result = run(args, {
+          cwd,
+          env: { PORTLESS_STATE_DIR: state, PORTLESS_PORT: "59999", PORTLESS_HTTPS: "0" },
+        });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain("proxy=undefined");
+        expect(fs.existsSync(state)).toBe(false);
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
+describe("maintenance command contracts", () => {
+  let dir: string;
+  let env: Record<string, string>;
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-contract-"));
+    env = {
+      PORTLESS_STATE_DIR: dir,
+      PORTLESS_PORT: String(await getFreePort()),
+      PORTLESS_HTTPS: "0",
+      HOME: dir,
+      USERPROFILE: dir,
+    };
+  });
+  afterEach(() => fs.rmSync(dir, { force: true, recursive: true }));
+  it.skipIf(process.platform === "win32").each([
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ] as const)(
+    "preserves the first %s status through repeated signals",
+    async (signal, code) => {
+      const file = path.join(dir, "child");
+      const script = `
+        const write = s => require('node:fs').appendFileSync(${JSON.stringify(file)},s);
+        const stop = () => { write("stopping"); setTimeout(() => process.exit(0),250) };
+        process.on("SIGTERM", stop);
+        process.on("SIGINT", stop);
+        setInterval(() => {}, 1000);
+        write("ready");
+      `;
+      const child = spawn(process.execPath, [CLI_PATH, "app", process.execPath, "-e", script], {
+        cwd: dir,
+        env: { ...process.env, ...env, PORTLESS: "0" },
+        stdio: "ignore",
+      });
+      const done = new Promise<number | null>((resolve) => child.once("exit", resolve));
+      try {
+        expect(await waitForFileIncludes(file, "ready")).toBe(true);
+        child.kill(signal);
+        expect(await waitForFileIncludes(file, "stopping")).toBe(true);
+        child.kill(signal === "SIGINT" ? "SIGTERM" : "SIGINT");
+        expect(await done).toBe(code);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      }
+    },
+    15000
+  );
+  it("passes child options verbatim and expands only launcher values", () => {
+    const child = ["--ip=127.0.0.1", "--path", "/child", "--quiet", "--no-stdin", "--name=xyz"];
+    for (const start of [["run", "--name=foo"], ["--name=run"], ["app"]]) {
+      const result = run(
+        [
+          ...start,
+          "--quiet",
+          "--no-stdin",
+          "node",
+          "-e",
+          "console.log(JSON.stringify(process.argv.slice(1)))",
+          "--",
+          ...child,
+        ],
+        { env: { ...env, PORTLESS: "0" } }
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual(child);
+    }
+  });
+  it("lists legacy and current provider fields without duplicate public URLs", () => {
+    const url = "https://example.invalid";
+    fs.writeFileSync(
+      path.join(dir, "routes.json"),
+      JSON.stringify([
+        {
+          hostname: "share.localhost",
+          port: 8080,
+          pid: process.pid,
+          ngrokUrl: url,
+          tunnelUrl: url,
+          tunnelProvider: "ngrok",
+        },
+      ]),
+      { mode: 0o600 }
+    );
+    const result = run(["list", "--json"], { env });
+    expect(JSON.parse(result.stdout)[0]).toMatchObject({
+      ngrok_url: url,
+      tunnel_url: url,
+      providers: [{ provider: "ngrok", url }],
+    });
+    expect(run(["list"], { env }).stdout.split(url)).toHaveLength(2);
+  });
+  it.skipIf(process.platform === "win32")(
+    "keeps failed provider cleanup until a successful retry",
+    () => {
+      const port = 4188;
+      const shim = path.join(dir, "tailscale");
+      const scoped = { ...env, PATH: dir };
+      fs.writeFileSync(shim, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+      fs.writeFileSync(
+        path.join(dir, "routes.json"),
+        JSON.stringify([
+          {
+            hostname: "retired.localhost",
+            port,
+            pid: process.pid,
+            retired: true,
+            tailscaleHttpsPort: 443,
+          },
+        ]),
+        { mode: 0o600 }
+      );
+      const first = run(["prune"], { env: scoped });
+      expect(first.status, first.stdout + first.stderr).toBe(1);
+      expect(readRoutesFile(dir)[0]).toMatchObject({ retired: true, tailscaleHttpsPort: 443 });
+      fs.writeFileSync(shim, "#!/bin/sh\nexit 0\n");
+      const retry = run(["prune"], { env: scoped });
+      expect(retry.status, retry.stdout + retry.stderr).toBe(0);
+      expect(readRoutesFile(dir)).toEqual([]);
+    }
+  );
+  it.each(["0", "1"])("rejects a script combined with a run command when PORTLESS=%s", (value) => {
+    const result = run(["--script", "start", "run", "node", "-e", "console.log('started')"], {
+      env: { ...env, PORTLESS: value },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("--script applies to run without a child command");
+    expect(result.stdout).not.toContain("started");
+  });
+
+  it("refuses unused global flags before any changes", () => {
+    for (const args of [
+      ["--lan", "list"],
+      ["doctor", "--ngrok"],
+      ["--script=dev", "list"],
+      ["proxy", "stop", "--h2c"],
+      ["proxy", "start", "--idle-exit=-2"],
+      ["proxy", "start", "--unknown"],
+      ["prune", "--typo"],
+      ["--script=start", "web", "node"],
+    ]) {
+      expect(run(args, { env }).status).toBe(1);
+    }
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+  it("registers an explicit HTTPS backend and resolves only an active path", () => {
+    const added = run(["alias", "api", "4133", "--https", "--path=/v1"], { env });
+    expect(added.status, added.stderr).toBe(0);
+    expect(run(["get", "api", "--active"], { env }).status).toBe(1);
+    expect(run(["get", "api", "--port", "--path=/v1"], { env }).stdout).toBe("4133\n");
+    const listing = JSON.parse(run(["list", "--json"], { env }).stdout);
+    expect(listing[0].upstream_protocol).toBe("https");
+    expect(run(["alias", "api", "4101", "--https", "--h2c"], { env }).status).toBe(1);
+    const remove = run(["alias", "--remove", "api.localhost", "--path=/v1"], {
+      env: { ...env, PORTLESS_SUFFIX: "test" },
+    });
+    expect(remove.status, remove.stderr).toBe(0);
+  });
+  // This integration test scans the machine's legacy path as well as HOME.
+  // Local preview coverage uses isolated candidate directories in clean-utils.test.
+  itOnHostedCI("previews managed cleanup without changing state", () => {
+    const file = path.join(dir, "routes.json");
+    fs.writeFileSync(file, "[]", { mode: 0o600 });
+    const preview = run(["clean", "--dry-run"], { env });
+    expect(preview.status, preview.stderr).toBe(0);
+    expect(preview.stdout).toContain(file);
+    expect(fs.readFileSync(file, "utf8")).toBe("[]");
+  });
+  it("reports JSON diagnostics without changing state", () => {
+    const file = path.join(dir, "routes.json");
+    fs.writeFileSync(file, "[]", { mode: 0o600 });
+    const doctor = run(["doctor", "--json"], { env });
+    expect(fs.readFileSync(file, "utf8")).toBe("[]");
+    expect(JSON.parse(doctor.stdout)).toMatchObject({
+      exitCode: doctor.status,
+      findings: expect.any(Array),
+    });
+  });
+  it("holds the proxy through an app lease and preserves the idle restart settings", async () => {
+    const port = Number(env.PORTLESS_PORT);
+    const start = run(["proxy", "start", "--no-tls", "--idle-exit=1"], { env });
+    try {
+      expect(start.status, start.stderr).toBe(0);
+      expect(JSON.parse(run(["proxy", "status", "--json"], { env }).stdout).idleExit).toBe(1);
+      const child = run(
+        ["app", "--quiet", "--no-stdin", "node", "-e", "console.log('child output')"],
+        { env }
+      );
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout.trim()).toBe("child output");
+      await waitForProxyGone(port, 7000);
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "proxy.state.json"), "utf8"))).toMatchObject(
+        { idleExit: 1, idlePort: port, pid: null }
+      );
+    } finally {
+      run(["proxy", "stop"], { env });
+    }
+  }, 25000);
 });

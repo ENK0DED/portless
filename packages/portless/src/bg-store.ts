@@ -1,16 +1,9 @@
-import * as fs from "node:fs";
+import { openTrustedStateDir, withEnsuredStateDir, type TrustedStateDir } from "./state-dir.js";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
 import type { RouteProtocol, TunnelProviderName } from "./types.js";
-import { isRetryableLockError } from "./routes.js";
 import { APP_PORT_STRATEGIES } from "./config.js";
 import type { AppPortStrategy } from "./config.js";
-import { fixOwnership, isErrnoException, normalizePathPrefix } from "./utils.js";
-
-const STALE_LOCK_THRESHOLD_MS = 10_000;
-const LOCK_TIMEOUT_MS = 5_000;
-const LOCK_RETRY_BASE_MS = 10;
-const LOCK_RETRY_CAP_MS = 500;
+import { normalizePathPrefix } from "./utils.js";
 
 export const BG_DIR_MODE = 0o700;
 export const BG_FILE_MODE = 0o600;
@@ -247,121 +240,50 @@ export class BgStore {
     return { ...this.paths };
   }
 
+  private withRegistry<T>(run: (handle: TrustedStateDir) => T): T {
+    return withEnsuredStateDir(this.stateDir, (parent) => {
+      const registry = parent.openSubdir("bg", { create: true, mode: BG_DIR_MODE });
+      try {
+        return run(registry);
+      } finally {
+        registry.close();
+      }
+    });
+  }
+
   ensureDirs(): void {
-    fs.mkdirSync(this.paths.rootDir, { recursive: true, mode: BG_DIR_MODE });
-    try {
-      fs.chmodSync(this.paths.rootDir, BG_DIR_MODE);
-    } catch {
-      // Permission repair is best effort.
-    }
-    fixOwnership(this.paths.rootDir);
+    this.withRegistry(() => {});
   }
 
-  private static readonly sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
-
-  private syncSleep(ms: number): void {
-    Atomics.wait(BgStore.sleepBuffer, 0, 0, ms);
+  private withLock<T>(run: (handle: TrustedStateDir) => T): T {
+    return this.withRegistry((registry) => registry.withLock("registry.lock", () => run(registry)));
   }
 
-  private acquireLock(): boolean {
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    let delay = LOCK_RETRY_BASE_MS;
-
-    while (Date.now() < deadline) {
-      try {
-        fs.mkdirSync(this.paths.lockPath);
-        return true;
-      } catch (err: unknown) {
-        if (!isRetryableLockError(err)) return false;
-        try {
-          const stat = fs.statSync(this.paths.lockPath);
-          if (Date.now() - stat.mtimeMs > STALE_LOCK_THRESHOLD_MS) {
-            fs.rmSync(this.paths.lockPath, { recursive: true, force: true });
-            continue;
-          }
-        } catch {
-          // The lock may have disappeared between attempts.
-        }
-        const jitter = Math.floor(Math.random() * delay);
-        this.syncSleep(delay + jitter);
-        delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
-      }
-    }
-    return false;
-  }
-
-  private releaseLock(): void {
-    try {
-      fs.rmSync(this.paths.lockPath, { recursive: true, force: true });
-    } catch {
-      // Lock may already be gone.
-    }
-  }
-
-  private saveEntries(entries: BgProcessEntry[]): void {
-    const content = JSON.stringify(entries, null, 2);
-    const tempPrefix = `${path.basename(this.paths.registryPath)}.tmp-${process.pid}-`;
-    let tempPath: string | undefined;
-
-    try {
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const candidate = path.join(this.paths.rootDir, `${tempPrefix}${randomUUID()}`);
-        let fd: number | undefined;
-        try {
-          fd = fs.openSync(
-            candidate,
-            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-            BG_FILE_MODE
-          );
-          tempPath = candidate;
-          fs.writeFileSync(fd, content, "utf-8");
-          break;
-        } catch (err: unknown) {
-          if (isErrnoException(err) && err.code === "EEXIST" && tempPath === undefined) {
-            continue;
-          }
-          throw err;
-        } finally {
-          if (fd !== undefined) fs.closeSync(fd);
-        }
-      }
-
-      if (tempPath === undefined) {
-        throw new Error(
-          `Failed to create a unique temporary registry file in ${this.paths.rootDir}`
-        );
-      }
-
-      try {
-        fs.chmodSync(tempPath, BG_FILE_MODE);
-      } catch {
-        // Permission repair is best effort.
-      }
-      fixOwnership(tempPath);
-      fs.renameSync(tempPath, this.paths.registryPath);
-      tempPath = undefined;
-      fixOwnership(this.paths.registryPath);
-    } finally {
-      if (tempPath !== undefined) {
-        try {
-          fs.rmSync(tempPath, { force: true });
-        } catch {
-          // Best-effort cleanup; non-fatal
-        }
-      }
-    }
+  private saveEntries(registry: TrustedStateDir, entries: BgProcessEntry[]): void {
+    registry.writeAtomicFile("registry.json", JSON.stringify(entries, null, 2), BG_FILE_MODE);
   }
 
   loadEntries(): BgProcessEntry[] {
-    return this.readEntries(false);
+    const opened = openTrustedStateDir(this.stateDir);
+    if (opened.status === "missing") return [];
+    if (opened.status !== "ok")
+      throw new Error(`Cannot use state directory ${this.stateDir}: ${opened.error}`);
+    try {
+      const registry = opened.handle.openSubdir("bg");
+      if (!registry) return [];
+      try {
+        return this.readEntries(registry, false);
+      } finally {
+        registry.close();
+      }
+    } finally {
+      opened.handle.close();
+    }
   }
 
-  private loadEntriesStrict(): BgProcessEntry[] {
-    return this.readEntries(true);
-  }
-
-  private readEntries(strict: boolean): BgProcessEntry[] {
-    if (!fs.existsSync(this.paths.registryPath)) return [];
+  private readEntries(registry: TrustedStateDir, strict: boolean): BgProcessEntry[] {
+    const raw = registry.readFile("registry.json");
+    if (!raw) return [];
     const strictError = new Error(
       `Refusing to modify a corrupt background registry: ${this.paths.registryPath}. ` +
         `Move or delete the file to reset background state.`
@@ -371,7 +293,7 @@ export class BgStore {
       return [];
     };
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.paths.registryPath, "utf-8")) as unknown;
+      const parsed = JSON.parse(raw.toString("utf8")) as unknown;
       if (!Array.isArray(parsed)) {
         this.onWarning?.(
           `Corrupted background registry (expected array): ${this.paths.registryPath}`
@@ -395,7 +317,6 @@ export class BgStore {
       }
       return entries;
     } catch (err: unknown) {
-      if (isErrnoException(err) && err.code === "ENOENT") return [];
       if (err === strictError) throw err;
       this.onWarning?.(`Corrupted background registry (invalid JSON): ${this.paths.registryPath}`);
       return emptyOnCorruption();
@@ -404,51 +325,41 @@ export class BgStore {
 
   upsertEntry(entry: BgProcessEntry): void {
     if (!isValidEntry(entry)) throw new Error("Invalid background process entry");
-    this.ensureDirs();
-    if (!this.acquireLock()) throw new Error("Failed to acquire background registry lock");
-    try {
+    return this.withLock((registry) => {
       const normalized = normalizeEntry(entry);
-      const entries = this.loadEntriesStrict().filter((existing) => existing.id !== normalized.id);
+      const entries = this.readEntries(registry, true).filter(
+        (existing) => existing.id !== normalized.id
+      );
       entries.push(normalized);
-      this.saveEntries(entries);
-    } finally {
-      this.releaseLock();
-    }
+      this.saveEntries(registry, entries);
+    });
   }
 
   updateEntry(id: string, patch: Partial<BgProcessEntry>): boolean {
     if (!isSafeBgId(id)) throw new Error("Invalid background process id");
-    this.ensureDirs();
-    if (!this.acquireLock()) throw new Error("Failed to acquire background registry lock");
-    try {
+    return this.withLock((registry) => {
       let updated = false;
-      const entries = this.loadEntriesStrict().map((entry) => {
+      const entries = this.readEntries(registry, true).map((entry) => {
         if (entry.id !== id) return entry;
         updated = true;
         const next = normalizeEntry({ ...entry, ...patch, id, version: 1 });
         if (!isValidEntry(next)) throw new Error("Invalid background process entry update");
         return next;
       });
-      if (updated) this.saveEntries(entries);
+      if (updated) this.saveEntries(registry, entries);
       return updated;
-    } finally {
-      this.releaseLock();
-    }
+    });
   }
 
   removeEntry(id: string): boolean {
     if (!isSafeBgId(id)) throw new Error("Invalid background process id");
-    this.ensureDirs();
-    if (!this.acquireLock()) throw new Error("Failed to acquire background registry lock");
-    try {
-      const entries = this.loadEntriesStrict();
+    return this.withLock((registry) => {
+      const entries = this.readEntries(registry, true);
       const next = entries.filter((entry) => entry.id !== id);
       if (next.length === entries.length) return false;
-      this.saveEntries(next);
+      this.saveEntries(registry, next);
       return true;
-    } finally {
-      this.releaseLock();
-    }
+    });
   }
 
   findByRoute(hostname: string, pathPrefix: string): BgProcessEntry | undefined {

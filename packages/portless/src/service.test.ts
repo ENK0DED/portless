@@ -13,6 +13,7 @@ vi.mock("node:fs", async (importOriginal) => {
   return {
     ...mod,
     chmodSync: vi.fn(),
+    realpathSync: vi.fn(mod.realpathSync),
     existsSync: vi.fn(mod.existsSync),
     mkdirSync: vi.fn(),
     readFileSync: vi.fn(mod.readFileSync),
@@ -20,6 +21,17 @@ vi.mock("node:fs", async (importOriginal) => {
     writeFileSync: vi.fn(),
   };
 });
+
+vi.mock("node:os", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("node:os")>();
+  return { ...mod, userInfo: vi.fn(mod.userInfo), homedir: vi.fn(mod.homedir) };
+});
+
+vi.mock("./state-dir.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./state-dir.js")>()),
+  requireStateDir: vi.fn(),
+}));
+import { requireStateDir } from "./state-dir.js";
 
 vi.mock("./certs.js", () => ({
   ensureCerts: vi.fn(() => ({
@@ -63,10 +75,22 @@ vi.mock("./cli-utils.js", async (importOriginal) => {
 });
 
 const { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
+const { userInfo, homedir } = await import("node:os");
 const { isMdnsSupported } = await import("./mdns.js");
 const { findUserWritableLocation, resolveOpensslBinary } = await import("./openssl-path.js");
 const { discoverState, isProxyRunning } = await import("./cli-utils.js");
-const actualCliUtils = await vi.importActual<typeof import("./cli-utils.js")>("./cli-utils.js");
+beforeEach(() => {
+  vi.mocked(discoverState).mockResolvedValue({
+    dir: "/tmp/portless-mock",
+    tls: true,
+    port: 443,
+    lanMode: false,
+    lanIp: null,
+    tld: "localhost",
+    tlds: ["localhost"],
+  });
+  vi.mocked(isProxyRunning).mockResolvedValue(false);
+});
 
 const originalPlatform = process.platform;
 const originalGetuid = process.getuid;
@@ -95,6 +119,8 @@ afterEach(() => {
     value: originalGetuid,
   });
   vi.mocked(existsSync).mockRestore();
+  vi.mocked(homedir).mockRestore();
+  vi.mocked(userInfo).mockRestore();
   vi.mocked(mkdirSync).mockRestore();
   vi.mocked(readFileSync).mockRestore();
   vi.mocked(rmSync).mockRestore();
@@ -106,9 +132,8 @@ afterEach(() => {
   vi.mocked(findUserWritableLocation).mockReturnValue(null);
   delete process.env.PORTLESS_SERVICE_OPENSSL;
   vi.mocked(discoverState).mockReset();
-  vi.mocked(discoverState).mockImplementation(actualCliUtils.discoverState);
+
   vi.mocked(isProxyRunning).mockReset();
-  vi.mocked(isProxyRunning).mockImplementation(actualCliUtils.isProxyRunning);
 });
 
 describe("buildServiceSpec", () => {
@@ -176,6 +201,51 @@ describe("buildServiceSpec", () => {
     );
     expect(spec.unit).toContain("WantedBy=multi-user.target");
   });
+
+  it("uses the user manager and pins executables when Node lives under home", () => {
+    const spec = buildServiceSpec({
+      platform: "linux",
+      nodePath: "/home/alice/.local/bin/node",
+      entryScript: "/home/alice/.local/bin/portless",
+      userHome: "/home/alice",
+      uid: "1000",
+      xdgConfigHome: "/home/alice/config",
+      opensslPath: "/usr/bin/openssl",
+    });
+    if (spec.platform !== "linux") throw new Error("Expected Linux");
+    expect(spec.scope).toBe("user");
+    expect(spec.unitPath).toBe("/home/alice/config/systemd/user/portless.service");
+    expect(spec.unit).toContain("WantedBy=default.target");
+    expect(spec.unit).toContain("StartLimitBurst=5");
+    expect(spec.unit).toContain('PORTLESS_IDLE_EXIT="0"');
+    expect(spec.unit).not.toContain("SUDO_UID");
+    expect(spec.execStart[0]).toBe("/home/alice/.local/bin/node");
+    expect(spec.unit).toContain('PORTLESS_SERVICE_OPENSSL="/usr/bin/openssl"');
+  });
+  it.each([true, false])(
+    "pins Homebrew opt only for an identical resolved executable (%s)",
+    async (same) => {
+      const fs = await import("node:fs");
+      const nodePath = "/opt/homebrew/Cellar/node/24/bin/node";
+      const opt = "/opt/homebrew/opt/node/bin/node";
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(fs.realpathSync).mockImplementation((p) =>
+        String(p) === opt && same ? nodePath : String(p)
+      );
+      try {
+        const spec = buildServiceSpec({
+          platform: "darwin",
+          nodePath,
+          entryScript: "/opt/portless/cli.js",
+          userHome: "/Users/alice",
+        });
+        if (spec.platform !== "darwin") throw new Error("Expected macOS");
+        expect(spec.programArguments[0]).toBe(same ? opt : nodePath);
+      } finally {
+        vi.mocked(fs.realpathSync).mockRestore();
+      }
+    }
+  );
 
   it("builds a Windows startup task for the HTTPS proxy", () => {
     const spec = buildServiceSpec({
@@ -519,6 +589,41 @@ describe("buildServiceUninstallSudoArgs", () => {
 });
 
 describe("tryUninstallService", () => {
+  it("can establish that no unit is installed for a numeric Linux UID without a username", () => {
+    setPlatform("linux");
+    setGetuid(1234);
+    vi.stubEnv("SUDO_USER", undefined);
+    vi.mocked(homedir).mockReturnValue("/home/app");
+    vi.mocked(userInfo).mockImplementation(() => {
+      throw new Error("No password database entry");
+    });
+    vi.mocked(existsSync).mockReturnValue(false);
+    const runner = vi.fn(() => ({ status: 0 }));
+    try {
+      expect(tryUninstallService("/fake/cli.js", runner)).toEqual({
+        removed: false,
+        installed: false,
+      });
+      expect(userInfo).not.toHaveBeenCalled();
+      expect(runner).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("retains a service discovery error when the home directory is unknown", () => {
+    setPlatform("linux");
+    vi.mocked(homedir).mockImplementation(() => {
+      throw new Error("Could not resolve home");
+    });
+    const runner = vi.fn(() => ({ status: 0 }));
+    expect(tryUninstallService("/fake/cli.js", runner)).toMatchObject({
+      removed: false,
+      error: "Could not resolve home",
+    });
+    expect(runner).not.toHaveBeenCalled();
+  });
+
   it("returns removed: false when service is not installed", () => {
     vi.mocked(existsSync).mockReturnValue(false);
     const runner = () => ({ status: 1, stdout: "", stderr: "" });
@@ -542,7 +647,7 @@ describe("tryUninstallService", () => {
 
   it("marks installed services that need elevation", () => {
     setPlatform("linux");
-    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(existsSync).mockImplementation((p) => p === "/etc/systemd/system/portless.service");
     vi.mocked(rmSync).mockImplementation(() => {
       const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
       err.code = "EACCES";
@@ -895,6 +1000,142 @@ describe("handleService", () => {
     expect(createCalls.every(([, args]) => args.includes("/XML"))).toBe(true);
   });
 
+  describe("systemd user unit search path", () => {
+    const originalExecPath = process.execPath;
+    const args = ["service", "install", "--no-tls", "--port", "8443"];
+    const unitDir = "/home/alice/config/systemd/user";
+    const query = ["--user", "show", "-p", "UnitPath", "--value"];
+
+    beforeEach(() => {
+      setPlatform("linux");
+      setGetuid(1234);
+      vi.stubEnv("XDG_CONFIG_HOME", "/home/alice/config");
+      vi.stubEnv("SUDO_USER", undefined);
+      process.execPath = "/home/alice/.local/bin/node";
+      vi.mocked(homedir).mockReturnValue("/home/alice");
+      vi.mocked(existsSync).mockReturnValue(false);
+      vi.mocked(requireStateDir).mockClear();
+    });
+
+    afterEach(() => {
+      process.execPath = originalExecPath;
+      vi.unstubAllEnvs();
+    });
+
+    it("refuses a shell-only XDG directory before stopping a proxy or writing state", async () => {
+      const runner = vi.fn((_command: string, commandArgs: string[]) => ({
+        status: 0,
+        stdout: commandArgs.includes("show-environment")
+          ? "HOME=/home/alice\nXDG_CONFIG_HOME=/home/alice/.config\n"
+          : `${unitDir}.control /home/alice/.config/systemd/user /etc/systemd/user\n`,
+      }));
+      await expect(handleService(args, { entryScript: "/fake/cli.js", runner })).rejects.toThrow(
+        "process.exit"
+      );
+      expect(errorSpy.mock.calls.flat().join(" ")).toContain("XDG_CONFIG_HOME");
+      expect(runner.mock.calls).toEqual([
+        ["systemctl", query],
+        ["systemctl", ["--user", "show-environment"]],
+      ]);
+      expect(discoverState).not.toHaveBeenCalled();
+      expect(requireStateDir).not.toHaveBeenCalled();
+      expect(mkdirSync).not.toHaveBeenCalled();
+      expect(writeFileSync).not.toHaveBeenCalled();
+    });
+
+    it("fails safely if the manager cannot be queried", async () => {
+      const runner = vi.fn(() => ({ status: 1, stderr: "Failed to connect to bus" }));
+      await expect(handleService(args, { entryScript: "/fake/cli.js", runner })).rejects.toThrow(
+        "process.exit"
+      );
+      expect(errorSpy.mock.calls.flat().join(" ")).toContain("Failed to connect to bus");
+      expect(runner.mock.calls).toEqual([["systemctl", query]]);
+      expect(requireStateDir).not.toHaveBeenCalled();
+      expect(writeFileSync).not.toHaveBeenCalled();
+    });
+
+    it("respects a manager override that omits the standard search paths", async () => {
+      const runner = vi.fn((_command: string, commandArgs: string[]) => ({
+        status: 0,
+        stdout: commandArgs.includes("show-environment")
+          ? "XDG_CONFIG_HOME=/home/alice/config\nSYSTEMD_UNIT_PATH=/custom/units\n"
+          : "/custom/units\n",
+      }));
+      await expect(handleService(args, { entryScript: "/fake/cli.js", runner })).rejects.toThrow(
+        "process.exit"
+      );
+      expect(errorSpy.mock.calls.flat().join(" ")).toContain("unit search path");
+      expect(writeFileSync).not.toHaveBeenCalled();
+    });
+
+    it("allows an empty default configuration directory for a first install", async () => {
+      vi.stubEnv("XDG_CONFIG_HOME", undefined);
+      const runner = vi.fn((_command: string, commandArgs: string[]) => ({
+        status: 0,
+        stdout: commandArgs.includes("show-environment")
+          ? "HOME=/home/alice\n"
+          : "/etc/systemd/user\n",
+      }));
+      await handleService(args, { entryScript: "/fake/cli.js", runner });
+      expect(writeFileSync).toHaveBeenCalledWith(
+        "/home/alice/.config/systemd/user/portless.service",
+        expect.stringContaining("ExecStart=")
+      );
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])(
+      "preserves an XDG unit path supported by the manager (listed %s)",
+      async (listed) => {
+        const runner = vi.fn((_command: string, commandArgs: string[]) => ({
+          status: 0,
+          stdout: commandArgs.includes("show-environment")
+            ? "HOME=/home/alice\nXDG_CONFIG_HOME=/home/alice/config\n"
+            : listed
+              ? `/etc/systemd/user ${unitDir} /usr/lib/systemd/user\n`
+              : "/etc/systemd/user\n",
+        }));
+        await handleService(args, { entryScript: "/fake/cli.js", runner });
+        expect(runner.mock.calls[0]).toEqual(["systemctl", query]);
+        expect(runner.mock.calls.some(([, a]) => a.includes("show-environment"))).toBe(!listed);
+        expect(writeFileSync).toHaveBeenCalledWith(
+          `${unitDir}/portless.service`,
+          expect.stringContaining("ExecStart=")
+        );
+        expect(runner).toHaveBeenCalledWith("systemctl", ["--user", "restart", "portless.service"]);
+        expect(exitSpy).not.toHaveBeenCalled();
+      }
+    );
+  });
+
+  it("uses the installed user unit for status and uninstall even from a different Node installation", async () => {
+    setPlatform("linux");
+    setGetuid(1234);
+    vi.stubEnv("XDG_CONFIG_HOME", "/home/alice/config");
+    vi.stubEnv("SUDO_USER", undefined);
+    const unitPath = "/home/alice/config/systemd/user/portless.service";
+    vi.mocked(existsSync).mockImplementation((file) => file === unitPath);
+    vi.mocked(readFileSync).mockImplementation(() => "");
+    const runner = vi.fn(() => ({ status: 0, stdout: "", stderr: "" }));
+    const options = { entryScript: "/fake/cli.js", runner };
+    try {
+      await handleService(["service", "status"], options);
+      await handleService(["service", "uninstall"], options);
+      expect(runner).toHaveBeenCalledWith("systemctl", ["--user", "is-active", "portless.service"]);
+      expect(runner).toHaveBeenCalledWith("systemctl", [
+        "--user",
+        "disable",
+        "--now",
+        "portless.service",
+      ]);
+      expect(runner).toHaveBeenCalledWith("systemctl", ["--user", "daemon-reload"]);
+      expect(rmSync).toHaveBeenCalledWith(unitPath, { force: true });
+      expect(exitSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("stops an existing proxy before restarting the Linux service", async () => {
     setPlatform("linux");
     setGetuid(0);
@@ -1054,7 +1295,7 @@ describe("handleService", () => {
       .mock.calls.find(([file]) => file === "/etc/systemd/system/portless.service");
     const unit = String(unitWrite?.[1] ?? "");
 
-    expect(mkdirSync).toHaveBeenCalledWith(stateDir, { recursive: true });
+    expect(requireStateDir).toHaveBeenCalledWith(stateDir);
     expect(unit).toContain(`Environment=PORTLESS_STATE_DIR="${systemdStateDir}"`);
     expect(unit).toContain(`"--cert" "${systemdCertPath}" "--key" "${systemdKeyPath}"`);
   });
@@ -1118,6 +1359,7 @@ describe("handleService", () => {
         nodePath,
         entryScript: "/fake/cli.js",
         userHome: "/home/alice",
+        uid: "0",
         installConfig: { stateDir: "/srv/portless", proxyPort: 8443, useHttps: false },
       });
       if (installedSpec.platform !== "linux") throw new Error("Expected Linux service spec");

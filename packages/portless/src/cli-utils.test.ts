@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   augmentedPath,
+  cleanupExitCode,
   buildSudoEnvArgs,
   buildProxyStartConfig,
   BLOCKED_PORTS,
@@ -309,7 +310,7 @@ describe("findFreePort strategies", () => {
   });
 
   it("stable spreads different keys across the range", async () => {
-    const base = await freeBase();
+    const base = await freeRange(100);
     const ports = new Set<number>();
     for (const key of ["a.myapp", "b.myapp", "c.myapp"]) {
       ports.add(await findFreePort(base, base + 99, { strategy: "stable", key }));
@@ -523,6 +524,16 @@ describe("findSelfDaemonizedListener", () => {
   it("returns the listener already on the port", async () => {
     const port = await listenOn();
     expect(await findSelfDaemonizedListener(port, undefined, 1000, false)).toBe(process.pid);
+  });
+
+  it.skipIf(process.platform !== "linux")("uses procfs when lsof is missing", async () => {
+    const port = await listenOn();
+    vi.stubEnv("PATH", "");
+    try {
+      expect(await findSelfDaemonizedListener(port, undefined, 1000, false)).toBe(process.pid);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("skips listeners that held the port before the command ran", async () => {
@@ -1516,7 +1527,16 @@ describe("injectFrameworkFlags", () => {
   it("injects --port and --ip for wrangler dev", () => {
     const args = ["wrangler", "dev"];
     injectFrameworkFlags(args, 4567);
-    expect(args).toEqual(["wrangler", "dev", "--port", "4567", "--ip", "127.0.0.1"]);
+    expect(args).toEqual([
+      "wrangler",
+      "dev",
+      "--port",
+      "4567",
+      "--ip",
+      "127.0.0.1",
+      "--inspector-port",
+      "0",
+    ]);
   });
 
   it("does not inject --host for wrangler because it is not the bind flag", () => {
@@ -1531,6 +1551,8 @@ describe("injectFrameworkFlags", () => {
       "4567",
       "--ip",
       "127.0.0.1",
+      "--inspector-port",
+      "0",
     ]);
   });
 
@@ -1659,9 +1681,139 @@ describe("injectPackageScriptFrameworkFlags", () => {
       script.startsWith("vitepress")
         ? ["--port", "4567", "--strictPort", "--host", "127.0.0.1"]
         : script.startsWith("wrangler")
-          ? ["--port", "4567", "--ip", "127.0.0.1"]
+          ? ["--port", "4567", "--ip", "127.0.0.1", "--inspector-port", "0"]
           : ["--port", "4567", "--host", "127.0.0.1"]
     );
+  });
+
+  it.each([
+    ["npm", "run", "--silent", "dev"],
+    ["npm", "--force", "run-script", "--script-shell", "sh", "dev"],
+    ["npm", "run", "--omit=dev", "dev"],
+    ["pnpm", "run", "--reporter", "silent", "dev"],
+    ["yarn", "--silent", "run", "dev"],
+    ["bun", "run", "--bun", "--env-file=.env", "dev"],
+  ])("follows recognized runner flags in %s", (...input) => {
+    writeScript("vite dev");
+    const args = [...input];
+    expect(resolveFrameworkBasename(args, packageDir)).toBe("vite");
+    injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+    expect(args).toEqual([
+      ...input,
+      ...(args[0] === "npm" ? ["--"] : []),
+      "--port",
+      "4567",
+      "--strictPort",
+      "--host",
+      "127.0.0.1",
+    ]);
+  });
+
+  it.each([
+    ["npm", "run", "--unknown", "dev"],
+    ["npm", "run", "--script-shell", "dev"],
+    ["npm", "run", "dev", "--workspace=other"],
+    ["pnpm", "--filter", "web", "run", "dev"],
+    ["yarn", "--cwd", "other", "run", "dev"],
+    ["bun", "run", "--filter=other", "dev"],
+  ])("declines ambiguous or nonlocal script options in %s", (...input) => {
+    writeScript("vite dev");
+    const args = [...input];
+    injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+    expect(args).toEqual(input);
+  });
+
+  it("does not mistake a Bun script or delegated script named vite for a framework binary", () => {
+    writeScripts({ dev: "bun run vite", vite: "vite dev && vite build" });
+    for (const args of [
+      ["bun", "vite"],
+      ["bun", "vite", "dev"],
+      ["bun", "--bun", "vite", "dev"],
+      ["bun", "run", "--silent", "vite"],
+      ["bun", "run", "dev"],
+      ["bun", "run", "--filter=other", "vite"],
+    ]) {
+      const original = [...args];
+      injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+      injectFrameworkFlags(args, 4567, packageDir);
+      expect(args).toEqual(original);
+    }
+  });
+
+  it("respects a package script that shadows a framework in Bun shorthand", () => {
+    writeScripts({ vite: "node build.js" });
+    const args = ["bun", "vite", "dev"];
+    injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+    injectFrameworkFlags(args, 4567, packageDir);
+    expect(args).toEqual(["bun", "vite", "dev"]);
+    writeScripts({ vite: "vite dev" });
+    const start = ["bun", "vite"];
+    injectPackageScriptFrameworkFlags(start, 4567, packageDir);
+    injectFrameworkFlags(start, 4567, packageDir);
+    expect(start).toEqual(["bun", "vite", "--port", "4567", "--strictPort", "--host", "127.0.0.1"]);
+  });
+
+  it("preserves the framework option terminator after the npm separator", () => {
+    writeScript("vite dev");
+    const args = [
+      "npm",
+      "run",
+      "--silent",
+      "dev",
+      "--",
+      "--host",
+      "localhost",
+      "--",
+      "--port",
+      "ignored",
+    ];
+    injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+    expect(args).toEqual([
+      "npm",
+      "run",
+      "--silent",
+      "dev",
+      "--",
+      "--host",
+      "localhost",
+      "--port",
+      "4567",
+      "--strictPort",
+      "--",
+      "--port",
+      "ignored",
+    ]);
+  });
+
+  it.each([
+    ["wrangler.toml", "[dev]\ninspector_port = 9230", true],
+    ["wrangler.toml", "dev = {inspector_port = 9230}", true],
+    ["wrangler.toml", "[env.prod.dev]\ninspector_port = 9230", false],
+    ["wrangler.toml", "# dev.inspector_port = 9230", false],
+    ["wrangler.jsonc", '{ // comment\n"dev": {"inspector_port": 9230,}, }', true],
+    ["wrangler.json", '{"vars":{"inspector_port":9230}}', false],
+  ] as const)(
+    "checks the script directory for %s inspector settings",
+    (file, config, configured) => {
+      writeScript("wrangler dev");
+      fs.writeFileSync(path.join(packageDir, file), config);
+      const args = ["bun", "run", "dev"];
+      injectPackageScriptFrameworkFlags(args, 4567, packageDir);
+      expect(args.includes("--inspector-port")).toBe(!configured);
+    }
+  );
+
+  it("respects explicit Wrangler inspector and config arguments", () => {
+    fs.mkdirSync(path.join(packageDir, "worker"));
+    fs.writeFileSync(path.join(packageDir, "worker", "local.toml"), "dev.inspector_port = 9320");
+    for (const args of [
+      ["wrangler", "dev", "--inspector-port=9310"],
+      ["wrangler", "--cwd", "worker", "dev", "-c", "local.toml"],
+    ]) {
+      const flags = injectFrameworkFlags(args, 4567, packageDir);
+      expect(flags).toContain("--port");
+      expect(flags).not.toContain("--inspector-port");
+    }
   });
 
   it("does not append into a compound script or a non-server command", () => {
@@ -2367,7 +2519,7 @@ describe("readLanMarker / writeLanMarker", () => {
     const prevSuffix = process.env[SUFFIX_ENV];
     const prevLegacyTld = process.env[LEGACY_TLD_ENV];
     try {
-      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
       writeTldFile(tmpDir, "local");
       writeLanMarker(tmpDir, "192.168.1.42");
       process.env.PORTLESS_STATE_DIR = tmpDir;
@@ -2465,7 +2617,7 @@ describe("discoverState with an explicit, empty state dir", () => {
     expect(connections).toBe(0);
 
     // With a port file the same call does probe, so the guard is not a no-op.
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(stubPort));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(stubPort), { mode: 0o644 });
     await expect(isStateDirProxyRunning(stubPort)).resolves.toBe(true);
     expect(connections).toBeGreaterThan(0);
   });
@@ -2482,7 +2634,7 @@ describe("discoverState with an explicit, empty state dir", () => {
     await new Promise<void>((resolve) => stub!.listen(0, "127.0.0.1", resolve));
     const stubPort = (stub.address() as net.AddressInfo).port;
 
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(stubPort));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(stubPort), { mode: 0o644 });
     process.env.PORTLESS_STATE_DIR = tmpDir;
 
     expect(isExplicitStateDirEmpty()).toBe(false);
@@ -2592,7 +2744,9 @@ describe("readTldFromDir / writeTldFile", () => {
 
   it("skips invalid persisted list entries without discarding valid suffixes", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "test\nbad_name\ninternal\n");
+    fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "test\nbad_name\ninternal\n", {
+      mode: 0o644,
+    });
 
     expect(readTldsFromDir(tmpDir)).toEqual(["test", "internal"]);
     expect(warn).toHaveBeenCalledWith(
@@ -2604,7 +2758,7 @@ describe("readTldFromDir / writeTldFile", () => {
 
   it("ignores an invalid persisted TLD with a warning", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "invalid tld");
+    fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "invalid tld", { mode: 0o644 });
 
     expect(readTldFromDir(tmpDir)).toBe(DEFAULT_TLD);
     expect(warn).toHaveBeenCalledWith(
@@ -2745,14 +2899,14 @@ describe("readPersistedProxyState", () => {
   });
 
   it("reads port from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
     expect(state!.port).toBe(1355);
   });
 
   it("reads TLS marker from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "443");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "443", { mode: 0o644 });
     writeTlsMarker(tmpDir, true);
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2760,7 +2914,7 @@ describe("readPersistedProxyState", () => {
   });
 
   it("reads TLD from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTldFile(tmpDir, "test");
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2768,7 +2922,7 @@ describe("readPersistedProxyState", () => {
   });
 
   it("reads all suffixes from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTldsFile(tmpDir, ["test", "local"]);
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2776,7 +2930,7 @@ describe("readPersistedProxyState", () => {
   });
 
   it("does not infer LAN mode from a local suffix without a LAN marker", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTldsFile(tmpDir, ["test", "local"]);
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2784,7 +2938,7 @@ describe("readPersistedProxyState", () => {
   });
 
   it("reads LAN mode from persisted state", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeLanMarker(tmpDir, "192.168.1.10");
     const state = readPersistedProxyState();
     expect(state).not.toBeNull();
@@ -2792,16 +2946,16 @@ describe("readPersistedProxyState", () => {
   });
 
   it("uses LAN marker existence when its current IP is unavailable", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
-    fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "local");
-    fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
+    fs.writeFileSync(path.join(tmpDir, "proxy.tld"), "local", { mode: 0o644 });
+    fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "", { mode: 0o644 });
     expect(hasLanMarker(tmpDir)).toBe(true);
     expect(readLanMarker(tmpDir)).toBeNull();
     expect(readPersistedProxyState()).toMatchObject({ lanMode: true });
   });
 
   it("returns full previous config for a custom proxy setup", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTlsMarker(tmpDir, true);
     writeTldFile(tmpDir, "local");
     writeLanMarker(tmpDir, "192.168.1.42");
@@ -2969,7 +3123,7 @@ describe("reportHostsSync", () => {
     expect(warnings).toHaveLength(1);
   });
 
-  it("neither asks nor waits when PORTLESS_SYNC_HOSTS disables syncing here", async () => {
+  it("allows one watcher cycle without asking for writes when PORTLESS_SYNC_HOSTS=0", async () => {
     process.env.PORTLESS_SYNC_HOSTS = "0";
     let triggered = false;
     let slept = false;
@@ -2988,10 +3142,11 @@ describe("reportHostsSync", () => {
       () => [],
       async () => {
         slept = true;
-      }
+      },
+      async () => "mute"
     );
     expect(triggered).toBe(false);
-    expect(slept).toBe(false);
+    expect(slept).toBe(true);
     expect(warnings).toEqual(["missing.test will not resolve. Run: portless hosts sync"]);
   });
 
@@ -3005,13 +3160,13 @@ describe("reportHostsSync", () => {
     expect(warnings).toHaveLength(1);
   });
 
-  it("skips .local names in active LAN mode", async () => {
+  it("asks the proxy to reload .local routes without checking mDNS", async () => {
     let triggered = false;
     await reportHostsSync(["app.local"], 1, false, true, onWarn, async () => {
       triggered = true;
       return "acted";
     });
-    expect(triggered).toBe(false);
+    expect(triggered).toBe(true);
     expect(warnings).toEqual([]);
   });
 });
@@ -3191,15 +3346,26 @@ describe("resolveWindowsExecutable", () => {
     expect(resolveWindowsExecutable("tool", dir)).toBe(target);
   });
 
-  it("returns literal names before extension-appended candidates", () => {
+  it("prefers npm.cmd over the Unix launcher installed alongside it", () => {
     process.env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
-    const dir = path.join(tmpDir, "bin");
-    fs.mkdirSync(dir);
-    const literal = path.join(dir, "mytool");
-    fs.writeFileSync(literal, "");
-    fs.writeFileSync(path.join(dir, "mytool.exe"), "");
+    const shim = path.join(tmpDir, "npm.cmd");
+    fs.writeFileSync(path.join(tmpDir, "npm"), "#!/bin/sh");
+    fs.writeFileSync(shim, "");
 
-    expect(resolveWindowsExecutable("mytool", dir)).toBe(literal);
+    expect(resolveWindowsExecutable("npm", tmpDir)).toBe(shim);
+    expect(resolveWindowsCommandInvocation("npm", ["run", "dev"], tmpDir)?.command).toBe("cmd.exe");
+  });
+
+  it("preserves explicit filenames and falls back to extensionless files", () => {
+    process.env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
+    const literal = path.join(tmpDir, "mytool");
+    const shim = path.join(tmpDir, "other.cmd");
+    fs.writeFileSync(literal, "");
+    fs.writeFileSync(shim, "");
+    fs.writeFileSync(shim + ".exe", "");
+
+    expect(resolveWindowsExecutable("mytool", tmpDir)).toBe(literal);
+    expect(resolveWindowsExecutable("other.cmd", tmpDir)).toBe(shim);
   });
 
   it("returns null when no PATH entry contains the command", () => {
@@ -3428,7 +3594,7 @@ describe("getProxyStatus", () => {
   }
 
   it("reports a stopped proxy with null settings and the state directory", async () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), "1355", { mode: 0o644 });
     writeTlsMarker(tmpDir, true);
     writeWildcardMarker(tmpDir, true);
 
@@ -3442,6 +3608,7 @@ describe("getProxyStatus", () => {
       unprivileged: null,
       stateDir: tmpDir,
       wildcard: null,
+      idleExit: null,
       lanIp: null,
     });
   });
@@ -3452,7 +3619,8 @@ describe("getProxyStatus", () => {
     try {
       fs.writeFileSync(
         path.join(tmpDir, "proxy.port"),
-        String((other.address() as net.AddressInfo).port)
+        String((other.address() as net.AddressInfo).port),
+        { mode: 0o644 }
       );
       await expect(getProxyStatus()).resolves.toMatchObject({ running: false, port: null });
     } finally {
@@ -3462,8 +3630,8 @@ describe("getProxyStatus", () => {
 
   it("reports the running proxy's pid, port, and settings", async () => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
-    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), String(process.pid));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
+    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), String(process.pid), { mode: 0o644 });
     writeTlsMarker(tmpDir, true);
     writeTldsFile(tmpDir, ["localhost", "test"]);
     writeUnprivilegedMarker(tmpDir, true);
@@ -3479,13 +3647,14 @@ describe("getProxyStatus", () => {
       unprivileged: true,
       stateDir: tmpDir,
       wildcard: true,
+      idleExit: null,
       lanIp: null,
     });
   });
 
   it("reports LAN mode and the LAN IP from the LAN marker", async () => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
     writeTldFile(tmpDir, "local");
     writeLanMarker(tmpDir, "192.168.1.42");
 
@@ -3501,8 +3670,8 @@ describe("getProxyStatus", () => {
 
   it("reports LAN mode without an IP when the marker is empty", async () => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
-    fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "");
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
+    fs.writeFileSync(path.join(tmpDir, "proxy.lan"), "", { mode: 0o644 });
 
     await expect(getProxyStatus()).resolves.toMatchObject({
       running: true,
@@ -3517,15 +3686,16 @@ describe("getProxyStatus", () => {
     ["stale", "999999"],
   ])("reports no pid when the pid file is %s", async (_name, content) => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
-    if (content !== undefined) fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content);
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
+    if (content !== undefined)
+      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content, { mode: 0o644 });
 
     await expect(getProxyStatus()).resolves.toMatchObject({ running: true, pid: null });
   });
 
   it("writes nothing to the state directory", async () => {
     const port = await listenAsProxy();
-    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port), { mode: 0o644 });
     const before = fs.readdirSync(tmpDir).sort();
 
     await getProxyStatus();
@@ -3546,12 +3716,40 @@ describe("readPidFromDir", () => {
   });
 
   it("reads the pid file", () => {
-    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), "1841\n");
+    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), "1841\n", { mode: 0o644 });
     expect(readPidFromDir(tmpDir)).toBe(1841);
   });
 
   it.each([undefined, "", "abc", "0", "-5"])("is null for %j", (content) => {
-    if (content !== undefined) fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content);
+    if (content !== undefined)
+      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), content, { mode: 0o644 });
     expect(readPidFromDir(tmpDir)).toBeNull();
   });
+});
+
+describe("cleanupExitCode", () => {
+  it.each([0, 7, 143])(
+    "reports failed cleanup without masking the original code %s",
+    async (code) => {
+      const saved = process.exitCode;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        process.exitCode = 0;
+        expect(await cleanupExitCode(code)).toBe(code);
+        expect(
+          await cleanupExitCode(code, async () => {
+            throw new Error("release failed");
+          })
+        ).toBe(code || 1);
+        expect(
+          await cleanupExitCode(code, () => {
+            process.exitCode = 1;
+          })
+        ).toBe(code || 1);
+      } finally {
+        process.exitCode = saved;
+        warn.mockRestore();
+      }
+    }
+  );
 });

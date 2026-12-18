@@ -13,3 +13,6 @@ apps/docs/.source/
 .angular/
 .output/
 .scratch
+
+# Offline galleries rebuilt from the archived templates
+brand/archive/*/*.html

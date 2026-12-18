@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getProcessCommand } from "./cli-utils.js";
+import { stopNetbird } from "./netbird.js";
 import { isWindowsTunnelShimCommandLine, stopTunnelPid } from "./tunnel-runner.js";
 
 const platform = vi.hoisted(() => ({ windows: false }));
@@ -27,18 +28,80 @@ describe("persisted tunnel PID cleanup", () => {
     stopTunnelPid(12345);
     expect(kill).toHaveBeenCalledWith(12345, "SIGTERM");
   });
-  it.each(["node", "cloudflared-helper", null])(
-    "leaves an unrelated or unreadable executable alone: %s",
-    (binary) => {
-      vi.mocked(getProcessCommand).mockReturnValue(binary);
+  it("reports failed signals so the caller can keep the port reserved for retry", () => {
+    vi.mocked(getProcessCommand).mockReturnValue("cloudflared");
+    const denied = Object.assign(new Error("not permitted"), { code: "EPERM" });
+    vi.spyOn(process, "kill")
+      .mockImplementationOnce(() => {
+        throw denied;
+      })
+      .mockImplementationOnce(() => {
+        throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      });
+    expect(() => stopTunnelPid(12345)).toThrow(denied);
+    expect(() => stopTunnelPid(12345)).not.toThrow();
+  });
+  it.each(["node", "cloudflared-helper"])("leaves an unrelated executable alone: %s", (binary) => {
+    vi.mocked(getProcessCommand).mockReturnValue(binary);
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    stopTunnelPid(12345);
+    expect(kill).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["tunnel", () => stopTunnelPid(12345)],
+    ["NetBird", () => stopNetbird({ netbirdPid: 12345, port: 4100 })],
+  ] as const)(
+    "retains a live %s PID after a failed lookup and accepts an exited one",
+    (_name, stop) => {
+      vi.mocked(getProcessCommand).mockReturnValue(null);
       const kill = vi.spyOn(process, "kill").mockReturnValue(true);
-      stopTunnelPid(12345);
-      expect(kill).not.toHaveBeenCalled();
+      expect(stop).toThrow(/Could not verify/);
+      kill.mockImplementationOnce(() => {
+        throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      });
+      expect(stop).not.toThrow();
+      expect(kill.mock.calls).toEqual([
+        [12345, 0],
+        [12345, 0],
+      ]);
     }
   );
+  it.each([false, true])(
+    "retains a live NetBird PID if argument lookup times out (Windows %s)",
+    (windows) => {
+      platform.windows = windows;
+      vi.mocked(getProcessCommand).mockReturnValue("netbird");
+      vi.mocked(spawnSync).mockReturnValue({
+        pid: 91234,
+        status: null,
+        signal: "SIGTERM",
+        error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }),
+        output: [],
+        stdout: "netbird expose 4100",
+        stderr: "",
+      });
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+      expect(() => stopNetbird({ netbirdPid: 12345, port: 4100 })).toThrow(
+        /Could not verify NetBird/
+      );
+      expect(kill.mock.calls).toEqual([[12345, 0]]);
+    }
+  );
+  it("only signals a NetBird helper verified for the recorded port", () => {
+    vi.mocked(getProcessCommand).mockReturnValue("netbird");
+    vi.mocked(spawnSync).mockReturnValue({
+      status: 0,
+      stdout: "netbird expose 4100",
+    } as ReturnType<typeof spawnSync>);
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    stopNetbird({ netbirdPid: 12345, port: 4101 });
+    expect(kill).not.toHaveBeenCalled();
+    stopNetbird({ netbirdPid: 12345, port: 4100 });
+    expect(kill.mock.calls).toEqual([[12345, "SIGTERM"]]);
+  });
   it("rejects invalid and special PIDs without looking them up", () => {
     const lookup = vi.mocked(getProcessCommand).mockClear();
-    for (const pid of [undefined, 0, 1, -1, 1.5, NaN]) stopTunnelPid(pid);
+    for (const pid of [undefined, 0, 1, -1, 1.5, NaN, 0x80000000]) stopTunnelPid(pid);
     expect(lookup).not.toHaveBeenCalled();
   });
   it.each(["ngrok.exe", "cloudflared.exe", "node.exe"])(
@@ -105,13 +168,28 @@ describe("persisted tunnel PID cleanup", () => {
       ],
       ["a shim passed only as an argument", 'cmd.exe /c "C:\\tools\\run.cmd C:\\x\\ngrok.cmd"'],
       ["a different .cmd", shimLine("C:\\tools\\other.cmd")],
-      ["an unreadable command line", null],
     ])("leaves %s alone", (_name, commandLine) => {
       mockWindowsProcess("cmd.exe", commandLine);
       const kill = vi.spyOn(process, "kill").mockReturnValue(true);
       stopTunnelPid(12345);
       expect(spawnSync).not.toHaveBeenCalledWith("taskkill", expect.anything(), expect.anything());
       expect(kill).not.toHaveBeenCalled();
+    });
+
+    it("retains live Windows wrappers when their command line is unavailable", () => {
+      mockWindowsProcess("cmd.exe", null);
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+      expect(() => stopTunnelPid(12345)).toThrow(/Could not verify tunnel/);
+      expect(kill.mock.calls).toEqual([[12345, 0]]);
+      expect(spawnSync).not.toHaveBeenCalledWith("taskkill", expect.anything(), expect.anything());
+    });
+
+    it("reports failure to terminate a verified Windows shim", () => {
+      mockWindowsProcess("cmd.exe", shimLine("C:\\tools\\ngrok.cmd"));
+      const previous = vi.mocked(spawnSync).getMockImplementation()!;
+      vi.mocked(spawnSync).mockImplementation(((command: string) =>
+        command === "taskkill" ? { status: 1 } : previous(command)) as typeof spawnSync);
+      expect(() => stopTunnelPid(12345)).toThrow("Could not stop tunnel process tree");
     });
 
     it("recognises an unquoted shim path", () => {

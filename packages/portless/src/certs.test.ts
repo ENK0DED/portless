@@ -17,6 +17,11 @@ import {
 } from "./certs.js";
 import { resolveOpensslBinary, SERVICE_OPENSSL_ENV } from "./openssl-path.js";
 
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
+});
+
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
@@ -51,7 +56,8 @@ function getCertSignatureAlgo(certPath: string): string {
 
 /** Count how many times the Basic Constraints extension appears in a PEM cert file. */
 function countBasicConstraints(certPath: string): number {
-  const text = execFileSync("openssl", ["x509", "-in", certPath, "-noout", "-text"], {
+  // OpenSSL 4 rejects duplicate extensions before x509 can print the malformed fixture.
+  const text = execFileSync("openssl", ["asn1parse", "-in", certPath], {
     encoding: "utf-8",
   });
   return (text.match(/Basic Constraints/g) ?? []).length;
@@ -80,6 +86,21 @@ eIP1wQ==
 -----END CERTIFICATE-----
 `;
 
+function registeredSNI(
+  stateDir: string,
+  cert: Buffer,
+  key: Buffer,
+  tlds: string | readonly string[] = "localhost"
+) {
+  return createSNICallback(stateDir, cert, key, tlds, undefined, { isRegistered: () => true });
+}
+
+function handshake(callback: ReturnType<typeof createSNICallback>, name: string) {
+  return new Promise<tls.SecureContext>((resolve, reject) => {
+    callback(name, (error, ctx) => (error ? reject(error) : resolve(ctx!)));
+  });
+}
+
 describe("sanitizeHostForFilename", () => {
   // Longest suffix the cert cache appends to the sanitized base.
   const SUFFIX_LEN = "-key.pem".length;
@@ -103,6 +124,10 @@ describe("sanitizeHostForFilename", () => {
     const label = "a".repeat(63);
     const hostname = `x.${label}.${label}.${label}.${"b".repeat(57)}`;
     expect(sanitizeHostForFilename(hostname)).toBe(sanitizeHostForFilename(hostname));
+  });
+
+  it("keeps suffixes ending in -key separate from existing private keys", () => {
+    expect(sanitizeHostForFilename("api.dev-key")).not.toBe("api_dev-key");
   });
 
   it("maps distinct overflowing hostnames to distinct filenames", () => {
@@ -150,7 +175,7 @@ describe.skipIf(process.platform === "win32")("service-pinned openssl", () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-pin-test-"));
-    fs.mkdirSync(path.join(tmpDir, "state"));
+    fs.mkdirSync(path.join(tmpDir, "state"), { mode: 0o700 });
     originalPath = process.env.PATH;
   });
 
@@ -215,6 +240,116 @@ describe("ensureCerts", () => {
     expect(fs.existsSync(result.certPath)).toBe(true);
     expect(fs.existsSync(result.keyPath)).toBe(true);
     expect(fs.existsSync(result.caPath)).toBe(true);
+  });
+
+  it("limits a new CA to configured names and loopback IPs across server renewal", () => {
+    const first = ensureCerts(tmpDir, ["dev.example.test", "test.local", "dev.example.test"]);
+    const pem = fs.readFileSync(first.caPath);
+    const text = execFileSync("openssl", ["x509", "-in", first.caPath, "-noout", "-text"], {
+      encoding: "utf8",
+    });
+    expect(text).toContain("Name Constraints: critical");
+    expect(text.match(/DNS:dev\.example\.test/g)).toHaveLength(1);
+    fs.rmSync(first.certPath);
+    const second = ensureCerts(tmpDir, ["sub.dev.example.test"]);
+    expect(second.caGenerated).toBe(false);
+    expect(fs.readFileSync(first.caPath)).toEqual(pem);
+    execFileSync("openssl", ["verify", "-CAfile", first.caPath, second.certPath]);
+
+    const csr = path.join(tmpDir, "leaf.csr");
+    const ext = path.join(tmpDir, "extensions.cnf");
+    const leaf = path.join(tmpDir, "leaf.pem");
+    execFileSync("openssl", [
+      "req",
+      "-new",
+      "-key",
+      second.keyPath,
+      "-subj",
+      "/CN=localhost",
+      "-out",
+      csr,
+    ]);
+    for (const [san, allowed] of [
+      ["DNS:app.dev.example.test", true],
+      ["DNS:outside.example.test", false],
+      ["IP:127.0.0.1", true],
+      ["IP:::1", true],
+      ["IP:192.0.2.1", false],
+      ["IP:2001:db8::1", false],
+    ] as const) {
+      fs.writeFileSync(ext, `subjectAltName=${san}\n`);
+      execFileSync(
+        "openssl",
+        [
+          "x509",
+          "-req",
+          "-in",
+          csr,
+          "-CA",
+          first.caPath,
+          "-CAkey",
+          path.join(tmpDir, "ca-key.pem"),
+          "-set_serial",
+          "1",
+          "-extfile",
+          ext,
+          "-out",
+          leaf,
+        ],
+        { stdio: "pipe" }
+      );
+      const verify = () =>
+        execFileSync("openssl", ["verify", "-CAfile", first.caPath, leaf], { stdio: "pipe" });
+      if (allowed) expect(verify, san).not.toThrow();
+      else expect(verify, san).toThrow();
+    }
+  });
+
+  it("refuses to widen a constrained root without changing its identity", () => {
+    const first = ensureCerts(tmpDir, ["dev.example.test"]);
+    const previous = fs.readFileSync(first.caPath);
+    expect(() => ensureCerts(tmpDir, ["other.test"])).toThrow("PORTLESS_STATE_DIR");
+    expect(fs.readFileSync(first.caPath)).toEqual(previous);
+    expect(ensureCerts(tmpDir, ["dev.example.test"]).caGenerated).toBe(false);
+  });
+
+  it("preserves an existing unconstrained CA when the configured suffix changes", () => {
+    const key = path.join(tmpDir, "ca-key.pem");
+    const cert = path.join(tmpDir, "ca.pem");
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-sha256",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "365",
+        "-keyout",
+        key,
+        "-out",
+        cert,
+        "-subj",
+        "/CN=Legacy CA",
+        "-addext",
+        "subjectKeyIdentifier=hash",
+      ],
+      { stdio: "pipe" }
+    );
+    fs.chmodSync(cert, 0o644);
+    fs.chmodSync(key, 0o600);
+    const previous = fs.readFileSync(cert);
+    expect(ensureCerts(tmpDir, ["custom.test"]).caGenerated).toBe(false);
+    expect(fs.readFileSync(cert)).toEqual(previous);
+  });
+
+  it("rejects malformed constraint inputs before generating keys", () => {
+    expect(() => ensureCerts(tmpDir, ["dev.test,permitted;DNS:other.test"])).toThrow(
+      "Invalid certificate suffix"
+    );
+    expect(fs.readdirSync(tmpDir)).toEqual([]);
   });
 
   it("backdates the CA and server certs' notBefore when openssl can set it", () => {
@@ -335,7 +470,7 @@ describe("ensureCerts", () => {
     const firstServerCert = fs.readFileSync(first.certPath, "utf-8");
 
     // Simulate a state dir left behind by an affected version. Expiry and
-    // signature algorithm are fine, so only the extension check can catch it.
+    // signature algorithm are fine, but the duplicate extension makes it invalid.
     fs.writeFileSync(first.caPath, DUPLICATE_BASIC_CONSTRAINTS_CA_PEM);
     expect(countBasicConstraints(first.caPath)).toBe(2);
 
@@ -352,7 +487,7 @@ describe("ensureCerts", () => {
     // full path, so a dot in $HOME (e.g. /Users/ashish.jaiswal) caused
     // "Permission denied" when openssl tried to write outside the state dir.
     const dotDir = path.join(tmpDir, "user.name", ".portless");
-    fs.mkdirSync(dotDir, { recursive: true });
+    fs.mkdirSync(dotDir, { recursive: true, mode: 0o700 });
 
     const result = ensureCerts(dotDir);
 
@@ -364,6 +499,56 @@ describe("ensureCerts", () => {
     // The .srl file must be inside the state dir, not elsewhere
     const srlPath = path.join(dotDir, "ca.srl");
     expect(fs.existsSync(srlPath)).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "returns serial file ownership after server and SNI signing under sudo",
+    async () => {
+      const owner = process.getuid!();
+      vi.stubEnv("SUDO_UID", String(owner));
+      vi.stubEnv("SUDO_GID", "5678");
+      const uid = vi.spyOn(process, "getuid").mockReturnValue(0);
+      const seen: number[] = [];
+      const fchown = vi.spyOn(fs, "fchownSync").mockImplementation((fd, uid, gid) => {
+        if (uid === owner && gid === 5678 && fs.fstatSync(fd).isFile())
+          seen.push(fs.fstatSync(fd).ino);
+      });
+      try {
+        const serial = path.join(tmpDir, "ca.srl");
+        const { certPath, keyPath } = ensureCerts(tmpDir);
+        expect(seen).toContain(fs.statSync(serial).ino);
+        seen.length = 0;
+        ensureCerts(tmpDir);
+        expect(seen).toContain(fs.statSync(serial).ino);
+        seen.length = 0;
+        const sni = registeredSNI(tmpDir, fs.readFileSync(certPath), fs.readFileSync(keyPath));
+        await handshake(sni, "app.localhost");
+        expect(seen).toContain(fs.statSync(serial).ino);
+      } finally {
+        fchown.mockRestore();
+        uid.mockRestore();
+      }
+    }
+  );
+
+  it("keeps a valid identity and server key after failed renewal", () => {
+    const first = ensureCerts(tmpDir);
+    const ca = fs.readFileSync(first.caPath);
+    const key = fs.readFileSync(first.keyPath);
+    fs.rmSync(first.certPath);
+    fs.writeFileSync(path.join(tmpDir, "ca.srl"), "bad serial");
+    expect(() => ensureCerts(tmpDir)).toThrow("openssl failed");
+    expect(fs.readFileSync(first.caPath)).toEqual(ca);
+    expect(fs.readFileSync(first.keyPath)).toEqual(key);
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a linked server key before writing", () => {
+    const external = path.join(tmpDir, "external");
+    fs.writeFileSync(external, "keep");
+    fs.symlinkSync(external, path.join(tmpDir, "server-key.pem"));
+    expect(() => ensureCerts(tmpDir)).toThrow(/symlink/);
+    expect(fs.readFileSync(external, "utf8")).toBe("keep");
+    expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
   });
 
   it("reuses existing certs on second call", () => {
@@ -465,7 +650,7 @@ describe("createSNICallback", () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-sni-test-"));
-    const certs = ensureCerts(tmpDir);
+    const certs = ensureCerts(tmpDir, ["local.example.dev"]);
     defaultCert = fs.readFileSync(certs.certPath);
     defaultKey = fs.readFileSync(certs.keyPath);
   });
@@ -474,8 +659,79 @@ describe("createSNICallback", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it("shares a dynamic issuance budget across wildcard descendants and unknown names", async () => {
+    let now = 0;
+    const sni = createSNICallback(tmpDir, defaultCert, defaultKey, "localhost", undefined, {
+      isRegistered: (name) => name === "app.localhost",
+      now: () => now,
+    });
+    const [first, second] = await Promise.all([
+      handshake(sni, "One.app.localhost"),
+      handshake(sni, "one.app.localhost"),
+    ]);
+    expect(first).toBe(second);
+    for (const host of ["two.localhost", "three.app.localhost", "four.localhost"])
+      await handshake(sni, host);
+    await expect(handshake(sni, "five.app.localhost")).rejects.toThrow("rate limit");
+    expect(await handshake(sni, "one.app.localhost")).toBe(first);
+    expect(fs.existsSync(path.join(tmpDir, "host-certs"))).toBe(false);
+    await handshake(sni, "app.localhost");
+    await handshake(sni, "cert.localhost");
+    await handshake(sni, "portless.localhost");
+    expect(fs.readdirSync(path.join(tmpDir, "host-certs"))).toHaveLength(6);
+    now = 14999;
+    await expect(handshake(sni, "five.localhost")).rejects.toThrow("rate limit");
+    now = 15000;
+    await handshake(sni, "five.app.localhost");
+    await expect(handshake(sni, "six.localhost")).rejects.toThrow("rate limit");
+  });
+
+  it("bounds distinct jobs and releases the queue after failures", async () => {
+    const sni = registeredSNI(path.join(tmpDir, "missing"), defaultCert, defaultKey);
+    const jobs = Array.from({ length: 32 }, (_, i) => handshake(sni, `app${i}.localhost`));
+    const repeated = handshake(sni, "app0.localhost");
+    const full = handshake(sni, "overflow.localhost");
+    const results = await Promise.allSettled([...jobs, repeated, full]);
+    expect(results[32]).toEqual(results[0]);
+    expect(results[33]).toMatchObject({
+      status: "rejected",
+      reason: expect.objectContaining({ message: expect.stringContaining("limit") }),
+    });
+    await expect(handshake(sni, "app.localhost")).rejects.toThrow("does not exist");
+  });
+
+  it("bounds both caches and preserves unrelated files", async () => {
+    const sni = createSNICallback(tmpDir, defaultCert, defaultKey, "localhost", undefined, {
+      isRegistered: () => true,
+      maxDiskEntries: 2,
+      maxMemoryEntries: 1,
+    });
+    const first = await handshake(sni, "app.localhost");
+    const dir = path.join(tmpDir, "host-certs");
+    fs.writeFileSync(path.join(dir, "unrelated.pem"), "keep");
+    await handshake(sni, "web.localhost");
+    const fresh = await handshake(sni, "app.localhost");
+    expect(fresh).not.toBe(first);
+    await handshake(sni, "ui.localhost");
+    expect(fs.readdirSync(dir)).toHaveLength(5);
+    expect(fs.readFileSync(path.join(dir, "unrelated.pem"), "utf8")).toBe("keep");
+  });
+
+  it("rejects malformed DNS names before any issuance work", async () => {
+    const sni = registeredSNI(tmpDir, defaultCert, defaultKey);
+    for (const name of [
+      "bad..localhost",
+      "-bad.localhost",
+      "bad-.localhost",
+      "a".repeat(64) + ".localhost",
+    ]) {
+      await expect(handshake(sni, name)).rejects.toThrow("Refusing certificate");
+    }
+    expect(fs.existsSync(path.join(tmpDir, "host-certs"))).toBe(false);
+  });
+
   it("returns default context for localhost", async () => {
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
     const ctx = await new Promise<tls.SecureContext | undefined>((resolve, reject) => {
       sniCallback("localhost", (err, ctx) => {
         if (err) reject(err);
@@ -486,8 +742,25 @@ describe("createSNICallback", () => {
     expect(ctx).toBeDefined();
   });
 
+  it("retries SNI after a failed serial update without caching partial output", async () => {
+    const sni = registeredSNI(tmpDir, defaultCert, defaultKey);
+    const request = () =>
+      new Promise<void>((resolve, reject) => {
+        sni("retry.localhost", (err) => (err ? reject(err) : resolve()));
+      });
+    const serial = path.join(tmpDir, "ca.srl");
+    const previous = fs.readFileSync(serial);
+    const hostCert = path.join(tmpDir, "host-certs", "retry_localhost.pem");
+    fs.writeFileSync(serial, "invalid serial");
+    await expect(request()).rejects.toThrow("openssl failed");
+    expect(fs.existsSync(hostCert)).toBe(false);
+    fs.writeFileSync(serial, previous);
+    await request();
+    expect(fs.existsSync(hostCert)).toBe(true);
+  });
+
   it("generates per-hostname cert for single-level subdomains", async () => {
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
     const ctx = await new Promise<tls.SecureContext | undefined>((resolve, reject) => {
       sniCallback("myapp.localhost", (err, ctx) => {
         if (err) reject(err);
@@ -509,7 +782,7 @@ describe("createSNICallback", () => {
 
   it("reissues a cached host cert that has a bare TLD wildcard SAN", async () => {
     const hostDir = path.join(tmpDir, "host-certs");
-    fs.mkdirSync(hostDir, { recursive: true });
+    fs.mkdirSync(hostDir, { recursive: true, mode: 0o755 });
     const keyPath = path.join(hostDir, "myapp_localhost-key.pem");
     const certPath = path.join(hostDir, "myapp_localhost.pem");
     execFileSync("openssl", [
@@ -537,7 +810,8 @@ describe("createSNICallback", () => {
       "subjectAltName=DNS:myapp.localhost,DNS:*.localhost",
     ]);
 
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    fs.chmodSync(certPath, 0o644);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
     await new Promise<void>((resolve, reject) => {
       sniCallback("myapp.localhost", (err) => (err ? reject(err) : resolve()));
     });
@@ -547,7 +821,7 @@ describe("createSNICallback", () => {
   });
 
   it("backdates a host cert's notBefore when openssl can set it", async () => {
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
     await new Promise<void>((resolve, reject) => {
       sniCallback("skew.localhost", (err) => (err ? reject(err) : resolve()));
     });
@@ -562,7 +836,7 @@ describe("createSNICallback", () => {
   });
 
   it("generates per-hostname cert for multi-level subdomains", async () => {
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
     const ctx = await new Promise<tls.SecureContext | undefined>((resolve, reject) => {
       sniCallback("chat.myapp.localhost", (err, ctx) => {
         if (err) reject(err);
@@ -582,7 +856,7 @@ describe("createSNICallback", () => {
   });
 
   it("generates per-hostname cert for multi-segment TLDs (issue #260)", async () => {
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey, "local.example.dev");
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey, "local.example.dev");
     const ctx = await new Promise<tls.SecureContext | undefined>((resolve, reject) => {
       sniCallback("myapp.local.example.dev", (err, ctx) => {
         if (err) reject(err);
@@ -597,6 +871,7 @@ describe("createSNICallback", () => {
 
     const cert = new crypto.X509Certificate(fs.readFileSync(hostCertPath));
     expect(cert.subjectAltName).toContain("DNS:myapp.local.example.dev");
+    execFileSync("openssl", ["verify", "-CAfile", path.join(tmpDir, "ca.pem"), hostCertPath]);
     // A sibling wildcard at the TLD level covers other apps under the same TLD
     expect(cert.subjectAltName).toContain("DNS:*.local.example.dev");
   });
@@ -608,7 +883,7 @@ describe("createSNICallback", () => {
     const longHostname = `service.${longPrefix}.localhost`;
     expect(longHostname.length).toBeGreaterThan(64);
 
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
     const ctx = await new Promise<tls.SecureContext | undefined>((resolve, reject) => {
       sniCallback(longHostname, (err, ctx) => {
         if (err) reject(err);
@@ -629,7 +904,7 @@ describe("createSNICallback", () => {
   });
 
   it("caches generated certs in memory on subsequent calls", async () => {
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
 
     const ctx1 = await new Promise<tls.SecureContext | undefined>((resolve, reject) => {
       sniCallback("deep.sub.localhost", (err, ctx) => {
@@ -650,7 +925,7 @@ describe("createSNICallback", () => {
   });
 
   it("drops per-hostname certs issued by a previous CA when the CA is regenerated", async () => {
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
     await new Promise<void>((resolve, reject) => {
       sniCallback("myapp.localhost", (err) => (err ? reject(err) : resolve()));
     });
@@ -669,7 +944,7 @@ describe("createSNICallback", () => {
     expect(fs.existsSync(hostCertPath)).toBe(false);
 
     // A fresh callback re-issues the host cert under the new CA.
-    const freshCallback = createSNICallback(
+    const freshCallback = registeredSNI(
       tmpDir,
       fs.readFileSync(regenerated.certPath),
       fs.readFileSync(regenerated.keyPath)
@@ -682,7 +957,7 @@ describe("createSNICallback", () => {
   });
 
   it("refuses hostnames outside the configured TLDs without issuing a cert", async () => {
-    const sniCallback = createSNICallback(tmpDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(tmpDir, defaultCert, defaultKey);
     for (const name of [
       "outside.example.com",
       "localhost.example.net",
@@ -699,7 +974,7 @@ describe("createSNICallback", () => {
 
   it("returns error via callback when state dir is invalid", async () => {
     const badDir = path.join(tmpDir, "nonexistent");
-    const sniCallback = createSNICallback(badDir, defaultCert, defaultKey);
+    const sniCallback = registeredSNI(badDir, defaultCert, defaultKey);
 
     const error = await new Promise<Error | null>((resolve) => {
       sniCallback("deep.sub.localhost", (err) => {
@@ -901,17 +1176,12 @@ describe("trustCA", () => {
   });
 
   it("generates CA before attempting to trust when CA cert is missing", () => {
-    const originalPlatform = process.platform;
-    Object.defineProperty(process, "platform", { value: "freebsd" });
-    try {
-      const result = trustCA(tmpDir);
-      expect(result.trusted).toBe(false);
-      expect(result.error).toContain("Unsupported platform");
-      expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(true);
-      expect(fs.existsSync(path.join(tmpDir, "ca-key.pem"))).toBe(true);
-    } finally {
-      Object.defineProperty(process, "platform", { value: originalPlatform });
-    }
+    // Keep the real platform for filesystem ownership in Linux user namespaces.
+    const result = trustCA(tmpDir, "freebsd");
+    expect(result.trusted).toBe(false);
+    expect(result.error).toContain("Unsupported platform");
+    expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, "ca-key.pem"))).toBe(true);
   });
 
   it.skipIf(process.platform !== "darwin")(
@@ -1017,6 +1287,39 @@ describe("untrustCA", () => {
 
   it("returns removed when ca.pem is missing", () => {
     expect(untrustCA(tmpDir)).toEqual({ removed: true });
+  });
+
+  it("targets only this state directory's CA in both macOS keychains", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const hash = new crypto.X509Certificate(fs.readFileSync(caPath)).fingerprint256.replaceAll(
+      ":",
+      ""
+    );
+    const login = "/Users/Test User/Library/Keychains/login.keychain-db";
+    const platform = process.platform;
+    const exec = vi.mocked(execFileSync);
+    const original = exec.getMockImplementation()!;
+    const deletes: string[][] = [];
+    exec.mockImplementation((_command, args) => {
+      if (args?.[0] === "default-keychain") return `    "${login}"\n`;
+      if (args?.[0] === "delete-certificate") deletes.push([...args]);
+      if (args?.[0] === "verify-cert") throw new Error("no longer trusted");
+      return "";
+    });
+    try {
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      expect(untrustCA(tmpDir)).toEqual({ removed: true });
+      expect(deletes).toEqual([
+        ["delete-certificate", "-Z", hash, login],
+        ["delete-certificate", "-Z", hash, "/Library/Keychains/System.keychain"],
+      ]);
+      fs.writeFileSync(caPath, "invalid");
+      expect(untrustCA(tmpDir).removed).toBe(false);
+      expect(deletes).toHaveLength(2);
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+      exec.mockImplementation(original);
+    }
   });
 
   it("retries a failed Linux trust refresh after the source certificate is gone", () => {

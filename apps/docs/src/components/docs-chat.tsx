@@ -9,6 +9,7 @@ import {
 } from "react";
 import { Button } from "@vercel/geistdocs/components/button";
 import { cn } from "@/lib/utils";
+import { Wordmark } from "@/components/wordmark";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { Streamdown } from "streamdown";
@@ -344,7 +345,9 @@ export function DocsChat({
     <>
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-gray-alpha-400 shrink-0">
-        <span className="text-sm font-medium text-gray-1000">portless Docs</span>
+        <span className="flex items-center gap-2 text-sm font-medium text-gray-1000">
+          <Wordmark compact /> Docs
+        </span>
         <div className="flex items-center gap-3">
           {showMessages && (
             <Button
@@ -463,22 +466,22 @@ export function DocsChat({
         <textarea
           ref={inputRef}
           value={input}
-          onChange={(e) => {
-            setInput(e.target.value);
-            e.target.style.height = "auto";
-            e.target.style.height = `${e.target.scrollHeight}px`;
-          }}
+          onChange={(e) => setInput(e.target.value)}
           rows={1}
           enterKeyHint="send"
           placeholder="Ask a question..."
           aria-label="Ask a question"
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
+              // Ignore Enter that confirms an IME composition (e.g. Japanese, Chinese, Korean).
+              if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                return;
+              }
               e.preventDefault();
               handleSubmit(e);
             }
           }}
-          className="flex-1 bg-transparent text-base sm:text-sm text-gray-1000 outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-gray-900 disabled:opacity-50 resize-none max-h-32 leading-relaxed placeholder:text-gray-800"
+          className="flex-1 bg-transparent text-base sm:text-sm text-gray-1000 outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-gray-900 disabled:opacity-50 field-sizing-content resize-none max-h-32 leading-relaxed placeholder:text-gray-800"
         />
         <Button
           typeName="submit"

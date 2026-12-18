@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import { describe, it, expect, afterAll, afterEach, beforeAll, vi } from "vitest";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -198,6 +199,7 @@ describe("createProxyServer", () => {
       expect(res.headers.vary).toBe("Accept");
       const body = JSON.parse(res.body);
       expect(body.error).toBe("not_found");
+      expect(res.headers["x-portless-waiting"]).toBe("1");
       expect(body.upstream).toBe("other.localhost");
       expect(body.message).toContain("No app registered for other.localhost");
       expect(body.message).toContain("portless other your-command");
@@ -296,6 +298,7 @@ describe("createProxyServer", () => {
       for (const accept of [null, "text/html"]) {
         const res = await request(server, { host: "public.example.com", path: "/nope", accept });
         expect(res.status).toBe(404);
+        expect(res.headers["x-portless-waiting"]).toBeUndefined();
         expect(res.body).not.toContain("myapp.localhost");
         expect(res.body).not.toContain("other.localhost");
         expect(res.body).not.toContain("your-command");
@@ -998,20 +1001,25 @@ describe("createProxyServer", () => {
         res.writeHead(200, { "Content-Type": "text/plain" });
         res.end("hello from ipv6 backend");
       });
-      const ipv6Available = await new Promise<boolean>((resolve) => {
-        backend.once("error", () => resolve(false));
-        backend.listen(0, "::1", () => resolve(true));
-      });
-      if (!ipv6Available) return ctx.skip();
-      trackServer(backend);
-      const backendAddr = backend.address();
-      if (!backendAddr || typeof backendAddr === "string") throw new Error("no addr");
-
-      const routes: RouteInfo[] = [{ hostname: "myapp.localhost", port: backendAddr.port }];
+      const routes: RouteInfo[] = [];
       const server = trackServer(
         createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT })
       );
       await listen(server);
+
+      // Choose a port free on IPv4 after the proxy binds. An independent
+      // ephemeral IPv6 allocation can reuse the proxy port and create a loop.
+      const port = await unusedPort();
+      const ipv6Available = await new Promise<boolean>((resolve, reject) => {
+        backend.once("error", (error: NodeJS.ErrnoException) => {
+          if (error.code === "EAFNOSUPPORT" || error.code === "EADDRNOTAVAIL") resolve(false);
+          else reject(error);
+        });
+        backend.listen(port, "::1", () => resolve(true));
+      });
+      if (!ipv6Available) return ctx.skip();
+      trackServer(backend);
+      routes.push({ hostname: "myapp.localhost", port });
 
       const res = await request(server, { host: "myapp.localhost" });
       expect(res.status).toBe(200);
@@ -1321,7 +1329,8 @@ describe("createProxyServer", () => {
       const res = await request(server, {
         host: "myapp.localhost",
         headers: {
-          connection: "keep-alive, X-Forwarded-Unit",
+          connection: "keep-alive, X-Forwarded-Unit, X-Portless-Hops, Content-Length",
+          "content-length": "0",
           "x-forwarded-unit": "secret",
           "x-forwarded-value": "preserve",
         },
@@ -1330,7 +1339,119 @@ describe("createProxyServer", () => {
       expect(res.status).toBe(200);
       expect(receivedHeaders.connection).toBe("keep-alive");
       expect(receivedHeaders["x-forwarded-unit"]).toBeUndefined();
+      expect(receivedHeaders["x-portless-hops"]).toBe("1");
+      expect(receivedHeaders["content-length"]).toBe("0");
       expect(receivedHeaders["x-forwarded-value"]).toBe("preserve");
+    });
+
+    it("keeps reading the request body after an early response so the connection can be reused", async () => {
+      const backend = trackServer(
+        http.createServer((req, res) => {
+          if (req.method === "POST") {
+            res.writeHead(413, { "Content-Type": "text/plain" });
+            res.end("too large");
+            return;
+          }
+          res.end("ok");
+        })
+      );
+      await listen(backend);
+      const backendAddr = backend.address();
+      if (!backendAddr || typeof backendAddr === "string") throw new Error("no addr");
+
+      const routes: RouteInfo[] = [{ hostname: "api.localhost", port: backendAddr.port }];
+      const server = trackServer(
+        createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT })
+      );
+      await listen(server);
+
+      const statuses: string[] = [];
+      const client = net.createConnection((server.address() as net.AddressInfo).port, "127.0.0.1");
+      const bodySize = 1024 * 1024;
+      const firstChunk = 1024;
+      const remaining = bodySize - firstChunk;
+      const initial = Buffer.concat([
+        Buffer.from(
+          "POST /upload HTTP/1.1\r\nHost: api.localhost\r\nContent-Length: 1048576\r\n\r\n"
+        ),
+        Buffer.alloc(firstChunk),
+      ]);
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let data = "";
+          let sentFollowUp = false;
+          const timer = setTimeout(
+            () => reject(new Error("timed out waiting for reused connection")),
+            2000
+          );
+          client.on("data", (chunk) => {
+            data += chunk.toString("utf8");
+            const matches = data.match(/HTTP\/1\.1 \d{3}/g) || [];
+            if (!sentFollowUp && data.includes("too large")) {
+              sentFollowUp = true;
+              client.write(Buffer.alloc(remaining));
+              client.write("GET / HTTP/1.1\r\nHost: api.localhost\r\n\r\n");
+            }
+            if (matches.length === 2) {
+              clearTimeout(timer);
+              statuses.push(...matches);
+              resolve();
+            }
+          });
+          client.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          client.write(initial);
+        });
+      } finally {
+        client.destroy();
+      }
+      expect(statuses).toEqual(["HTTP/1.1 413", "HTTP/1.1 200"]);
+    });
+
+    it("replays on a new connection when every pooled connection is stale", async () => {
+      const handled = new WeakSet<net.Socket>();
+      const warming: http.ServerResponse[] = [];
+      let resets = 0;
+      const backend = trackServer(
+        http.createServer((req, res) => {
+          if (handled.has(req.socket)) {
+            resets++;
+            req.socket.resetAndDestroy();
+            return;
+          }
+          handled.add(req.socket);
+          if (req.url !== "/warm") return res.end("ok");
+          warming.push(res);
+          if (warming.length === 2) for (const pending of warming) pending.end("ok");
+        })
+      );
+      await listen(backend);
+      const backendAddr = backend.address();
+      if (!backendAddr || typeof backendAddr === "string") throw new Error("no addr");
+
+      const errors: string[] = [];
+      const routes: RouteInfo[] = [{ hostname: "myapp.localhost", port: backendAddr.port }];
+      const server = trackServer(
+        createProxyServer({
+          getRoutes: () => routes,
+          proxyPort: TEST_PROXY_PORT,
+          onError: (msg) => errors.push(msg),
+        })
+      );
+      await listen(server);
+
+      await Promise.all([
+        request(server, { host: "myapp.localhost", path: "/warm" }),
+        request(server, { host: "myapp.localhost", path: "/warm" }),
+      ]);
+      const res = await request(server, { host: "myapp.localhost" });
+      expect(res.status).toBe(200);
+      expect(res.body).toBe("ok");
+      expect(resets).toBe(1);
+      expect(errors).toEqual([]);
     });
 
     it("replays a bodyless idempotent request when a reused socket resets", async () => {
@@ -1485,6 +1606,101 @@ describe("createProxyServer", () => {
 
       expect(response).toContain("400");
       expect(response).toContain("Missing Host header");
+    });
+  });
+
+  describe("waiting for an app", () => {
+    const host = "boot.localhost";
+    async function setup() {
+      const routes: RouteInfo[] = [];
+      const onError = vi.fn();
+      const server = trackServer(
+        createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT, onError })
+      );
+      await listen(server);
+      const port = await unusedPort();
+      return { server, routes, port, onError };
+    }
+
+    it("tracks registration and startup, then forwards the app's own 503", async () => {
+      const { server, routes, port, onError } = await setup();
+      const before = await request(server, { host });
+      expect(before.status).toBe(404);
+      expect(before.headers["x-portless-waiting"]).toBe("1");
+      expect(before.headers["cache-control"]).toBe("no-store");
+      expect(before.headers["retry-after"]).toBeUndefined();
+      expect(before.body).toContain('data-wait="404"');
+
+      routes.push({ hostname: host, port, pid: process.pid });
+      const probe = await request(server, { host, method: "HEAD" });
+      expect(probe.status).toBe(503);
+      expect(probe.headers["x-portless-waiting"]).toBe("1");
+      expect(probe.body).toBe("");
+      const starting = await request(server, { host });
+      expect(starting.status).toBe(503);
+      expect(starting.headers["cache-control"]).toBe("no-store");
+      expect(starting.headers["retry-after"]).toBe("1");
+      expect(starting.body).toContain("<title>Starting</title>");
+      expect(starting.body).toContain('data-wait="503"');
+      expect(onError).not.toHaveBeenCalled();
+
+      const backend = trackServer(
+        http.createServer((_req, res) => {
+          res.writeHead(503);
+          res.end("maintenance");
+        })
+      );
+      await new Promise<void>((resolve) => backend.listen(port, "127.0.0.1", resolve));
+      const after = await request(server, { host });
+      expect(after.status).toBe(503);
+      expect(after.headers["x-portless-waiting"]).toBeUndefined();
+      expect(after.body).toBe("maintenance");
+    });
+
+    it.each(["http1", "https", "h2c"] as const)(
+      "returns starting JSON on %s refusal",
+      async (protocol) => {
+        const { server, routes, port, onError } = await setup();
+        routes.push({ hostname: host, port, protocol, pid: process.pid });
+        const res = await request(server, { host, accept: "application/json" });
+        expect(res.status).toBe(503);
+        expect(res.headers.vary).toBe("Accept");
+        expect(res.headers["x-portless-waiting"]).toBe("1");
+        expect(res.headers["retry-after"]).toBe("1");
+        expect(JSON.parse(res.body)).toMatchObject({ error: "starting", upstream: host });
+        expect(onError).not.toHaveBeenCalled();
+      }
+    );
+
+    it("never automatically resubmits a form", async () => {
+      const { server, routes, port } = await setup();
+      const options = { host, method: "POST", body: "form" };
+      expect((await request(server, options)).body).not.toContain("location.reload");
+      routes.push({ hostname: host, port, pid: process.pid });
+      const res = await request(server, options);
+      expect(res.status).toBe(503);
+      expect(res.body).not.toContain("location.reload");
+    });
+
+    it("keeps a 502 when a live app accepts a request and then drops it", async () => {
+      const { server, routes, port, onError } = await setup();
+      const backend = trackServer(http.createServer((req) => req.socket.destroy()));
+      await new Promise<void>((resolve) => backend.listen(port, "127.0.0.1", resolve));
+      routes.push({ hostname: host, port, pid: process.pid });
+      const res = await request(server, { host });
+      expect(res.status).toBe(502);
+      expect(res.headers["x-portless-waiting"]).toBeUndefined();
+      expect(onError).toHaveBeenCalledOnce();
+    });
+
+    it.each([0, 2147483647])("keeps a 502 when the owner PID is %i", async (pid) => {
+      const { server, routes, port, onError } = await setup();
+      routes.push({ hostname: host, port, pid });
+      const res = await request(server, { host });
+      expect(res.status).toBe(502);
+      expect(res.headers["x-portless-waiting"]).toBeUndefined();
+      expect(res.body).not.toContain("location.reload");
+      expect(onError).toHaveBeenCalledOnce();
     });
   });
 
@@ -3202,6 +3418,174 @@ describe("createProxyServer with TLS (HTTP/2)", () => {
     for (const entry of seen) expect(entry.forwardedFor).toBeDefined();
   });
 
+  it("resets the h2 stream with an error when the backend drops a response mid-body", async () => {
+    const backend = trackServer(
+      http.createServer((req, res) => {
+        if (req.url === "/other") return res.end("ok");
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.write("partial", () => res.socket?.destroy());
+      })
+    );
+    await listen(backend);
+    const backendAddr = backend.address();
+    if (!backendAddr || typeof backendAddr === "string") throw new Error("no addr");
+
+    const routes: RouteInfo[] = [{ hostname: "myapp.localhost", port: backendAddr.port }];
+    const server = trackServer(
+      createProxyServer({
+        getRoutes: () => routes,
+        proxyPort: TEST_PROXY_PORT,
+        tls: { cert: tlsCert, key: tlsKey },
+      })
+    );
+    await listen(server);
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("no addr");
+
+    const client = http2.connect(`https://127.0.0.1:${addr.port}`, { rejectUnauthorized: false });
+    try {
+      const rstCode = await new Promise<number>((resolve) => {
+        const req = client.request({ ":path": "/", ":authority": "myapp.localhost" });
+        req.on("error", () => {});
+        req.on("close", () => resolve(req.rstCode));
+        req.resume();
+      });
+      expect(rstCode).toBe(http2.constants.NGHTTP2_INTERNAL_ERROR);
+      const body = await new Promise<string>((resolve, reject) => {
+        const other = client.request({ ":path": "/other", ":authority": "myapp.localhost" });
+        let result = "";
+        other.setEncoding("utf8");
+        other.on("error", reject);
+        other.on("data", (chunk) => (result += chunk));
+        other.on("end", () => resolve(result));
+      });
+      expect(body).toBe("ok");
+    } finally {
+      client.close();
+    }
+  });
+
+  it("displays the X.509 fingerprint of the downloadable CA certificate", async () => {
+    const ca = fs.readFileSync(path.join(certDir, "ca.pem"));
+    const server = trackServer(
+      createProxyServer({
+        getRoutes: () => [],
+        proxyPort: TEST_PROXY_PORT,
+        tls: { cert: tlsCert, key: tlsKey, ca },
+      })
+    );
+    await listen(server);
+    const response = await httpsRequest(server, { host: "cert.localhost" });
+    expect(response.status).toBe(200);
+    expect(response.body.replaceAll("<wbr>", "")).toContain(new X509Certificate(ca).fingerprint256);
+  });
+
+  async function withFixtureTrust(run: () => Promise<void>): Promise<void> {
+    const defaults = tls.getCACertificates();
+    try {
+      // Only trust the temporary fixture in this Node worker.
+      tls.setDefaultCACertificates([fs.readFileSync(path.join(certDir, "ca.pem"), "utf8")]);
+      await run();
+    } finally {
+      tls.setDefaultCACertificates(defaults);
+    }
+  }
+
+  it("verifies HTTPS loopback aliases without changing the app Host header", async () => {
+    const backend = trackServer(
+      https.createServer({ cert: tlsCert, key: tlsKey }, (req, res) => {
+        res.end(req.headers.host);
+      })
+    );
+    await listen(backend);
+    const port = (backend.address() as net.AddressInfo).port;
+    const server = trackServer(
+      createProxyServer({
+        getRoutes: () => [{ hostname: "app.localhost", protocol: "https", port }],
+        proxyPort: TEST_PROXY_PORT,
+        onError: () => {},
+      })
+    );
+    await listen(server);
+    expect(await request(server, { host: "app.localhost" })).toMatchObject({
+      status: 502,
+      body: expect.stringContaining("Could not verify the HTTPS backend certificate"),
+    });
+    if (typeof tls.setDefaultCACertificates !== "function") return;
+    await withFixtureTrust(async () => {
+      expect(await request(server, { host: "app.localhost" })).toMatchObject({
+        status: 200,
+        body: "app.localhost",
+      });
+    });
+  });
+
+  it.skipIf(typeof tls.setDefaultCACertificates !== "function")(
+    "forwards WebSocket Upgrade and Extended CONNECT to a verified HTTPS alias",
+    async () => {
+      const hosts: (string | undefined)[] = [];
+      const backend = trackServer(https.createServer({ cert: tlsCert, key: tlsKey }));
+      backend.on("upgrade", (req, socket) => {
+        hosts.push(req.headers.host);
+        const key = req.headers["sec-websocket-key"] as string;
+        socket.write(
+          "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+            `Sec-WebSocket-Accept: ${computeWebSocketAccept(key)}\r\n\r\n`
+        );
+        socket.on("data", (chunk: Buffer) => socket.end(chunk));
+      });
+      await listen(backend);
+      const port = (backend.address() as net.AddressInfo).port;
+      const server = trackServer(
+        createProxyServer({
+          getRoutes: () => [{ hostname: "app.localhost", protocol: "https", port }],
+          proxyPort: TEST_PROXY_PORT,
+          tls: { cert: tlsCert, key: tlsKey },
+        })
+      );
+      await listen(server);
+      await withFixtureTrust(async () => {
+        const response = await new Promise<string>((resolve, reject) => {
+          const req = https.request({
+            hostname: "127.0.0.1",
+            servername: "localhost",
+            port: (server.address() as net.AddressInfo).port,
+            headers: {
+              host: "app.localhost",
+              connection: "Upgrade",
+              upgrade: "websocket",
+              "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+            },
+          });
+          req.on("error", reject);
+          req.on("response", (res) => {
+            res.resume();
+            reject(new Error(`Unexpected HTTP ${res.statusCode}`));
+          });
+          req.on("upgrade", (_res, socket) => {
+            socket.on("error", reject);
+            socket.once("data", (chunk: Buffer) => {
+              resolve(chunk.toString("utf8"));
+              socket.destroy();
+            });
+            socket.write("ping");
+          });
+          req.end();
+        });
+        expect(response).toBe("ping");
+        const result = await openH2WebSocket(
+          server,
+          { ":path": "/hmr", ":authority": "app.localhost" },
+          (stream) => stream.write("pong")
+        );
+        expect(result.status).toBe(200);
+        expect(result.data.toString("utf8")).toBe("pong");
+        expect(hosts).toEqual(["app.localhost", "app.localhost"]);
+      });
+    }
+  );
+
   it("replays a bodyless h2 GET but never an h2 GET that carried DATA", async () => {
     const handled = new WeakMap<net.Socket, number>();
     let requests = 0;
@@ -3259,9 +3643,11 @@ describe("createProxyServer with TLS (HTTP/2)", () => {
       expect(resets).toBe(1);
       expect(errors).toEqual([]);
 
-      // 3: reused socket resets and the body was already consumed, so no replay.
+      // A replay socket is single-use. Warm the regular pool again.
+      expect(await send()).toBe(200);
+      // A reused socket resets after the body was consumed, so no replay.
       expect(await send("payload")).toBe(502);
-      expect(requests).toBe(4);
+      expect(requests).toBe(5);
       expect(resets).toBe(2);
       expect(errors).toHaveLength(1);
     } finally {

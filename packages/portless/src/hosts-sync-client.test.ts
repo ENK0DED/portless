@@ -62,6 +62,7 @@ describe("hosts-sync internal client", () => {
     options: {
       clientToken?: string;
       daemonToken?: string;
+      reload?: () => boolean;
       encrypted?: boolean;
       result?: "acted" | "disabled";
     } = {}
@@ -75,6 +76,7 @@ describe("hosts-sync internal client", () => {
       getRoutes: () => [],
       proxyPort: 1355,
       hostsSyncToken: daemonToken,
+      onRoutesReload: options.reload,
       onHostsSyncRequest: () => {
         calls += 1;
         return options.result ?? "acted";
@@ -101,6 +103,28 @@ describe("hosts-sync internal client", () => {
     expect(running.calls()).toBe(1);
   });
 
+  it.each([false, true])(
+    "refreshes the cache without a hosts write, encrypted %s",
+    async (encrypted) => {
+      const dir = createDir();
+      const clientToken = "a".repeat(64);
+      let reloads = 0;
+      const running = await start(dir, {
+        clientToken,
+        encrypted,
+        reload: () => {
+          reloads++;
+          return true;
+        },
+      });
+      expect(await triggerHostsSync(running.port, encrypted, dir, true)).toBe("acted");
+      expect(reloads).toBe(1);
+      expect(running.calls()).toBe(0);
+      const legacy = await start(dir, { clientToken, encrypted });
+      expect(await triggerHostsSync(legacy.port, encrypted, dir, true)).toBe("mute");
+      expect(legacy.calls()).toBe(0);
+    }
+  );
   it("serves the authenticated endpoint and proof over HTTP/2", async () => {
     const dir = createDir();
     const token = "a".repeat(64);

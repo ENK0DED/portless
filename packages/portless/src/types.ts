@@ -1,5 +1,7 @@
+import type { LeaseConnection, LeaseResult } from "./idle-exit.js";
+
 /** Route info used by the proxy server to map hostnames to ports. */
-export type RouteProtocol = "http1" | "h2c";
+export type RouteProtocol = "http1" | "h2c" | "https";
 
 export type TunnelProviderName = "ngrok" | "cloudflare";
 
@@ -102,7 +104,11 @@ export interface ProxyServerOptions {
   getCaTrusted?: () => boolean | undefined;
   /** Run the daemon-owned hosts sync for the current route table. */
   onHostsSyncRequest?: () => "acted" | "disabled";
+  /** Acknowledge a cache reload without requesting any hosts file changes. */
+  onRoutesReload?: () => boolean;
   hostsSyncToken?: string;
+  /** A verified app launch keeps an idle proxy alive while its lease is open. */
+  onLeaseRequest?: (lease: LeaseConnection) => LeaseResult;
   /** When provided, enables HTTP/2 over TLS (HTTPS). */
   tls?: {
     cert: Buffer;

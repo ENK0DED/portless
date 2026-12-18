@@ -1,0 +1,19 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/skills/portless/SKILL.md",
+        "$TURBO_ROOT$/skills/oauth/SKILL.md"
+      ]
+    },
+    "test": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/apps/docs/public/portless*.svg",
+        "$TURBO_ROOT$/apps/docs/src/app/icon.svg"
+      ]
+    }
+  }
+}

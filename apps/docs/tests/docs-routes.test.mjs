@@ -140,16 +140,37 @@ for (const page of pages) {
       "og:type": "website",
       "og:site_name": "portless",
       "og:locale": "en_US",
-      "og:image": `${origin}/og${page.path === "/" ? "" : page.path}`,
       "og:image:width": "1200",
       "og:image:height": "630",
       "og:image:alt": page.path === "/" ? "portless" : `${page.markdownTitle} - portless`,
       "twitter:card": "summary_large_image",
       "twitter:title": page.title,
       "twitter:description": page.description,
-      "twitter:image": `${origin}/og${page.path === "/" ? "" : page.path}`,
     }))
       assert.deepEqual(meta(html, key), [expected], `${page.path}: ${key}`);
+    for (const element of ["header", "footer"]) {
+      const area = html.match(new RegExp(`<${element}\\b[^>]*>([\\s\\S]*?)</${element}>`, "i"));
+      assert.ok(area, element);
+      const sources = tags(area[1], "img")
+        .filter((img) => img.alt === "portless")
+        .map((img) => img.src);
+      assert.deepEqual(sources, ["/portless.svg", "/portless-dark.svg"]);
+    }
+    assert.ok(
+      tags(html, "link").some((tag) => tag.rel === "icon" && tag.href.startsWith("/icon.svg"))
+    );
+    const ogImage = new URL(meta(html, "og:image")[0], origin);
+    assert.equal(
+      `${ogImage.origin}${ogImage.pathname}`,
+      `${origin}/og${page.path === "/" ? "" : page.path}`,
+      `${page.path}: og:image URL`
+    );
+    assert.match(
+      ogImage.searchParams.get("v") ?? "",
+      /^[0-9a-f]{8}$/,
+      `${page.path}: og:image version`
+    );
+    assert.deepEqual(meta(html, "twitter:image"), [ogImage.href], `${page.path}: twitter:image`);
     const structured = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
       .filter((match) => attributes(match[1]).type === "application/ld+json")
       .map((match) => JSON.parse(match[2]));
@@ -443,6 +464,11 @@ test("OG, favicon and bundled fonts bypass Markdown and locale routing", async (
       [...new Uint8Array(await response.arrayBuffer()).slice(0, 8)],
       [137, 80, 78, 71, 13, 10, 26, 10]
     );
+  }
+  for (const path of ["/icon.svg", "/portless.svg", "/portless-dark.svg"]) {
+    const svg = await get(path, { headers });
+    responseType(svg, "image/svg+xml");
+    assert.match(await svg.text(), /aria-label="portless"/);
   }
   const favicon = await get("/favicon.ico", { headers });
   assert.equal(favicon.status, 200);
