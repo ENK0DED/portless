@@ -3346,15 +3346,26 @@ describe("resolveWindowsExecutable", () => {
     expect(resolveWindowsExecutable("tool", dir)).toBe(target);
   });
 
-  it("returns literal names before extension-appended candidates", () => {
+  it("prefers npm.cmd over the Unix launcher installed alongside it", () => {
     process.env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
-    const dir = path.join(tmpDir, "bin");
-    fs.mkdirSync(dir);
-    const literal = path.join(dir, "mytool");
-    fs.writeFileSync(literal, "");
-    fs.writeFileSync(path.join(dir, "mytool.exe"), "");
+    const shim = path.join(tmpDir, "npm.cmd");
+    fs.writeFileSync(path.join(tmpDir, "npm"), "#!/bin/sh");
+    fs.writeFileSync(shim, "");
 
-    expect(resolveWindowsExecutable("mytool", dir)).toBe(literal);
+    expect(resolveWindowsExecutable("npm", tmpDir)).toBe(shim);
+    expect(resolveWindowsCommandInvocation("npm", ["run", "dev"], tmpDir)?.command).toBe("cmd.exe");
+  });
+
+  it("preserves explicit filenames and falls back to extensionless files", () => {
+    process.env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
+    const literal = path.join(tmpDir, "mytool");
+    const shim = path.join(tmpDir, "other.cmd");
+    fs.writeFileSync(literal, "");
+    fs.writeFileSync(shim, "");
+    fs.writeFileSync(shim + ".exe", "");
+
+    expect(resolveWindowsExecutable("mytool", tmpDir)).toBe(literal);
+    expect(resolveWindowsExecutable("other.cmd", tmpDir)).toBe(shim);
   });
 
   it("returns null when no PATH entry contains the command", () => {

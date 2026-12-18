@@ -1295,13 +1295,13 @@ describe("untrustCA", () => {
       ":",
       ""
     );
-    const login = path.join(tmpDir, "login.keychain-db");
+    const login = "/Users/Test User/Library/Keychains/login.keychain-db";
     const platform = process.platform;
     const exec = vi.mocked(execFileSync);
     const original = exec.getMockImplementation()!;
     const deletes: string[][] = [];
     exec.mockImplementation((_command, args) => {
-      if (args?.[0] === "default-keychain") return JSON.stringify(login);
+      if (args?.[0] === "default-keychain") return `    "${login}"\n`;
       if (args?.[0] === "delete-certificate") deletes.push([...args]);
       if (args?.[0] === "verify-cert") throw new Error("no longer trusted");
       return "";

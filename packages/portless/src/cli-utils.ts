@@ -1688,11 +1688,13 @@ export function resolveWindowsExecutable(cmd: string, pathStr: string): string |
     .map((ext) => ext.toLowerCase())
     .filter(Boolean);
 
+  // Node ships npm.cmd alongside a Unix launcher named npm. Prefer PATHEXT
+  // for bare commands, but honor an explicit filename such as npm.cmd first.
+  if (path.extname(cmd)) exts.unshift("");
+  else exts.push("");
+
   for (const dir of pathStr.split(path.delimiter)) {
     if (!dir) continue;
-
-    const literal = path.join(dir, cmd);
-    if (fs.existsSync(literal)) return literal;
 
     for (const ext of exts) {
       const candidate = path.join(dir, cmd + ext);
